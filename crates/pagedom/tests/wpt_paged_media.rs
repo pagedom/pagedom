@@ -649,3 +649,265 @@ fn rtl_bidi_multipage_layout() {
     assert!(page_contains(&layout.pages[0], "2026"));
     assert!(page_contains(&layout.pages[1], "RTL"));
 }
+
+#[test]
+fn nested_tables_split_across_pages() {
+    use std::fmt::Write;
+    let mut outer_rows = String::new();
+    for i in 1..=8 {
+        let _ = write!(
+            outer_rows,
+            "<tr><td><table><tbody><tr><td>INNER-{i}-A</td><td>VAL-{i}</td></tr><tr><td>INNER-{i}-B</td><td>VAL-{i}</td></tr></tbody></table></td></tr>"
+        );
+    }
+    let html = format!(
+        r"<!doctype html>
+<html><head><style>
+  @page {{ size: 320pt 200pt; margin: 20pt; }}
+  body {{ margin: 0; font-size: 9pt; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  td, th {{ border: 0.5pt solid #888; padding: 3pt; }}
+</style></head><body>
+  <table>
+    <thead><tr><th>OUTER-HDR</th></tr></thead>
+    <tbody>
+      {outer_rows}
+    </tbody>
+  </table>
+</body></html>"
+    );
+    let (layout, _, _) = render_deterministic_and_layout("nested_tables_split", &html);
+    assert!(
+        layout.pages.len() >= 2,
+        "expected nested table to split across >= 2 pages, got {}",
+        layout.pages.len()
+    );
+    assert!(page_contains(&layout.pages[0], "OUTER-HDR"));
+    assert!(page_contains(&layout.pages[0], "INNER-1-A"));
+    assert!(page_contains(layout.pages.last().unwrap(), "INNER-8-B"));
+}
+
+#[test]
+fn footnotes_copaginate_with_repeating_thead() {
+    use std::fmt::Write;
+    let mut rows = String::new();
+    for i in 1..=12 {
+        let fn_markup = if i == 2 {
+            "<span class='fn'>FN-ROW-2</span>"
+        } else if i == 10 {
+            "<span class='fn'>FN-ROW-10</span>"
+        } else {
+            ""
+        };
+        let _ = write!(rows, "<tr><td>ITEM-{i}{fn_markup}</td><td>{i}00</td></tr>");
+    }
+    let html = format!(
+        r"<!doctype html>
+<html><head><style>
+  @page {{ size: 300pt 180pt; margin: 20pt; @footnote {{ border-top: 0.5pt solid #444; }} }}
+  body {{ margin: 0; font-size: 9pt; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  th, td {{ padding: 4pt; border-bottom: 0.5pt solid #ccc; }}
+  .fn {{ float: footnote; font-size: 7pt; }}
+</style></head><body>
+  <table>
+    <thead><tr><th>RPT-HEAD</th><th>AMT</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+</body></html>"
+    );
+    let (layout, _, _) = render_deterministic_and_layout("footnotes_thead", &html);
+    assert!(layout.pages.len() >= 2);
+    for page in &layout.pages {
+        assert!(
+            page_contains(page, "RPT-HEAD"),
+            "page {} missing repeated thead",
+            page.page_number
+        );
+    }
+}
+
+#[test]
+fn floats_inside_multicolumn_layout() {
+    let html = r"<!doctype html>
+<html><head><style>
+  @page { size: 360pt 260pt; margin: 20pt; }
+  .cols { column-count: 2; column-gap: 16pt; font-size: 9pt; line-height: 1.4; }
+  .badge { float: left; width: 32pt; height: 24pt; background: #cbd5e1; margin-right: 4pt; }
+</style></head><body>
+  <div class='cols'>
+    <div class='badge'>FL</div>
+    <p>Multi-column text flows cleanly alongside floated elements across balanced columns without crashing or losing content.</p>
+    <p>Second paragraph continues in the column flow with crisp pagination determinism.</p>
+  </div>
+</body></html>";
+    let (layout, _, _) = render_deterministic_and_layout("floats_in_multicol", html);
+    assert_eq!(layout.pages.len(), 1);
+    assert!(page_contains(&layout.pages[0], "FL"));
+    assert!(page_contains(&layout.pages[0], "Multi-column"));
+}
+
+#[test]
+fn rtl_tables_across_page_breaks() {
+    use std::fmt::Write;
+    let mut rows = String::new();
+    for i in 1..=16 {
+        let _ = write!(rows, "<tr><td>بند {i}</td><td>{i}00</td></tr>");
+    }
+    let html = format!(
+        r"<!doctype html>
+<html dir='rtl'><head><style>
+  @page {{ size: 300pt 180pt; margin: 20pt; }}
+  body {{ margin: 0; font-size: 9pt; }}
+  table {{ width: 100%; border-collapse: collapse; }}
+  th, td {{ padding: 4pt; border: 0.5pt solid #999; }}
+</style></head><body>
+  <table>
+    <thead><tr><th>الوصف</th><th>القيمة</th></tr></thead>
+    <tbody>{rows}</tbody>
+  </table>
+</body></html>"
+    );
+    let (layout, _, _) = render_deterministic_and_layout("rtl_tables_split", &html);
+    assert!(layout.pages.len() >= 2);
+}
+
+#[test]
+fn rtl_lists_across_page_breaks() {
+    use std::fmt::Write;
+    let mut items = String::new();
+    for i in 1..=18 {
+        let _ = write!(items, "<li>RTL-ITEM-{i}</li>");
+    }
+    let html = format!(
+        r"<!doctype html>
+<html dir='rtl'><head><style>
+  @page {{ size: 280pt 170pt; margin: 20pt; }}
+  body {{ margin: 0; font-size: 10pt; line-height: 1.5; }}
+</style></head><body>
+  <ol>{items}</ol>
+</body></html>"
+    );
+    let (layout, _, _) = render_deterministic_and_layout("rtl_lists_split", &html);
+    assert!(layout.pages.len() >= 2);
+    assert!(page_contains(&layout.pages[0], "RTL-ITEM-1"));
+    assert!(page_contains(layout.pages.last().unwrap(), "RTL-ITEM-18"));
+}
+
+#[test]
+fn break_inside_avoid_with_box_decoration_break_clone() {
+    let html = r"<!doctype html>
+<html><head><style>
+  @page { size: 300pt 180pt; margin: 20pt; }
+  body { margin: 0; font-size: 10pt; line-height: 1.5; }
+  .shell { border: 2pt solid #1e293b; padding: 8pt; box-decoration-break: clone; }
+  .card { break-inside: avoid; padding: 6pt; margin-bottom: 6pt; background: #f1f5f9; }
+</style></head><body>
+  <div class='shell'>
+    <div class='card'>CARD-ONE<br>Line 2<br>Line 3</div>
+    <div class='card'>CARD-TWO<br>Line 2<br>Line 3</div>
+    <div class='card'>CARD-THREE<br>Line 2<br>Line 3</div>
+  </div>
+</body></html>";
+    let (layout, _, _) = render_deterministic_and_layout("avoid_clone", html);
+    assert!(layout.pages.len() >= 2);
+    assert!(page_contains(&layout.pages[0], "CARD-ONE"));
+    assert!(page_contains(layout.pages.last().unwrap(), "CARD-THREE"));
+}
+
+#[test]
+fn mixed_named_pages_with_counter_reset() {
+    let html = r"<!doctype html>
+<html><head><style>
+  @page { size: 300pt 220pt; margin: 24pt; @bottom-center { content: 'P:' counter(page); } }
+  @page cover { size: 300pt 220pt; margin: 12pt; @bottom-center { content: 'COVER'; } }
+  @page roman { @bottom-center { content: counter(page, lower-roman); } }
+  @page main { @bottom-center { content: counter(page, decimal); } }
+  .cover { page: cover; }
+  .roman { page: roman; break-before: page; counter-reset: page 1; }
+  .main { page: main; break-before: page; }
+  .main-reset { counter-reset: page 1; }
+</style></head><body>
+  <div class='cover'>TITLE-COVER</div>
+  <div class='roman'>TOC-ROMAN</div>
+  <div class='main main-reset'>BODY-ONE</div>
+  <div class='main' style='break-before: page;'>BODY-TWO</div>
+</body></html>";
+    let (layout, _, _) = render_deterministic_and_layout("mixed_named_reset", html);
+    assert_eq!(layout.pages.len(), 4);
+    assert!(page_contains(&layout.pages[0], "COVER"));
+    assert!(page_contains(&layout.pages[1], "i"));
+    assert!(page_contains(&layout.pages[2], "1"));
+    assert!(page_contains(&layout.pages[3], "2"));
+}
+
+#[test]
+fn empty_forced_breaks_do_not_corrupt_pagination() {
+    let html = r"<!doctype html>
+<html><head><style>
+  @page { size: 280pt 200pt; margin: 20pt; }
+  .brk { break-before: page; }
+</style></head><body>
+  <p>FIRST</p>
+  <div class='brk'></div>
+  <div class='brk'><p>SECOND</p></div>
+  <div class='brk'><p>THIRD</p></div>
+</body></html>";
+    let (layout, _, _) = render_deterministic_and_layout("empty_forced_breaks", html);
+    assert!(layout.pages.len() >= 3);
+    assert!(page_contains(&layout.pages[0], "FIRST"));
+}
+
+#[test]
+fn fixed_header_with_tall_tfoot_pagination() {
+    use std::fmt::Write;
+    let mut rows = String::new();
+    for i in 1..=10 {
+        let _ = write!(rows, "<tr><td>R-{i}</td><td>D-{i}</td></tr>");
+    }
+    let html = format!(
+        r"<!doctype html>
+<html><head><style>
+  @page {{ size: 300pt 180pt; margin: 24pt; }}
+  .fix {{ position: fixed; top: 4pt; left: 24pt; font-size: 7pt; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 9pt; }}
+  td, th {{ padding: 4pt; border-bottom: 0.5pt solid #ccc; }}
+</style></head><body>
+  <div class='fix'>FIXED-TOP</div>
+  <table>
+    <thead><tr><th>H-COL</th><th>V-COL</th></tr></thead>
+    <tbody>{rows}</tbody>
+    <tfoot><tr><td colspan='2'>TFOOT-SUMMARY<br>Line 2</td></tr></tfoot>
+  </table>
+</body></html>"
+    );
+    let (layout, _, _) = render_deterministic_and_layout("fixed_tall_tfoot", &html);
+    assert!(layout.pages.len() >= 2);
+    for page in &layout.pages {
+        assert!(page_contains(page, "FIXED-TOP"));
+    }
+}
+
+#[test]
+fn deep_nested_flex_inside_paginated_cards() {
+    use std::fmt::Write;
+    let mut cards = String::new();
+    for i in 1..=8 {
+        let _ = write!(
+            cards,
+            "<div class='card'><div class='row'><span>CARD-{i}</span><span>OK</span></div></div>"
+        );
+    }
+    let html = format!(
+        r"<!doctype html>
+<html><head><style>
+  @page {{ size: 320pt 190pt; margin: 20pt; }}
+  .card {{ break-inside: avoid; border: 1pt solid #94a3b8; padding: 6pt; margin-bottom: 6pt; }}
+  .row {{ display: flex; justify-content: space-between; font-size: 9pt; }}
+</style></head><body>{cards}</body></html>"
+    );
+    let (layout, _, _) = render_deterministic_and_layout("nested_flex_cards", &html);
+    assert!(layout.pages.len() >= 2);
+    assert!(page_contains(&layout.pages[0], "CARD-1"));
+    assert!(page_contains(layout.pages.last().unwrap(), "CARD-8"));
+}

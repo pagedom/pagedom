@@ -10,7 +10,7 @@
 
 **Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.**
 
-> **Pagedom** (*CSS `@page` + DOM*) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, ISO 19005 PDF/A-2a/2b/3a/3b (Factur-X) & PDF/A-4/4f/4e archival conformance, opt-in `ResourceLoader`/`url_fetcher` asset resolution, multi-page `Document` slicing/merging/overlay stamping, and strict untrusted-input resource budgets.
+> **Pagedom** (*CSS `@page` + DOM*) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, ISO 19005 PDF/A-2a/2b/3a/3b (Factur-X), dual PDF/A-2a/3a + PDF/UA-1 & PDF/A-4/4f/4e archival conformance, native `/PageLabels`, structured preflight diagnostics, opt-in `ResourceLoader`/`url_fetcher` asset resolution, multi-page `Document` slicing/merging/overlay stamping, and strict untrusted-input resource budgets.
 
 **[Try the Live WASM Playground](https://pagedom.github.io/pagedom/)** · **[WeasyPrint Migration Guide & Benchmarks](https://github.com/pagedom/pagedom/blob/main/docs/weasyprint-migration.md)** · **[Real-World Templates](https://github.com/pagedom/pagedom/blob/main/templates/README.md)**
 

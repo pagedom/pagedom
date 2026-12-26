@@ -9,6 +9,7 @@
 pub mod accessibility;
 mod block;
 mod book;
+pub mod diagnostics;
 mod floats;
 mod fonts;
 pub mod forms;
@@ -31,10 +32,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pagedom_css::{
-    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors, BorderSide, Borders,
-    BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection, GradientStop,
-    MixBlendMode, PageMarks, PageSize, PageStyle, Pt, RadialShape, RadialSize, StyleTree,
-    TextDecorationStyle, TextShadow,
+    BackgroundClip, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors,
+    BorderSide, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii, CounterStyle, Edges,
+    GradientDirection, GradientStop, MixBlendMode, PageMarks, PageSize, PageStyle, Pt, RadialShape,
+    RadialSize, StyleTree, TextDecorationStyle, TextShadow,
 };
 use pagedom_dom::Document;
 use parley::fontique::{
@@ -47,6 +48,10 @@ use crate::resources::AssetContext;
 pub use accessibility::{
     ArtifactKind, DocumentMetadata, FragmentTag, ListNumbering, StructNode, StructNodeId,
     StructRole, StructTree, TableHeaderScope, TextDirection, extract_document_metadata,
+};
+pub use diagnostics::{
+    Diagnostic, DiagnosticCode, DiagnosticCollector, DiagnosticSeverity, diagnostics_to_json,
+    is_remote_url, normalize_diagnostics,
 };
 pub use media::ImageSource;
 pub use resources::{MemoryResourceLoader, ResourceKind, ResourceLoader};
@@ -525,6 +530,14 @@ pub enum FragmentKind {
     },
     /// Pops the most recently pushed box `DeviceCMYK` override.
     PopBoxCmyk,
+    /// Pushes a `background-clip` (`padding-box` or `content-box`) scope for enclosed
+    /// [`Self::Box`] solid backgrounds and gradient/image layers.
+    PushBgClip {
+        clip: BackgroundClip,
+        padding: Edges,
+    },
+    /// Pops the most recently pushed `background-clip` scope.
+    PopBgClip,
     /// Stroked CSS `outline` drawn outside `fragment.rect` (border box) with zero layout impact.
     Outline {
         side: BorderSide,
@@ -640,6 +653,10 @@ impl PrepressSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageFragment {
     pub page_number: usize,
+    /// Display page number (`counter(page)` respecting `counter-reset: page`), 1-based by default.
+    pub display_page_number: i32,
+    /// Counter formatting style resolved from `@page` margin-box `counter(page, <style>)` (default `Decimal`).
+    pub page_counter_style: CounterStyle,
     pub page_name: Option<String>,
     pub is_blank: bool,
     pub style: PageStyle,
@@ -662,6 +679,8 @@ pub struct LayoutDocument {
     /// Decoded SFNT binaries of custom & `@font-face` fonts active during layout
     /// (forwarded to the PDF backend so inline `<svg><text>` can render without system fonts).
     pub custom_fonts: Vec<Arc<[u8]>>,
+    /// Deterministic, sorted, deduplicated non-fatal diagnostics collected during layout.
+    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Microsecond timing breakdown of the layout pass for profiling & flamegraphs.
@@ -799,7 +818,39 @@ pub fn layout_document_profiled_with_resources(
     resource_loader: Option<&dyn ResourceLoader>,
     enable_tagging: bool,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
-    let assets = AssetContext::new(base_dir, resource_loader);
+    layout_document_profiled_with_diagnostics(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        max_nesting_depth,
+        base_dir,
+        resource_loader,
+        enable_tagging,
+        None,
+    )
+}
+
+/// Performs fragmentation-first layout while optionally writing diagnostics into `collector`
+/// (without draining `collector`, so callers can merge stylesheet/attachment diagnostics).
+/// When `collector` is `None`, diagnostic preflight passes are skipped with zero overhead.
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] or [`LayoutError::NestingDepthExceeded`]
+/// if configured budgets are exceeded.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_profiled_with_diagnostics(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    base_dir: Option<&Path>,
+    resource_loader: Option<&dyn ResourceLoader>,
+    enable_tagging: bool,
+    collector: Option<&DiagnosticCollector>,
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    let assets = AssetContext::new(base_dir, resource_loader).with_diagnostics(collector);
     let mut scoped_font_cx = if style_tree.font_faces().is_empty() {
         None
     } else {
@@ -808,6 +859,9 @@ pub fn layout_document_profiled_with_resources(
         Some(isolated)
     };
     let active_font_cx = scoped_font_cx.as_mut().unwrap_or(font_cx);
+    if let Some(diag) = collector {
+        collect_missing_font_family_diagnostics(doc, style_tree, active_font_cx, diag);
+    }
     let custom_fonts = active_font_cx.custom_font_bytes();
     let worker_sync = active_font_cx.worker_sync();
     let (mut layout, timings) = block::layout_tree(
@@ -820,8 +874,186 @@ pub fn layout_document_profiled_with_resources(
         assets,
         enable_tagging,
     )?;
+    if let Some(diag) = collector {
+        accessibility::collect_accessibility_diagnostics(doc, style_tree, &layout.metadata, diag);
+        collect_box_overflow_diagnostics(&layout, diag);
+    }
     layout.custom_fonts = custom_fonts;
     Ok((layout, timings))
+}
+
+fn is_generic_font_family(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "" | "serif"
+            | "sans-serif"
+            | "monospace"
+            | "cursive"
+            | "fantasy"
+            | "system-ui"
+            | "ui-serif"
+            | "ui-sans-serif"
+            | "ui-monospace"
+            | "ui-rounded"
+            | "emoji"
+            | "math"
+            | "fangsong"
+            | "-apple-system"
+            | "blinkmacsystemfont"
+    )
+}
+
+fn collect_missing_font_family_diagnostics(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    collector: &DiagnosticCollector,
+) {
+    use std::collections::{BTreeSet, HashMap};
+
+    let mut availability: HashMap<String, bool> = HashMap::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
+    let start = doc.body().unwrap_or_else(|| doc.root());
+    for node_id in doc.descendants(start) {
+        if doc.element(node_id).is_none() {
+            continue;
+        }
+        let style = style_tree.get(node_id);
+        if style.display == pagedom_css::Display::None {
+            continue;
+        }
+        let mut primary_explicit: Option<(&str, String)> = None;
+        let mut any_explicit_available = false;
+        for raw_family in style.font_family.iter() {
+            let trimmed = raw_family.trim().trim_matches(|c| c == '"' || c == '\'');
+            if is_generic_font_family(trimmed) {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            let exists = *availability.entry(key.clone()).or_insert_with(|| {
+                font_cx
+                    .as_parley_mut()
+                    .collection
+                    .family_id(trimmed)
+                    .is_some()
+            });
+            if exists {
+                any_explicit_available = true;
+                break;
+            }
+            if primary_explicit.is_none() {
+                primary_explicit = Some((trimmed, key));
+            }
+        }
+        if !any_explicit_available
+            && let Some((trimmed, key)) = primary_explicit
+            && reported.insert(key)
+        {
+            collector.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::MissingFontFamily,
+                format!("requested font-family '{trimmed}' is not installed or registered"),
+                Some(trimmed.to_owned()),
+                None,
+            ));
+        }
+    }
+}
+
+fn collect_box_overflow_diagnostics(layout: &LayoutDocument, collector: &DiagnosticCollector) {
+    const OVERFLOW_EPSILON_PT: f32 = 1.0;
+
+    for page in &layout.pages {
+        let content_right = page.style.size.width.raw() - page.style.margin.right.raw();
+        let content_bottom = page.style.size.height.raw() - page.style.margin.bottom.raw();
+        let mut clip_depth = 0usize;
+        let mut overflow_x = false;
+        let mut overflow_y = false;
+
+        for frag in &page.fragments {
+            match &frag.kind {
+                FragmentKind::PushClip { .. } | FragmentKind::PushClipPath { .. } => {
+                    clip_depth += 1;
+                    continue;
+                }
+                FragmentKind::PopClip => {
+                    clip_depth = clip_depth.saturating_sub(1);
+                    continue;
+                }
+                FragmentKind::TextLine { .. } | FragmentKind::Image { .. } => {}
+                FragmentKind::Box { .. } => {
+                    // Skip page-level/margin-box artifacts.
+                    if matches!(frag.tag, FragmentTag::Artifact(_)) {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+
+            if clip_depth > 0 || matches!(frag.tag, FragmentTag::Artifact(_)) {
+                continue;
+            }
+            if frag.rect.width.raw() <= 0.0 || frag.rect.height.raw() <= 0.0 {
+                continue;
+            }
+            let effective_width = match &frag.kind {
+                FragmentKind::TextLine { runs, .. } => runs
+                    .iter()
+                    .map(|r| r.x_offset.raw() + r.advance.raw())
+                    .fold(frag.rect.width.raw(), f32::max),
+                _ => frag.rect.width.raw(),
+            };
+            // Ignore margin-box fragments that naturally sit outside the printable area.
+            let content_left = page.style.margin.left.raw();
+            let content_top = page.style.margin.top.raw();
+            if frag.rect.y.raw() < content_top - OVERFLOW_EPSILON_PT
+                || frag.rect.y.raw() > content_bottom + OVERFLOW_EPSILON_PT
+            {
+                continue;
+            }
+            if frag.rect.x.raw() < content_left - OVERFLOW_EPSILON_PT
+                && frag.rect.x.raw() + effective_width <= content_left + OVERFLOW_EPSILON_PT
+            {
+                continue;
+            }
+
+            if !overflow_x
+                && frag.rect.x.raw() + effective_width > content_right + OVERFLOW_EPSILON_PT
+            {
+                let excess = frag.rect.x.raw() + effective_width - content_right;
+                collector.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::BoxOverflow,
+                    format!(
+                        "content overflows printable page width by {excess:.1}pt on page {}",
+                        page.page_number
+                    ),
+                    None,
+                    Some(page.page_number),
+                ));
+                overflow_x = true;
+            }
+            if !overflow_y
+                && frag.rect.y.raw() + frag.rect.height.raw() > content_bottom + OVERFLOW_EPSILON_PT
+            {
+                let excess = frag.rect.y.raw() + frag.rect.height.raw() - content_bottom;
+                collector.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::BoxOverflow,
+                    format!(
+                        "content overflows printable page height by {excess:.1}pt on page {}",
+                        page.page_number
+                    ),
+                    None,
+                    Some(page.page_number),
+                ));
+                overflow_y = true;
+            }
+            if overflow_x && overflow_y {
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

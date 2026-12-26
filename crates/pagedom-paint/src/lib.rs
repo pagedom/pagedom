@@ -4,10 +4,10 @@
 //! commands, making page rendering trivially parallelizable in later phases.
 
 use pagedom_css::{
-    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors, BorderSide,
-    BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection,
-    GradientStop, HorizontalSide, MixBlendMode, PageMarks, PageSize, Pt, RadialShape, RadialSize,
-    TextDecorationStyle, VerticalSide,
+    BackgroundClip, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors,
+    BorderSide, BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii,
+    CounterStyle, Edges, GradientDirection, GradientStop, HorizontalSide, MixBlendMode, PageMarks,
+    PageSize, Pt, RadialShape, RadialSize, TextDecorationStyle, VerticalSide,
 };
 use pagedom_layout::{
     ArtifactKind, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
@@ -154,6 +154,10 @@ pub enum DrawCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageDisplayList {
     pub page_number: usize,
+    /// Display page number (`counter(page)` respecting `counter-reset: page`).
+    pub display_page_number: i32,
+    /// CSS counter style used for native PDF `/PageLabels`.
+    pub page_counter_style: CounterStyle,
     pub size: PageSize,
     /// Finished PDF `/TrimBox` when pre-press `bleed` or `marks` expand the `MediaBox`.
     pub trim_box: Option<Rect>,
@@ -179,6 +183,7 @@ fn push_with_cmyk(out: &mut Vec<DrawCommand>, cmyk: Option<CmykColor>, cmd: Draw
 pub fn paint_page(page: &PageFragment) -> PageDisplayList {
     let mut commands = Vec::with_capacity(page.fragments.len());
     let mut cmyk_stack: Vec<(Option<CmykColor>, BorderCmykColors)> = Vec::new();
+    let mut bg_clip_stack: Vec<(BackgroundClip, Edges)> = Vec::new();
 
     let prepress = page.prepress;
     let has_prepress = !prepress.is_empty();
@@ -245,6 +250,23 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                         &mut commands,
                     );
 
+                    let bg_clip_spec = bg_clip_stack.last().copied();
+                    let bg_clip_rect_radii = bg_clip_spec.and_then(|(clip, padding)| {
+                        compute_background_clip_rect(
+                            fragment.rect,
+                            *borders,
+                            padding,
+                            *border_radius,
+                            clip,
+                        )
+                    });
+                    if let Some((clip_rect, clip_radii)) = bg_clip_rect_radii {
+                        commands.push(DrawCommand::PushClip {
+                            rect: clip_rect,
+                            radii: clip_radii,
+                        });
+                    }
+
                     // 2. Solid background-color fill.
                     if background.a > 0 {
                         let cmd = if border_radius.is_zero() {
@@ -273,6 +295,10 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                             fragment.tag,
                             &mut commands,
                         );
+                    }
+
+                    if bg_clip_rect_radii.is_some() {
+                        commands.push(DrawCommand::PopClip);
                     }
 
                     // 4. Inset box-shadows (painted above background, below borders, clipped to padding box).
@@ -397,6 +423,12 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             FragmentKind::PopBoxCmyk => {
                 cmyk_stack.pop();
             }
+            FragmentKind::PushBgClip { clip, padding } => {
+                bg_clip_stack.push((*clip, *padding));
+            }
+            FragmentKind::PopBgClip => {
+                bg_clip_stack.pop();
+            }
             FragmentKind::PushOpacity(o) => commands.push(DrawCommand::PushOpacity(*o)),
             FragmentKind::PopOpacity => commands.push(DrawCommand::PopOpacity),
             FragmentKind::PushBlendMode(mode) => commands.push(DrawCommand::PushBlendMode(*mode)),
@@ -418,12 +450,52 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 
     PageDisplayList {
         page_number: page.page_number,
+        display_page_number: page.display_page_number,
+        page_counter_style: page.page_counter_style,
         size: page_size,
         trim_box,
         bleed_box,
         commands,
         links,
     }
+}
+
+/// Computes the clipped `(rect, radii)` for `background-clip: padding-box | content-box`.
+fn compute_background_clip_rect(
+    rect: Rect,
+    borders: Borders,
+    padding: Edges,
+    radii: CornerRadii,
+    clip: BackgroundClip,
+) -> Option<(Rect, CornerRadii)> {
+    let bw = borders.widths();
+    let (top, right, bottom, left) = match clip {
+        BackgroundClip::BorderBox => return None,
+        BackgroundClip::PaddingBox => {
+            (bw.top.raw(), bw.right.raw(), bw.bottom.raw(), bw.left.raw())
+        }
+        BackgroundClip::ContentBox => (
+            bw.top.raw() + padding.top.raw(),
+            bw.right.raw() + padding.right.raw(),
+            bw.bottom.raw() + padding.bottom.raw(),
+            bw.left.raw() + padding.left.raw(),
+        ),
+    };
+    let cw = (rect.width.raw() - left - right).max(0.0);
+    let ch = (rect.height.raw() - top - bottom).max(0.0);
+    let clipped = Rect {
+        x: Pt(rect.x.raw() + left),
+        y: Pt(rect.y.raw() + top),
+        width: Pt(cw),
+        height: Pt(ch),
+    };
+    let adjusted_radii = CornerRadii {
+        top_left: Pt((radii.top_left.raw() - left.max(top)).max(0.0)),
+        top_right: Pt((radii.top_right.raw() - right.max(top)).max(0.0)),
+        bottom_right: Pt((radii.bottom_right.raw() - right.max(bottom)).max(0.0)),
+        bottom_left: Pt((radii.bottom_left.raw() - left.max(bottom)).max(0.0)),
+    };
+    Some((clipped, adjusted_radii))
 }
 
 /// Emits CSS `text-shadow` passes in reverse author order behind a glyph run, tagged as
@@ -1753,6 +1825,8 @@ mod tests {
     fn paints_box_fill_and_mixed_border_styles() {
         let page = PageFragment {
             page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
             page_name: None,
             is_blank: false,
             style: PageStyle::default(),
@@ -1814,6 +1888,8 @@ mod tests {
 
         let page = PageFragment {
             page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
             page_name: None,
             is_blank: false,
             style: PageStyle::default(),

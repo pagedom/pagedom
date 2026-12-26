@@ -2,9 +2,9 @@
 //! (`calc()`, `min()`, `max()`, `clamp()`).
 //!
 //! Supports `+`, `-`, `*`, `/`, parenthesized sub-expressions, nested math
-//! functions, all Pagedom length units (`pt`, `px`, `mm`, `cm`, `in`, `em`, `rem`),
-//! percentages (`%`), and unitless numbers with strict dimensional checking and
-//! recursion depth bounds.
+//! functions, all Pagedom length units (`pt`, `px`, `mm`, `cm`, `in`, `pc`, `Q`, `em`, `rem`,
+//! `ch`, `ex`, `lh`, `rlh`, `vw`, `vh`, `vmin`, `vmax`), percentages (`%`), and unitless numbers
+//! with strict dimensional checking and recursion depth bounds.
 
 use std::sync::Arc;
 
@@ -15,15 +15,114 @@ use crate::{CalcSize, CssParseError, Pt};
 /// Hard recursion depth limit protecting against maliciously nested `calc((((...))))`.
 const MAX_CALC_DEPTH: usize = 32;
 
-/// Parsed CSS length math expression tree (unresolved `em`/`rem`/`%`).
+/// Extra CSS Values & Units Level 4 context passed during cascade resolution.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnitContext {
+    pub em: Pt,
+    pub rem: Pt,
+    pub lh: Pt,
+    pub rlh: Pt,
+    pub vw_100: Pt,
+    pub vh_100: Pt,
+}
+
+impl UnitContext {
+    /// Creates a [`UnitContext`] using default `1.2 * em` / `1.2 * rem` line-heights and
+    /// standard A4 content box dimensions (`451.28pt × 697.89pt`) as viewport fallbacks.
+    #[must_use]
+    pub fn from_fonts(em: Pt, rem: Pt) -> Self {
+        Self {
+            em,
+            rem,
+            lh: Pt(em.raw() * 1.2),
+            rlh: Pt(rem.raw() * 1.2),
+            vw_100: Pt(595.28 - 144.0),
+            vh_100: Pt(841.89 - 144.0),
+        }
+    }
+}
+
+/// Optional Level 4 font/viewport unit coefficients inside a [`CalcExpr::Linear`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ExtraUnits {
+    pub lh: f32,
+    pub rlh: f32,
+    pub vw: f32,
+    pub vh: f32,
+    pub vmin: f32,
+    pub vmax: f32,
+}
+
+impl ExtraUnits {
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.lh == 0.0
+            && self.rlh == 0.0
+            && self.vw == 0.0
+            && self.vh == 0.0
+            && self.vmin == 0.0
+            && self.vmax == 0.0
+    }
+
+    #[must_use]
+    pub fn all_finite(self) -> bool {
+        self.lh.is_finite()
+            && self.rlh.is_finite()
+            && self.vw.is_finite()
+            && self.vh.is_finite()
+            && self.vmin.is_finite()
+            && self.vmax.is_finite()
+    }
+
+    #[must_use]
+    pub fn resolve(self, ctx: UnitContext) -> f32 {
+        let vw = ctx.vw_100.raw() / 100.0;
+        let vh = ctx.vh_100.raw() / 100.0;
+        let vmin = vw.min(vh);
+        let vmax = vw.max(vh);
+        self.lh * ctx.lh.raw()
+            + self.rlh * ctx.rlh.raw()
+            + self.vw * vw
+            + self.vh * vh
+            + self.vmin * vmin
+            + self.vmax * vmax
+    }
+
+    #[must_use]
+    pub fn scale(self, factor: f32) -> Self {
+        Self {
+            lh: self.lh * factor,
+            rlh: self.rlh * factor,
+            vw: self.vw * factor,
+            vh: self.vh * factor,
+            vmin: self.vmin * factor,
+            vmax: self.vmax * factor,
+        }
+    }
+
+    #[must_use]
+    pub fn add_units(self, rhs: Self) -> Self {
+        Self {
+            lh: self.lh + rhs.lh,
+            rlh: self.rlh + rhs.rlh,
+            vw: self.vw + rhs.vw,
+            vh: self.vh + rhs.vh,
+            vmin: self.vmin + rhs.vmin,
+            vmax: self.vmax + rhs.vmax,
+        }
+    }
+}
+
+/// Parsed CSS length math expression tree (unresolved `em`/`rem`/`%`/Level-4 units).
 #[derive(Debug, Clone, PartialEq)]
 pub enum CalcExpr {
-    /// Linear combination `pt + em * font_size + rem * root_font_size + (percent / 100) * ref`.
+    /// Linear combination `pt + em * font_size + rem * root_font_size + extra + (percent / 100) * ref`.
     Linear {
         pt: f32,
         em: f32,
         rem: f32,
         percent: f32,
+        extra: ExtraUnits,
     },
     Min(Vec<Self>),
     Max(Vec<Self>),
@@ -38,50 +137,55 @@ impl CalcExpr {
     /// Evaluates this expression into PDF points given `em`, `rem`, and `percent_base`.
     #[must_use]
     pub fn resolve(&self, em_font_size: Pt, rem_font_size: Pt, percent_base: Pt) -> Pt {
+        self.resolve_with_context(
+            UnitContext::from_fonts(em_font_size, rem_font_size),
+            percent_base,
+        )
+    }
+
+    /// Evaluates this expression into PDF points given a full [`UnitContext`] and `percent_base`.
+    #[must_use]
+    pub fn resolve_with_context(&self, ctx: UnitContext, percent_base: Pt) -> Pt {
         match self {
             Self::Linear {
                 pt,
                 em,
                 rem,
                 percent,
+                extra,
             } => {
                 let raw = *pt
-                    + *em * em_font_size.raw()
-                    + *rem * rem_font_size.raw()
+                    + *em * ctx.em.raw()
+                    + *rem * ctx.rem.raw()
+                    + extra.resolve(ctx)
                     + (*percent / 100.0) * percent_base.raw();
                 Pt(if raw.is_finite() { raw } else { 0.0 })
             }
             Self::Min(items) => {
                 let v = items
                     .iter()
-                    .map(|item| {
-                        item.resolve(em_font_size, rem_font_size, percent_base)
-                            .raw()
-                    })
+                    .map(|item| item.resolve_with_context(ctx, percent_base).raw())
                     .fold(f32::INFINITY, f32::min);
                 Pt(if v.is_finite() { v } else { 0.0 })
             }
             Self::Max(items) => {
                 let v = items
                     .iter()
-                    .map(|item| {
-                        item.resolve(em_font_size, rem_font_size, percent_base)
-                            .raw()
-                    })
+                    .map(|item| item.resolve_with_context(ctx, percent_base).raw())
                     .fold(f32::NEG_INFINITY, f32::max);
                 Pt(if v.is_finite() { v } else { 0.0 })
             }
             Self::Clamp { min, val, max } => {
-                let lo = min.resolve(em_font_size, rem_font_size, percent_base).raw();
-                let v = val.resolve(em_font_size, rem_font_size, percent_base).raw();
-                let hi = max.resolve(em_font_size, rem_font_size, percent_base).raw();
+                let lo = min.resolve_with_context(ctx, percent_base).raw();
+                let v = val.resolve_with_context(ctx, percent_base).raw();
+                let hi = max.resolve_with_context(ctx, percent_base).raw();
                 let clamped = v.min(hi).max(lo);
                 Pt(if clamped.is_finite() { clamped } else { 0.0 })
             }
         }
     }
 
-    /// Evaluates this expression if and only if it uses no `em`, `rem`, or `%` terms.
+    /// Evaluates this expression if and only if it uses no relative or `%` terms.
     #[must_use]
     pub fn resolve_absolute(&self) -> Option<Pt> {
         match self {
@@ -90,8 +194,10 @@ impl CalcExpr {
                 em,
                 rem,
                 percent,
+                extra,
             } => {
-                if *em == 0.0 && *rem == 0.0 && *percent == 0.0 && pt.is_finite() {
+                if *em == 0.0 && *rem == 0.0 && *percent == 0.0 && extra.is_zero() && pt.is_finite()
+                {
                     Some(Pt(*pt))
                 } else {
                     None
@@ -125,14 +231,22 @@ impl CalcExpr {
     /// (retaining only percentage terms for layout-time resolution).
     #[must_use]
     pub fn to_calc_size(&self, em_font_size: Pt, rem_font_size: Pt) -> CalcSize {
+        self.to_calc_size_with_context(UnitContext::from_fonts(em_font_size, rem_font_size))
+    }
+
+    /// Folds font-relative and viewport-relative units against `ctx` into a [`CalcSize`]
+    /// (retaining only percentage terms for layout-time resolution).
+    #[must_use]
+    pub fn to_calc_size_with_context(&self, ctx: UnitContext) -> CalcSize {
         match self {
             Self::Linear {
                 pt,
                 em,
                 rem,
                 percent,
+                extra,
             } => {
-                let abs = *pt + *em * em_font_size.raw() + *rem * rem_font_size.raw();
+                let abs = *pt + *em * ctx.em.raw() + *rem * ctx.rem.raw() + extra.resolve(ctx);
                 CalcSize::Linear {
                     percent: if percent.is_finite() { *percent } else { 0.0 },
                     length: Pt(if abs.is_finite() { abs } else { 0.0 }),
@@ -141,7 +255,7 @@ impl CalcExpr {
             Self::Min(items) => {
                 let resolved: Vec<CalcSize> = items
                     .iter()
-                    .map(|i| i.to_calc_size(em_font_size, rem_font_size))
+                    .map(|i| i.to_calc_size_with_context(ctx))
                     .collect();
                 if resolved.iter().all(CalcSize::is_percent_free) {
                     let v = resolved
@@ -159,7 +273,7 @@ impl CalcExpr {
             Self::Max(items) => {
                 let resolved: Vec<CalcSize> = items
                     .iter()
-                    .map(|i| i.to_calc_size(em_font_size, rem_font_size))
+                    .map(|i| i.to_calc_size_with_context(ctx))
                     .collect();
                 if resolved.iter().all(CalcSize::is_percent_free) {
                     let v = resolved
@@ -175,9 +289,9 @@ impl CalcExpr {
                 }
             }
             Self::Clamp { min, val, max } => {
-                let lo = min.to_calc_size(em_font_size, rem_font_size);
-                let v = val.to_calc_size(em_font_size, rem_font_size);
-                let hi = max.to_calc_size(em_font_size, rem_font_size);
+                let lo = min.to_calc_size_with_context(ctx);
+                let v = val.to_calc_size_with_context(ctx);
+                let hi = max.to_calc_size_with_context(ctx);
                 if lo.is_percent_free() && v.is_percent_free() && hi.is_percent_free() {
                     let clamped = v
                         .evaluate(Pt::ZERO)
@@ -209,12 +323,14 @@ impl CalcExpr {
                 em,
                 rem,
                 percent,
+                extra,
             } => {
                 let res = Self::Linear {
                     pt: *pt * factor,
                     em: *em * factor,
                     rem: *rem * factor,
                     percent: *percent * factor,
+                    extra: extra.scale(factor),
                 };
                 if res.all_finite() {
                     Ok(res)
@@ -266,7 +382,14 @@ impl CalcExpr {
                 em,
                 rem,
                 percent,
-            } => pt.is_finite() && em.is_finite() && rem.is_finite() && percent.is_finite(),
+                extra,
+            } => {
+                pt.is_finite()
+                    && em.is_finite()
+                    && rem.is_finite()
+                    && percent.is_finite()
+                    && extra.all_finite()
+            }
             Self::Min(items) | Self::Max(items) => items.iter().all(Self::all_finite),
             Self::Clamp { min, val, max } => {
                 min.all_finite() && val.all_finite() && max.all_finite()
@@ -282,12 +405,14 @@ impl CalcExpr {
                     em: lhs_em,
                     rem: lhs_root_em,
                     percent: lhs_percent,
+                    extra: lhs_extra,
                 },
                 Self::Linear {
                     pt: rhs_points,
                     em: rhs_em,
                     rem: rhs_root_em,
                     percent: rhs_percent,
+                    extra: rhs_extra,
                 },
             ) => {
                 let out = Self::Linear {
@@ -295,6 +420,7 @@ impl CalcExpr {
                     em: lhs_em + rhs_em,
                     rem: lhs_root_em + rhs_root_em,
                     percent: lhs_percent + rhs_percent,
+                    extra: lhs_extra.add_units(rhs_extra),
                 };
                 if out.all_finite() {
                     Ok(out)
@@ -329,6 +455,7 @@ impl CalcExpr {
                         em: 0.0,
                         rem: 0.0,
                         percent: 0.0,
+                        extra: ExtraUnits::default(),
                     })
                 } else {
                     Err(CssParseError)
@@ -466,6 +593,7 @@ fn parse_min_max_args(
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: ExtraUnits::default(),
                 }));
             }
             Ok(MathValue::Length(if is_max {
@@ -499,6 +627,7 @@ fn parse_clamp_args(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: ExtraUnits::default(),
                 }));
             }
             Ok(MathValue::Length(CalcExpr::Clamp {
@@ -612,6 +741,7 @@ fn parse_calc_product(
     Ok(lhs)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValue, CssParseError> {
     if depth >= MAX_CALC_DEPTH {
         return Err(CssParseError);
@@ -630,12 +760,14 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
             if !value.is_finite() {
                 return Err(CssParseError);
             }
+            let zero = ExtraUnits::default();
             let expr = if unit.eq_ignore_ascii_case("pt") {
                 CalcExpr::Linear {
                     pt: value,
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: zero,
                 }
             } else if unit.eq_ignore_ascii_case("px") {
                 CalcExpr::Linear {
@@ -643,6 +775,7 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: zero,
                 }
             } else if unit.eq_ignore_ascii_case("mm") {
                 CalcExpr::Linear {
@@ -650,6 +783,7 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: zero,
                 }
             } else if unit.eq_ignore_ascii_case("cm") {
                 CalcExpr::Linear {
@@ -657,6 +791,7 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: zero,
                 }
             } else if unit.eq_ignore_ascii_case("in") {
                 CalcExpr::Linear {
@@ -664,6 +799,23 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: 0.0,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: zero,
+                }
+            } else if unit.eq_ignore_ascii_case("pc") {
+                CalcExpr::Linear {
+                    pt: value * 12.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: zero,
+                }
+            } else if unit.eq_ignore_ascii_case("q") {
+                CalcExpr::Linear {
+                    pt: value * (72.0 / 101.6),
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: zero,
                 }
             } else if unit.eq_ignore_ascii_case("em") {
                 CalcExpr::Linear {
@@ -671,6 +823,15 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: value,
                     rem: 0.0,
                     percent: 0.0,
+                    extra: zero,
+                }
+            } else if unit.eq_ignore_ascii_case("ch") || unit.eq_ignore_ascii_case("ex") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: value * 0.5,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: zero,
                 }
             } else if unit.eq_ignore_ascii_case("rem") {
                 CalcExpr::Linear {
@@ -678,6 +839,61 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                     em: 0.0,
                     rem: value,
                     percent: 0.0,
+                    extra: zero,
+                }
+            } else if unit.eq_ignore_ascii_case("lh") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: ExtraUnits { lh: value, ..zero },
+                }
+            } else if unit.eq_ignore_ascii_case("rlh") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: ExtraUnits { rlh: value, ..zero },
+                }
+            } else if unit.eq_ignore_ascii_case("vw") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: ExtraUnits { vw: value, ..zero },
+                }
+            } else if unit.eq_ignore_ascii_case("vh") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: ExtraUnits { vh: value, ..zero },
+                }
+            } else if unit.eq_ignore_ascii_case("vmin") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: ExtraUnits {
+                        vmin: value,
+                        ..zero
+                    },
+                }
+            } else if unit.eq_ignore_ascii_case("vmax") {
+                CalcExpr::Linear {
+                    pt: 0.0,
+                    em: 0.0,
+                    rem: 0.0,
+                    percent: 0.0,
+                    extra: ExtraUnits {
+                        vmax: value,
+                        ..zero
+                    },
                 }
             } else {
                 return Err(CssParseError);
@@ -693,6 +909,7 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                 em: 0.0,
                 rem: 0.0,
                 percent: unit_value * 100.0,
+                extra: ExtraUnits::default(),
             }))
         }
         Token::ParenthesisBlock => input

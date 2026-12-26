@@ -293,6 +293,44 @@ struct PageMarginJob {
     entry_running: HashMap<String, BlockNode>,
 }
 
+/// Extracts the explicit CSS `counter(page, <style>)` style from `@page` margin boxes
+/// in a deterministic priority order so native PDF `/PageLabels` match the rendered page numbers.
+fn detect_page_counter_style(margin_boxes: &[MarginBoxStyle]) -> pagedom_css::CounterStyle {
+    const ORDER: [MarginBoxKind; 16] = [
+        MarginBoxKind::BottomCenter,
+        MarginBoxKind::BottomRight,
+        MarginBoxKind::BottomLeft,
+        MarginBoxKind::BottomRightCorner,
+        MarginBoxKind::BottomLeftCorner,
+        MarginBoxKind::TopCenter,
+        MarginBoxKind::TopRight,
+        MarginBoxKind::TopLeft,
+        MarginBoxKind::TopRightCorner,
+        MarginBoxKind::TopLeftCorner,
+        MarginBoxKind::RightMiddle,
+        MarginBoxKind::RightTop,
+        MarginBoxKind::RightBottom,
+        MarginBoxKind::LeftMiddle,
+        MarginBoxKind::LeftTop,
+        MarginBoxKind::LeftBottom,
+    ];
+    for kind in ORDER {
+        if let Some(box_style) = margin_boxes.iter().find(|mb| mb.kind == kind)
+            && let ContentValue::Items(items) = &box_style.style.content
+        {
+            for item in items {
+                if let ContentItem::Counter { name, style } = item
+                    && name.eq_ignore_ascii_case("page")
+                    && *style != pagedom_css::CounterStyle::Decimal
+                {
+                    return *style;
+                }
+            }
+        }
+    }
+    pagedom_css::CounterStyle::Decimal
+}
+
 fn push_page_background(
     page: &mut PageFragment,
     background: pagedom_css::Color,
@@ -383,6 +421,8 @@ pub(crate) fn render_all_page_margin_boxes(
             } else {
                 current_display_page += 1;
             }
+            page.display_page_number = current_display_page;
+            page.page_counter_style = detect_page_counter_style(&resolved.margin_boxes);
 
             let prepress = crate::PrepressSettings {
                 bleed: resolved.bleed.effective(resolved.marks),
@@ -441,7 +481,7 @@ pub(crate) fn render_all_page_margin_boxes(
         let mut current_display_page: i32 = 0;
         let mut jobs = Vec::with_capacity(pages.len());
 
-        for (page_idx, page) in pages.iter().enumerate() {
+        for (page_idx, page) in pages.iter_mut().enumerate() {
             let resolved =
                 style_tree.resolve_page(page.page_number, page.page_name.as_deref(), page.is_blank);
 
@@ -455,6 +495,8 @@ pub(crate) fn render_all_page_margin_boxes(
             } else {
                 current_display_page += 1;
             }
+            page.display_page_number = current_display_page;
+            page.page_counter_style = detect_page_counter_style(&resolved.margin_boxes);
 
             let prepress = crate::PrepressSettings {
                 bleed: resolved.bleed.effective(resolved.marks),

@@ -225,12 +225,11 @@ pub(crate) fn layout_float_box(
     let margin_v = style.margin.vertical().raw();
     let avail_border_w = (container_w.raw() - margin_h).max(1.0);
 
-    let mut border_box_w = if let Some(spec_w) = style.width.resolve(container_w) {
-        match style.box_sizing {
-            BoxSizing::BorderBox => spec_w.raw().max(1.0),
-            BoxSizing::ContentBox => (spec_w.raw() + h_chrome).max(1.0),
-        }
-    } else {
+    let needs_intrinsic = matches!(style.width, SizeValue::Auto)
+        || style.width.is_intrinsic()
+        || style.min_width.is_intrinsic()
+        || style.max_width.is_intrinsic();
+    let intrinsic_border = if needs_intrinsic {
         let (min_outer, max_outer) = match child {
             BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
             BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
@@ -240,21 +239,37 @@ pub(crate) fn layout_float_box(
         };
         let min_border = (min_outer - margin_h).max(1.0);
         let max_border = (max_outer - margin_h).max(min_border);
+        Some((min_border, max_border))
+    } else {
+        None
+    };
+    let resolve_border_w = |sv: &SizeValue| -> Option<f32> {
+        match sv {
+            SizeValue::MinContent => intrinsic_border.map(|(min_b, _)| min_b),
+            SizeValue::MaxContent => intrinsic_border.map(|(_, max_b)| max_b),
+            SizeValue::FitContent => {
+                intrinsic_border.map(|(min_b, max_b)| min_b.max(avail_border_w.min(max_b)))
+            }
+            other => other
+                .resolve(container_w)
+                .map(|spec_w| match style.box_sizing {
+                    BoxSizing::BorderBox => spec_w.raw().max(1.0),
+                    BoxSizing::ContentBox => (spec_w.raw() + h_chrome).max(1.0),
+                }),
+        }
+    };
+
+    let mut border_box_w = if let Some(w) = resolve_border_w(&style.width) {
+        w.max(1.0)
+    } else {
+        let (min_border, max_border) = intrinsic_border.unwrap_or((1.0, 1.0));
         max_border.min(avail_border_w).max(min_border).max(1.0)
     };
 
-    if let Some(min_w) = style.min_width.resolve(container_w) {
-        let floor = match style.box_sizing {
-            BoxSizing::BorderBox => min_w.raw(),
-            BoxSizing::ContentBox => min_w.raw() + h_chrome,
-        };
+    if let Some(floor) = resolve_border_w(&style.min_width) {
         border_box_w = border_box_w.max(floor.max(1.0));
     }
-    if let Some(max_w) = style.max_width.resolve(container_w) {
-        let cap = match style.box_sizing {
-            BoxSizing::BorderBox => max_w.raw(),
-            BoxSizing::ContentBox => max_w.raw() + h_chrome,
-        };
+    if let Some(cap) = resolve_border_w(&style.max_width) {
         border_box_w = border_box_w.min(cap.max(1.0));
     }
 

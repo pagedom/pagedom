@@ -331,3 +331,35 @@ def test_resources_url_fetcher_and_document_overlay() -> None:
     assert stamped_pdf != base_doc.write_pdf()
 
 
+def test_diagnostics_and_dual_pdf_a3a_ua1() -> None:
+    html = """<!DOCTYPE html>
+    <html>
+      <body>
+        <h1>Heading</h1>
+        <h3>Skipped Level</h3>
+        <img src="missing.png" />
+      </body>
+    </html>"""
+    doc = HTML(string=html).render()
+    diags = doc.diagnostics
+    assert isinstance(diags, list)
+    codes = {d["code"] for d in diags}
+    assert "MissingResource" in codes
+    assert "AccessibilityIssue" in codes
+
+    clean_html = """<!DOCTYPE html>
+    <html lang="en">
+      <head><title>Dual Conformance</title></head>
+      <body><h1>Invoice</h1><p>Accessible + Archival.</p></body>
+    </html>"""
+    fx_xml = b'<rsm:CrossIndustryInvoice xmlns:rsm="urn:factur-x"/>'
+    pdf = HTML(string=clean_html).write_pdf(
+        pdf_standard="pdf/a-3a+ua-1",
+        attachments=[Attachment.factur_x(fx_xml)],
+    )
+    assert_valid_pdf(pdf)
+    assert b"pdfaid:part>3</pdfaid:part" in pdf
+    assert b"pdfuaid:part>1</pdfuaid:part" in pdf
+
+
+

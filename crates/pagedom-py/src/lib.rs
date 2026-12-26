@@ -240,6 +240,21 @@ impl PyDocument {
     }
 
     #[getter]
+    fn diagnostics<'py>(&self, py: Python<'py>) -> PyResult<Vec<Bound<'py, PyDict>>> {
+        let mut out = Vec::with_capacity(self.inner.diagnostics().len());
+        for diag in self.inner.diagnostics() {
+            let dict = PyDict::new(py);
+            dict.set_item("severity", diag.severity.as_str())?;
+            dict.set_item("code", diag.code.as_str())?;
+            dict.set_item("message", &diag.message)?;
+            dict.set_item("target", diag.target.as_deref())?;
+            dict.set_item("page", diag.page)?;
+            out.push(dict);
+        }
+        Ok(out)
+    }
+
+    #[getter]
     fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let meta = self.inner.metadata();
         let dict = PyDict::new(py);

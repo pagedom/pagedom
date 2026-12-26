@@ -181,6 +181,32 @@ pub enum WordBreak {
     KeepAll,
 }
 
+/// CSS `background-clip` painting area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundClip {
+    #[default]
+    BorderBox,
+    PaddingBox,
+    ContentBox,
+}
+
+/// Parses CSS `background-clip: border-box | padding-box | content-box`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if the value is not a recognized box keyword.
+pub fn parse_background_clip(input: &mut Parser<'_, '_>) -> Result<BackgroundClip, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("border-box") {
+        Ok(BackgroundClip::BorderBox)
+    } else if ident.eq_ignore_ascii_case("padding-box") {
+        Ok(BackgroundClip::PaddingBox)
+    } else if ident.eq_ignore_ascii_case("content-box") {
+        Ok(BackgroundClip::ContentBox)
+    } else {
+        Err(CssParseError)
+    }
+}
+
 /// CSS `overflow` / `overflow-x` / `overflow-y` property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overflow {

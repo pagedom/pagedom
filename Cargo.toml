@@ -16,7 +16,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
@@ -26,12 +26,12 @@ categories = ["text-processing", "rendering"]
 
 [workspace.dependencies]
 # Internal crates
-pagedom-dom = { version = "0.4.0", path = "crates/pagedom-dom" }
-pagedom-css = { version = "0.4.0", path = "crates/pagedom-css" }
-pagedom-layout = { version = "0.4.0", path = "crates/pagedom-layout" }
-pagedom-paint = { version = "0.4.0", path = "crates/pagedom-paint" }
-pagedom-pdf-backend = { version = "0.4.0", path = "crates/pagedom-pdf-backend" }
-pagedom = { version = "0.4.0", path = "crates/pagedom" }
+pagedom-dom = { version = "0.5.0", path = "crates/pagedom-dom" }
+pagedom-css = { version = "0.5.0", path = "crates/pagedom-css" }
+pagedom-layout = { version = "0.5.0", path = "crates/pagedom-layout" }
+pagedom-paint = { version = "0.5.0", path = "crates/pagedom-paint" }
+pagedom-pdf-backend = { version = "0.5.0", path = "crates/pagedom-pdf-backend" }
+pagedom = { version = "0.5.0", path = "crates/pagedom" }
 
 # Shared external dependencies
 base64 = "0.22"

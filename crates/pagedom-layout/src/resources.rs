@@ -111,11 +111,15 @@ impl ResourceLoader for MemoryResourceLoader {
     }
 }
 
-/// Internal `Copy` context bundling optional filesystem `base_dir` and virtual [`ResourceLoader`].
+use crate::diagnostics::{Diagnostic, DiagnosticCollector};
+
+/// Internal `Copy` context bundling optional filesystem `base_dir`, virtual [`ResourceLoader`],
+/// and optional [`DiagnosticCollector`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AssetContext<'a> {
     pub base_dir: Option<&'a Path>,
     pub loader: Option<&'a dyn ResourceLoader>,
+    pub diagnostics: Option<&'a DiagnosticCollector>,
 }
 
 impl<'a> AssetContext<'a> {
@@ -124,7 +128,26 @@ impl<'a> AssetContext<'a> {
         base_dir: Option<&'a Path>,
         loader: Option<&'a dyn ResourceLoader>,
     ) -> Self {
-        Self { base_dir, loader }
+        Self {
+            base_dir,
+            loader,
+            diagnostics: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn with_diagnostics(
+        mut self,
+        diagnostics: Option<&'a DiagnosticCollector>,
+    ) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    pub(crate) fn record_diagnostic(self, diagnostic: Diagnostic) {
+        if let Some(collector) = self.diagnostics {
+            collector.push(diagnostic);
+        }
     }
 
     /// Attempts to load `url` via the virtual [`ResourceLoader`] if configured,

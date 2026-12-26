@@ -26,7 +26,7 @@ use krilla::metadata::{
 };
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
-use krilla::page::PageSettings;
+use krilla::page::{NumberingStyle, PageLabel, PageSettings};
 use krilla::paint::{
     Fill, FillRule, LineCap, LineJoin, LinearGradient, RadialGradient, SpreadMethod, Stop, Stroke,
     StrokeDash, SweepGradient,
@@ -41,8 +41,8 @@ use krilla::text::{Font, Glyph, GlyphId, Tag};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 use pagedom_css::{
-    BorderStyle, ClipFillRule, ClipPath, CmykColor, Color, CornerRadii, MixBlendMode, Pt,
-    ShapeRadius,
+    BorderStyle, ClipFillRule, ClipPath, CmykColor, Color, CornerRadii, CounterStyle, MixBlendMode,
+    Pt, ShapeRadius,
 };
 use pagedom_layout::{
     ArtifactKind, BookmarkItem, DocumentMetadata, FontRef, FragmentTag, ImageSource, LinkTarget,
@@ -82,6 +82,13 @@ pub enum PdfStandard {
     /// `krilla`'s `Archival::A3_A` validator: everything in PDF/A-2a plus Associated File (`/AF`,
     /// `/AFRelationship`) embedded attachments (e.g., Factur-X / `ZUGFeRD` electronic invoices).
     PdfA3a,
+    /// Strict PDF/A-2a (ISO 19005-2 Level A) + PDF/UA-1 (ISO 14289-1) dual conformance
+    /// validated simultaneously by `krilla`'s `Archival::A2_A` and `Accessibility::UA1` validators.
+    PdfA2aUa1,
+    /// Strict PDF/A-3a (ISO 19005-3 Level A) + PDF/UA-1 (ISO 14289-1) dual conformance
+    /// validated simultaneously by `krilla`'s `Archival::A3_A` and `Accessibility::UA1` validators
+    /// (enabling combined Factur-X / `ZUGFeRD` + ISO 14289-1 accessibility).
+    PdfA3aUa1,
     /// Strict PDF/A-4 (ISO 19005-4, PDF 2.0) archival conformance validated by `krilla`'s
     /// `Archival::A4` validator: emits PDF 2.0 without `/Info`, `pdfaid:part=4` / `rev=2020`,
     /// sRGB `OutputIntent`, creation date, disables image interpolation, and forbids embedded files.
@@ -96,17 +103,22 @@ pub enum PdfStandard {
 
 impl PdfStandard {
     /// Returns `true` when logical structure tagging is enabled
-    /// (`Tagged`, `PdfUa1`, `PdfA2a`, or `PdfA3a`).
+    /// (`Tagged`, `PdfUa1`, `PdfA2a`, `PdfA3a`, `PdfA2aUa1`, or `PdfA3aUa1`).
     #[must_use]
     pub const fn enables_tagging(self) -> bool {
         matches!(
             self,
-            Self::Tagged | Self::PdfUa1 | Self::PdfA2a | Self::PdfA3a
+            Self::Tagged
+                | Self::PdfUa1
+                | Self::PdfA2a
+                | Self::PdfA3a
+                | Self::PdfA2aUa1
+                | Self::PdfA3aUa1
         )
     }
 
     /// Returns `true` for PDF/A archival profiles (`PdfA2b`, `PdfA2a`, `PdfA3b`, `PdfA3a`,
-    /// `PdfA4`, `PdfA4f`, or `PdfA4e`).
+    /// `PdfA2aUa1`, `PdfA3aUa1`, `PdfA4`, `PdfA4f`, or `PdfA4e`).
     #[must_use]
     pub const fn is_pdf_a(self) -> bool {
         matches!(
@@ -115,6 +127,8 @@ impl PdfStandard {
                 | Self::PdfA2a
                 | Self::PdfA3b
                 | Self::PdfA3a
+                | Self::PdfA2aUa1
+                | Self::PdfA3aUa1
                 | Self::PdfA4
                 | Self::PdfA4f
                 | Self::PdfA4e
@@ -144,6 +158,8 @@ impl PdfStandard {
             Self::PdfA2a => "pdf/a-2a",
             Self::PdfA3b => "pdf/a-3b",
             Self::PdfA3a => "pdf/a-3a",
+            Self::PdfA2aUa1 => "pdf/a-2a+ua-1",
+            Self::PdfA3aUa1 => "pdf/a-3a+ua-1",
             Self::PdfA4 => "pdf/a-4",
             Self::PdfA4f => "pdf/a-4f",
             Self::PdfA4e => "pdf/a-4e",
@@ -189,6 +205,22 @@ impl PdfStandard {
             || s.eq_ignore_ascii_case("a3a")
         {
             Some(Self::PdfA3a)
+        } else if s.eq_ignore_ascii_case("pdf/a-2a+ua-1")
+            || s.eq_ignore_ascii_case("pdf/a-2a+pdf/ua-1")
+            || s.eq_ignore_ascii_case("pdf-a-2a+ua-1")
+            || s.eq_ignore_ascii_case("pdfa2a+ua1")
+            || s.eq_ignore_ascii_case("pdfa2a-ua1")
+            || s.eq_ignore_ascii_case("a2a+ua1")
+        {
+            Some(Self::PdfA2aUa1)
+        } else if s.eq_ignore_ascii_case("pdf/a-3a+ua-1")
+            || s.eq_ignore_ascii_case("pdf/a-3a+pdf/ua-1")
+            || s.eq_ignore_ascii_case("pdf-a-3a+ua-1")
+            || s.eq_ignore_ascii_case("pdfa3a+ua1")
+            || s.eq_ignore_ascii_case("pdfa3a-ua1")
+            || s.eq_ignore_ascii_case("a3a+ua1")
+        {
+            Some(Self::PdfA3aUa1)
         } else if s.eq_ignore_ascii_case("pdf/a-4")
             || s.eq_ignore_ascii_case("pdf-a-4")
             || s.eq_ignore_ascii_case("pdfa4")
@@ -714,6 +746,16 @@ pub fn emit_pdf_with_metadata(
             .with_archival_validator(Archival::A3_A)
             .finish()
             .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA2aUa1 => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A2_A)
+            .with_accessibility_validator(Accessibility::UA1)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA3aUa1 => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A3_A)
+            .with_accessibility_validator(Accessibility::UA1)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
         PdfStandard::PdfA4 => ConfigurationBuilder::new()
             .with_archival_validator(Archival::A4)
             .finish()
@@ -751,6 +793,10 @@ pub fn emit_pdf_with_metadata(
     let page_count = pages.len();
 
     let allow_device_cmyk = !metadata.standard.is_pdf_a();
+    let emit_page_labels = pages.iter().enumerate().any(|(i, p)| {
+        p.page_counter_style != CounterStyle::Decimal
+            || p.display_page_number != i32::try_from(i + 1).unwrap_or(i32::MAX)
+    });
 
     for page_dl in pages {
         let w = page_dl.size.width.raw();
@@ -761,6 +807,17 @@ pub fn emit_pdf_with_metadata(
                 width: w,
                 height: h,
             })?;
+        if emit_page_labels {
+            let style = match page_dl.page_counter_style {
+                CounterStyle::Decimal | CounterStyle::DecimalLeadingZero => NumberingStyle::Arabic,
+                CounterStyle::LowerRoman => NumberingStyle::LowerRoman,
+                CounterStyle::UpperRoman => NumberingStyle::UpperRoman,
+                CounterStyle::LowerAlpha => NumberingStyle::LowerAlpha,
+                CounterStyle::UpperAlpha => NumberingStyle::UpperAlpha,
+            };
+            let start = NonZeroU32::new(u32::try_from(page_dl.display_page_number).unwrap_or(1));
+            page_settings = page_settings.with_page_label(PageLabel::new(Some(style), None, start));
+        }
         if let Some(tb) = page_dl.trim_box
             && let Some(krect) =
                 KrillaRect::from_xywh(tb.x.raw(), tb.y.raw(), tb.width.raw(), tb.height.raw())
@@ -2636,6 +2693,8 @@ mod tests {
     fn emits_valid_deterministic_pdf_with_krilla() {
         let page = PageDisplayList {
             page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
             size: PageSize::A4,
             trim_box: None,
             bleed_box: None,
@@ -2718,11 +2777,14 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn emits_links_named_destinations_and_hierarchical_outlines() {
         use pagedom_layout::LinkAnnotation;
 
         let p1 = PageDisplayList {
             page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
             size: PageSize::A4,
             trim_box: None,
             bleed_box: None,
@@ -2759,6 +2821,8 @@ mod tests {
         };
         let p2 = PageDisplayList {
             page_number: 2,
+            display_page_number: 2,
+            page_counter_style: CounterStyle::Decimal,
             size: PageSize::A4.landscape(),
             trim_box: None,
             bleed_box: None,

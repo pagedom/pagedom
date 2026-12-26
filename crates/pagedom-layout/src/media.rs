@@ -11,10 +11,14 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use pagedom_css::{BackgroundImage, BoxSizing, ComputedStyle, ObjectFit, Pt, SizeValue, StyleTree};
+use pagedom_css::{
+    BackgroundImage, BackgroundPosition, BoxSizing, ComputedStyle, ObjectFit, Pt, SizeValue,
+    StyleTree,
+};
 use pagedom_dom::{Document, NodeId};
 
 use crate::accessibility::DomTagMap;
+use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, is_remote_url};
 use crate::resources::{AssetContext, ResourceKind};
 use crate::{FragmentTag, Rect, ResolvedBackgroundLayer, StructNodeId};
 
@@ -212,49 +216,139 @@ pub(crate) fn resolve_background_layers(
     out
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn load_image_src(src: &str, assets: AssetContext<'_>) -> Option<(ImageSource, Pt, Pt)> {
-    if let Some(rest) = src.strip_prefix("data:").or_else(|| {
-        src.get(..5)
-            .filter(|p| p.eq_ignore_ascii_case("data:"))
-            .map(|_| &src[5..])
-    }) {
-        return decode_data_uri(rest);
+    let trimmed_src = src.trim();
+    if trimmed_src.is_empty() {
+        return None;
     }
 
-    if let Some(bytes) = assets.load_virtual(ResourceKind::Image, src, MAX_IMAGE_BYTES) {
-        let stripped = src.split(['?', '#']).next().unwrap_or(src);
+    if let Some(rest) = trimmed_src.strip_prefix("data:").or_else(|| {
+        trimmed_src
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("data:"))
+            .map(|_| &trimmed_src[5..])
+    }) {
+        let decoded = decode_data_uri(rest);
+        if decoded.is_none() {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::InvalidImage,
+                "failed to decode data: URI image",
+                Some(truncated_target(trimmed_src)),
+                None,
+            ));
+        }
+        return decoded;
+    }
+
+    if let Some(bytes) = assets.load_virtual(ResourceKind::Image, trimmed_src, MAX_IMAGE_BYTES) {
+        let stripped = trimmed_src.split(['?', '#']).next().unwrap_or(trimmed_src);
         let hint_svg = stripped
             .rsplit('.')
             .next()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        return classify_and_measure_image(bytes, hint_svg);
+        let decoded = classify_and_measure_image(bytes, hint_svg);
+        if decoded.is_none() {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::InvalidImage,
+                format!("failed to decode image resource: {trimmed_src}"),
+                Some(trimmed_src.to_owned()),
+                None,
+            ));
+        }
+        return decoded;
     }
 
     // Disallow implicit remote network fetches in offline deterministic rendering.
-    let lower = src.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
+    if is_remote_url(trimmed_src) {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::BlockedRemoteResource,
+            format!("blocked remote image resource in offline mode: {trimmed_src}"),
+            Some(trimmed_src.to_owned()),
+            None,
+        ));
         return None;
     }
 
-    let base = assets.base_dir?;
-    let rel = src.strip_prefix("file://").unwrap_or(src);
+    let Some(base) = assets.base_dir else {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::MissingResource,
+            format!("could not resolve image resource: {trimmed_src}"),
+            Some(trimmed_src.to_owned()),
+            None,
+        ));
+        return None;
+    };
+    let rel = trimmed_src.strip_prefix("file://").unwrap_or(trimmed_src);
     let candidate = if Path::new(rel).is_absolute() {
         Path::new(rel).to_path_buf()
     } else {
         base.join(rel)
     };
 
-    let metadata = fs::metadata(&candidate).ok()?;
+    let Ok(metadata) = fs::metadata(&candidate) else {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::MissingResource,
+            format!("could not resolve image resource: {trimmed_src}"),
+            Some(trimmed_src.to_owned()),
+            None,
+        ));
+        return None;
+    };
     if !metadata.is_file()
         || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > MAX_IMAGE_BYTES
     {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::MissingResource,
+            format!("image resource is unavailable or exceeds size limit: {trimmed_src}"),
+            Some(trimmed_src.to_owned()),
+            None,
+        ));
         return None;
     }
-    let bytes = fs::read(&candidate).ok()?;
+    let Ok(bytes) = fs::read(&candidate) else {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::MissingResource,
+            format!("failed to read image resource: {trimmed_src}"),
+            Some(trimmed_src.to_owned()),
+            None,
+        ));
+        return None;
+    };
     let ext_svg = candidate
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-    classify_and_measure_image(bytes, ext_svg)
+    let decoded = classify_and_measure_image(bytes, ext_svg);
+    if decoded.is_none() {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::InvalidImage,
+            format!("failed to decode image resource: {trimmed_src}"),
+            Some(trimmed_src.to_owned()),
+            None,
+        ));
+    }
+    decoded
+}
+
+fn truncated_target(url: &str) -> String {
+    const MAX_LEN: usize = 64;
+    if url.len() <= MAX_LEN {
+        url.to_owned()
+    } else {
+        let mut end = MAX_LEN;
+        while !url.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &url[..end])
+    }
 }
 
 fn decode_data_uri(rest: &str) -> Option<(ImageSource, Pt, Pt)> {
@@ -506,7 +600,9 @@ pub(crate) fn resolve_replaced_content_size(
         .resolve(container_width)
         .map(|v| adjust_w(v.raw()));
     let css_h = match &style.height {
-        SizeValue::Auto => None,
+        SizeValue::Auto | SizeValue::MinContent | SizeValue::MaxContent | SizeValue::FitContent => {
+            None
+        }
         SizeValue::Length(pt) => Some(adjust_h(pt.raw())),
         SizeValue::Percent(pct) => container_height.map(|ch| adjust_h((pct / 100.0) * ch.raw())),
         SizeValue::Calc(expr) => {
@@ -610,13 +706,15 @@ pub(crate) fn resolve_replaced_content_size(
     (Pt(w.max(1.0)), Pt(h.max(1.0)))
 }
 
-/// Computes the destination draw rectangle and optional clip rectangle for `object-fit`.
+/// Computes the destination draw rectangle and optional clip rectangle for `object-fit`
+/// and `object-position`.
 #[must_use]
 pub(crate) fn compute_object_fit(
     content_rect: Rect,
     natural_w: Pt,
     natural_h: Pt,
     fit: ObjectFit,
+    position: BackgroundPosition,
 ) -> (Rect, Option<Rect>) {
     let cw = content_rect.width.raw();
     let ch = content_rect.height.raw();
@@ -638,15 +736,22 @@ pub(crate) fn compute_object_fit(
         other => other,
     };
 
+    let offset = |dw: f32, dh: f32| -> (f32, f32) {
+        let ox = position.x.resolve(Pt(cw - dw)).raw();
+        let oy = position.y.resolve(Pt(ch - dh)).raw();
+        (ox, oy)
+    };
+
     match effective_fit {
         ObjectFit::Fill | ObjectFit::ScaleDown => (content_rect, None),
         ObjectFit::Contain => {
             let scale = (cw / nw).min(ch / nh);
             let dw = nw * scale;
             let dh = nh * scale;
+            let (ox, oy) = offset(dw, dh);
             let draw = Rect {
-                x: Pt(content_rect.x.raw() + (cw - dw) * 0.5),
-                y: Pt(content_rect.y.raw() + (ch - dh) * 0.5),
+                x: Pt(content_rect.x.raw() + ox),
+                y: Pt(content_rect.y.raw() + oy),
                 width: Pt(dw),
                 height: Pt(dh),
             };
@@ -656,18 +761,20 @@ pub(crate) fn compute_object_fit(
             let scale = (cw / nw).max(ch / nh);
             let dw = nw * scale;
             let dh = nh * scale;
+            let (ox, oy) = offset(dw, dh);
             let draw = Rect {
-                x: Pt(content_rect.x.raw() + (cw - dw) * 0.5),
-                y: Pt(content_rect.y.raw() + (ch - dh) * 0.5),
+                x: Pt(content_rect.x.raw() + ox),
+                y: Pt(content_rect.y.raw() + oy),
                 width: Pt(dw),
                 height: Pt(dh),
             };
             (draw, Some(content_rect))
         }
         ObjectFit::None => {
+            let (ox, oy) = offset(nw, nh);
             let draw = Rect {
-                x: Pt(content_rect.x.raw() + (cw - nw) * 0.5),
-                y: Pt(content_rect.y.raw() + (ch - nh) * 0.5),
+                x: Pt(content_rect.x.raw() + ox),
+                y: Pt(content_rect.y.raw() + oy),
                 width: Pt(nw),
                 height: Pt(nh),
             };

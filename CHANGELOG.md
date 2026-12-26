@@ -5,7 +5,22 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-26
+
+### Added
+- **Structured Diagnostics & Preflight Warnings API (`pagedom-layout`, `pagedom`, `pagedom-cli`, `pagedom-py`, `pagedom-wasm`):**
+  - Added deterministic, sorted, deduplicated non-fatal diagnostics (`DiagnosticSeverity::{Info, Warning, Error}`, `DiagnosticCode::{MissingResource, BlockedRemoteResource, InvalidImage, InvalidFont, ImportCycle, MissingFontFamily, AccessibilityIssue, BoxOverflow}`, `Diagnostic`, `DiagnosticCollector`, `diagnostics_to_json`).
+  - Added `RenderOutput` and `Engine::render_html_with_diagnostics`, plus `Document::diagnostics()` (preserved/remapped across `Document::slice_pages` and `Document::merge`).
+  - Exposed via CLI (`--diagnostics`, `--strict-warnings`), Python (`Document.diagnostics`), and WASM (`WasmDocument.{diagnostics, diagnosticsJson}`, `PagedomEngine.lastDiagnostics`).
+- **Dual Archival + Accessibility PDF Profiles & Native `/PageLabels` (`pagedom-pdf-backend`, `pagedom`, `pagedom-cli`, `pagedom-wasm`, `playground/`):**
+  - Added `PdfStandard::PdfA2aUa1` (`"pdf/a-2a+ua-1"`) and `PdfStandard::PdfA3aUa1` (`"pdf/a-3a+ua-1"`) combining `krilla`'s `Archival::{A2_A, A3_A}` and `Accessibility::UA1` validators simultaneously, CLI flags `--pdf-a2a-ua1` / `--pdf-a3a-ua1`, WASM `raw-abi` codes `10`/`11`, and Playground dropdown options.
+  - Propagated `display_page_number` and `page_counter_style` onto `PageFragment` / `PageDisplayList` and emitted native PDF `/PageLabels` via `PageSettings::with_page_label` when non-default counter styles or `counter-reset: page` are used.
+- **CSS Values & Units Level 4, Intrinsic Sizing, `object-position` & `background-clip` (`pagedom-css`, `pagedom-layout`, `pagedom-paint`):**
+  - Added `pc`, `Q`, `ch`, `ex`, `lh`, `rlh`, `vw`, `vh`, `vmin`, `vmax` units standalone and inside `calc()`/`min()`/`max()`/`clamp()`.
+  - Added `min-content`, `max-content`, and `fit-content` intrinsic sizing keywords on `width`/`min-width`/`max-width`.
+  - Added `object-position` (applied alongside `object-fit` for raster images and SVGs) and `background-clip: border-box | padding-box | content-box` (clipped to rounded box rects during painting).
+- **Regression & WPT Fragmentation Hardening (`crates/pagedom/tests/`):**
+  - Added `crates/pagedom/tests/v05_features.rs` and expanded `crates/pagedom/tests/wpt_paged_media.rs` with 10 new fragmentation edge-case tests (nested tables, footnotes + repeating `<thead>`, floats in multi-column, RTL tables & lists, `break-inside: avoid` + `box-decoration-break: clone`, mixed named pages with `counter-reset: page`, empty forced breaks, fixed header + tall `<tfoot>`, nested flex cards).
 
 ### Changed
 - **Project Rename (`Charta` → `Pagedom`):** Renamed the project and unified all unscoped package identifiers to `pagedom` (`pagedom`, `pagedom-dom`, `pagedom-css`, `pagedom-layout`, `pagedom-paint`, `pagedom-pdf-backend`, `pagedom-cli`, `pagedom-py`, `pagedom-wasm`) across crates.io, PyPI (`from pagedom import HTML, CSS`), npm (`PagedomEngine`), CLI (`pagedom`), WASM Playground, and GitHub (`pagedom/pagedom`).

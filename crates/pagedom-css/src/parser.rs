@@ -39,10 +39,11 @@ use crate::values::{
 };
 use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::visual::{
-    BackgroundRepeat, ListStyleImage, ListStylePosition, ListStyleShorthand, ListStyleType,
-    Overflow, OverflowWrap, RawBackgroundImage, RawBackgroundPosition, RawBackgroundShorthand,
-    RawBackgroundSize, RawBoxShadow, RawTextDecoration, RawTextDecorationThickness, RawTransformOp,
-    RawTransformOrigin, TextDecorationLine, TextDecorationStyle, Visibility, WhiteSpace, WordBreak,
+    BackgroundClip, BackgroundRepeat, ListStyleImage, ListStylePosition, ListStyleShorthand,
+    ListStyleType, Overflow, OverflowWrap, RawBackgroundImage, RawBackgroundPosition,
+    RawBackgroundShorthand, RawBackgroundSize, RawBoxShadow, RawTextDecoration,
+    RawTextDecorationThickness, RawTransformOp, RawTransformOrigin, TextDecorationLine,
+    TextDecorationStyle, Visibility, WhiteSpace, WordBreak, parse_background_clip,
     parse_background_image_list, parse_background_repeat, parse_background_shorthand,
     parse_background_size, parse_box_shadow, parse_list_style_image, parse_list_style_position,
     parse_list_style_shorthand, parse_list_style_type, parse_opacity, parse_overflow,
@@ -209,6 +210,7 @@ pub enum Property {
     BackgroundSize(RawBackgroundSize),
     BackgroundPosition(RawBackgroundPosition),
     BackgroundRepeat(BackgroundRepeat),
+    BackgroundClip(BackgroundClip),
     Background(RawBackgroundShorthand),
     BoxShadow(Vec<RawBoxShadow>),
     Opacity(f32),
@@ -320,6 +322,7 @@ pub enum Property {
     GridRowStart(GridLinePlacement),
     GridRowEnd(GridLinePlacement),
     ObjectFit(ObjectFit),
+    ObjectPosition(RawBackgroundPosition),
     Page(Option<String>),
     Position(Position),
     Top(SizeLength),
@@ -1923,6 +1926,7 @@ pub(crate) fn parse_property(
         "background-size" => parse_background_size(input).map(Property::BackgroundSize),
         "background-position" => parse_position_2d(input).map(Property::BackgroundPosition),
         "background-repeat" => parse_background_repeat(input).map(Property::BackgroundRepeat),
+        "background-clip" => parse_background_clip(input).map(Property::BackgroundClip),
         "box-shadow" => parse_box_shadow(input).map(Property::BoxShadow),
         "opacity" => parse_opacity(input).map(Property::Opacity),
         "visibility" => parse_visibility(input).map(Property::Visibility),
@@ -2041,6 +2045,7 @@ pub(crate) fn parse_property(
         "grid-row-start" => parse_grid_line_placement(input).map(Property::GridRowStart),
         "grid-row-end" => parse_grid_line_placement(input).map(Property::GridRowEnd),
         "object-fit" => parse_object_fit(input).map(Property::ObjectFit),
+        "object-position" => parse_position_2d(input).map(Property::ObjectPosition),
         "page" => parse_page_property(input).map(Property::Page),
         "position" => parse_position(input).map(Property::Position),
         "top" => parse_size_length(input).map(Property::Top),
@@ -2126,6 +2131,7 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "background-size"
             | "background-position"
             | "background-repeat"
+            | "background-clip"
             | "box-shadow"
             | "opacity"
             | "visibility"
@@ -2240,6 +2246,7 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "grid-row-start"
             | "grid-row-end"
             | "object-fit"
+            | "object-position"
             | "page"
             | "position"
             | "top"

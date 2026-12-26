@@ -1595,6 +1595,8 @@ pub(crate) struct ActiveBox {
     background: Color,
     cmyk_background_color: Option<pagedom_css::CmykColor>,
     background_layers: Vec<ResolvedBackgroundLayer>,
+    background_clip: pagedom_css::BackgroundClip,
+    padding: pagedom_css::Edges,
     borders: Borders,
     cmyk_border_colors: pagedom_css::BorderCmykColors,
     border_radius: CornerRadii,
@@ -1662,6 +1664,8 @@ fn push_box_fragment_with_cmyk(
     rect: Rect,
     background: Color,
     background_layers: Vec<ResolvedBackgroundLayer>,
+    background_clip: pagedom_css::BackgroundClip,
+    padding: pagedom_css::Edges,
     borders: Borders,
     border_radius: CornerRadii,
     box_shadows: Vec<BoxShadow>,
@@ -1679,6 +1683,17 @@ fn push_box_fragment_with_cmyk(
             tag: FragmentTag::None,
         });
     }
+    let use_bg_clip = background_clip != pagedom_css::BackgroundClip::BorderBox;
+    if use_bg_clip {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PushBgClip {
+                clip: background_clip,
+                padding,
+            },
+            tag: FragmentTag::None,
+        });
+    }
     let idx = out.len();
     out.push(Fragment {
         rect,
@@ -1691,6 +1706,13 @@ fn push_box_fragment_with_cmyk(
         },
         tag: FragmentTag::Artifact(ArtifactKind::Layout),
     });
+    if use_bg_clip {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBgClip,
+            tag: FragmentTag::None,
+        });
+    }
     if use_cmyk {
         out.push(Fragment {
             rect: Rect::default(),
@@ -1759,6 +1781,8 @@ fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, o
             base_rect,
             active.background,
             Vec::new(),
+            active.background_clip,
+            active.padding,
             Borders::default(),
             CornerRadii::default(),
             Vec::new(),
@@ -2004,6 +2028,8 @@ impl<'a> Paginator<'a> {
         Ok(Self {
             pages: vec![PageFragment {
                 page_number: 1,
+                display_page_number: 1,
+                page_counter_style: pagedom_css::CounterStyle::Decimal,
                 page_name: None,
                 is_blank: false,
                 style: page_1_style,
@@ -2057,6 +2083,8 @@ impl<'a> Paginator<'a> {
         Self {
             pages: vec![PageFragment {
                 page_number: 1,
+                display_page_number: 1,
+                page_counter_style: pagedom_css::CounterStyle::Decimal,
                 page_name: None,
                 is_blank: false,
                 style: col_page_style,
@@ -2582,6 +2610,8 @@ impl<'a> Paginator<'a> {
             self.base_page = next_style;
             self.pages.push(PageFragment {
                 page_number: next_page_num,
+                display_page_number: i32::try_from(next_page_num).unwrap_or(i32::MAX),
+                page_counter_style: pagedom_css::CounterStyle::Decimal,
                 page_name: self.current_page_name.clone(),
                 is_blank: false,
                 style: next_style,
@@ -2733,21 +2763,54 @@ impl<'a> Paginator<'a> {
         }
 
         let avail_border_box = (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
-        let mut border_box_w =
-            if !is_root && let Some(spec_w) = style.width.resolve(container_width) {
-                let raw = match style.box_sizing {
-                    BoxSizing::BorderBox => spec_w.raw(),
-                    BoxSizing::ContentBox => spec_w.raw() + h_chrome,
-                };
-                raw.min(avail_border_box).max(1.0)
+        let margin_h = style.margin.horizontal().raw();
+        let intrinsic_border_widths = if !is_root
+            && (style.width.is_intrinsic()
+                || style.min_width.is_intrinsic()
+                || style.max_width.is_intrinsic())
+        {
+            let (min_outer, max_outer) = crate::table::measure_block_intrinsic_widths(
+                block,
+                self.font_cx,
+                &mut self.layout_cx,
+            );
+            let min_border = (min_outer - margin_h).max(1.0);
+            let max_border = (max_outer - margin_h).max(min_border);
+            Some((min_border, max_border))
+        } else {
+            None
+        };
+        let resolve_border_w = |sv: &pagedom_css::SizeValue| -> Option<f32> {
+            match sv {
+                pagedom_css::SizeValue::MinContent => {
+                    intrinsic_border_widths.map(|(min_b, _)| min_b)
+                }
+                pagedom_css::SizeValue::MaxContent => {
+                    intrinsic_border_widths.map(|(_, max_b)| max_b)
+                }
+                pagedom_css::SizeValue::FitContent => intrinsic_border_widths
+                    .map(|(min_b, max_b)| min_b.max(avail_border_box.min(max_b))),
+                other => other
+                    .resolve(container_width)
+                    .map(|spec_w| match style.box_sizing {
+                        BoxSizing::BorderBox => spec_w.raw(),
+                        BoxSizing::ContentBox => spec_w.raw() + h_chrome,
+                    }),
+            }
+        };
+        let mut border_box_w = if !is_root && let Some(raw) = resolve_border_w(&style.width) {
+            if matches!(style.width, pagedom_css::SizeValue::MaxContent) {
+                raw.max(1.0)
             } else {
-                avail_border_box
-            };
-        if !is_root && let Some(max_w) = style.max_width.resolve(container_width) {
-            let cap = match style.box_sizing {
-                BoxSizing::BorderBox => max_w.raw(),
-                BoxSizing::ContentBox => max_w.raw() + h_chrome,
-            };
+                raw.min(avail_border_box).max(1.0)
+            }
+        } else {
+            avail_border_box
+        };
+        if !is_root && let Some(floor) = resolve_border_w(&style.min_width) {
+            border_box_w = border_box_w.max(floor.max(1.0));
+        }
+        if !is_root && let Some(cap) = resolve_border_w(&style.max_width) {
             border_box_w = border_box_w.min(cap.max(1.0));
         }
         let border_box_width = Pt(border_box_w);
@@ -3205,6 +3268,8 @@ impl<'a> Paginator<'a> {
             background: style.background_color,
             cmyk_background_color: style.cmyk_background_color,
             background_layers: background_layers.to_vec(),
+            background_clip: style.background_clip,
+            padding: style.padding,
             borders: style.borders,
             cmyk_border_colors: style.cmyk_border_colors,
             border_radius: style.border_radius,
@@ -4579,6 +4644,7 @@ pub(crate) fn layout_tree(
             metadata,
             struct_tree,
             custom_fonts: Vec::new(),
+            diagnostics: Vec::new(),
         },
         timings,
     ))
@@ -4633,7 +4699,12 @@ pub(crate) fn measure_replaced_intrinsic_widths(replaced: &ReplacedNode) -> (f32
                 BoxSizing::ContentBox => pt.raw().max(0.0) + chrome,
             }
         }
-        SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => {
+        SizeValue::Auto
+        | SizeValue::MinContent
+        | SizeValue::MaxContent
+        | SizeValue::FitContent
+        | SizeValue::Percent(_)
+        | SizeValue::Calc(_) => {
             let nat = replaced
                 .attr_width
                 .unwrap_or(replaced.natural_width)
@@ -4795,6 +4866,7 @@ pub(crate) fn layout_replaced_unpaginated(
             replaced.natural_width,
             replaced.natural_height,
             replaced.style.object_fit,
+            replaced.style.object_position,
         );
         out.push(Fragment {
             rect: draw_rect,
@@ -4851,7 +4923,12 @@ pub(crate) fn resolve_block_target_height(
             SizeValue::Calc(expr) if expr.is_percent_free() => {
                 Some(expr.evaluate(Pt::ZERO).raw().max(0.0))
             }
-            SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => None,
+            SizeValue::Auto
+            | SizeValue::MinContent
+            | SizeValue::MaxContent
+            | SizeValue::FitContent
+            | SizeValue::Percent(_)
+            | SizeValue::Calc(_) => None,
         }?;
         Some(match style.box_sizing {
             BoxSizing::BorderBox => raw.max(v_chrome),
@@ -4982,6 +5059,8 @@ pub(crate) fn wrap_unpaginated_box(
             box_rect,
             style.background_color,
             background_layers.to_vec(),
+            style.background_clip,
+            style.padding,
             style.borders,
             style.border_radius,
             style.box_shadows.clone(),

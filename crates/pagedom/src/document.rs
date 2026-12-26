@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use pagedom_css::{Edges, Pt};
 use pagedom_layout::{
-    ArtifactKind, BookmarkItem, DocumentMetadata, FragmentTag, LayoutDocument, LinkTarget,
-    NamedAnchor, Rect, StructNode, StructNodeId, StructRole, StructTree,
+    ArtifactKind, BookmarkItem, Diagnostic, DocumentMetadata, FragmentTag, LayoutDocument,
+    LinkTarget, NamedAnchor, Rect, StructNode, StructNodeId, StructRole, StructTree,
+    normalize_diagnostics,
 };
 use pagedom_paint::PageDisplayList;
 use pagedom_pdf_backend::{
@@ -55,6 +56,7 @@ pub struct Document {
     pages: Vec<PageInfo>,
     display_lists: Vec<PageDisplayList>,
     pdf_metadata: PdfDocumentMetadata,
+    diagnostics: Vec<Diagnostic>,
 }
 
 impl Document {
@@ -63,6 +65,7 @@ impl Document {
         layout: &LayoutDocument,
         display_lists: Vec<PageDisplayList>,
         pdf_metadata: PdfDocumentMetadata,
+        diagnostics: Vec<Diagnostic>,
     ) -> Self {
         let pages = layout
             .pages
@@ -96,6 +99,7 @@ impl Document {
             pages,
             display_lists,
             pdf_metadata,
+            diagnostics,
         }
     }
 
@@ -155,6 +159,12 @@ impl Document {
     #[must_use]
     pub fn attachments(&self) -> &[PdfAttachment] {
         &self.pdf_metadata.attachments
+    }
+
+    /// Returns deterministic, sorted, deduplicated render diagnostics emitted for this document.
+    #[must_use]
+    pub fn diagnostics(&self) -> &[Diagnostic] {
+        &self.diagnostics
     }
 
     /// Serializes this entire [`Document`] into deterministic PDF bytes.
@@ -242,10 +252,27 @@ impl Document {
         new_meta.bookmarks = new_bookmarks;
         new_meta.anchors = new_anchors;
 
+        let mut new_diagnostics: Vec<Diagnostic> = self
+            .diagnostics
+            .iter()
+            .filter_map(|d| match d.page {
+                None => Some(d.clone()),
+                Some(old_page) => {
+                    let old_idx = old_page.checked_sub(1)?;
+                    let mapped_idx = *old_to_new.get(&old_idx)?;
+                    let mut cloned = d.clone();
+                    cloned.page = Some(mapped_idx + 1);
+                    Some(cloned)
+                }
+            })
+            .collect();
+        normalize_diagnostics(&mut new_diagnostics);
+
         Ok(Self {
             pages: new_pages,
             display_lists: new_display_lists,
             pdf_metadata: new_meta,
+            diagnostics: new_diagnostics,
         })
     }
 
@@ -317,6 +344,7 @@ impl Document {
         let mut merged_anchors = Vec::new();
         let mut merged_attachments: Vec<PdfAttachment> = Vec::new();
         let mut merged_svg_fonts: Vec<Arc<[u8]>> = Vec::new();
+        let mut merged_diagnostics: Vec<Diagnostic> = Vec::new();
 
         let mut seen_anchors: HashSet<String> = HashSet::new();
         let mut seen_struct_ids: HashSet<String> = HashSet::new();
@@ -432,7 +460,17 @@ impl Document {
                     merged_svg_fonts.push(Arc::clone(font));
                 }
             }
+
+            // Preserve and offset page-scoped diagnostics.
+            for diag in &doc.diagnostics {
+                let mut cloned = diag.clone();
+                if let Some(page) = cloned.page.as_mut() {
+                    *page += page_offset;
+                }
+                merged_diagnostics.push(cloned);
+            }
         }
+        normalize_diagnostics(&mut merged_diagnostics);
 
         let pdf_metadata = PdfDocumentMetadata {
             title: merged_title,
@@ -452,6 +490,7 @@ impl Document {
             pages: merged_pages,
             display_lists: merged_display_lists,
             pdf_metadata,
+            diagnostics: merged_diagnostics,
         })
     }
 
@@ -555,18 +594,30 @@ impl Document {
             pages: self.pages.clone(),
             display_lists: new_display_lists,
             pdf_metadata: new_meta,
+            diagnostics: self.diagnostics.clone(),
         })
     }
 }
 
 const fn merge_pdf_standards(a: PdfStandard, b: PdfStandard) -> PdfStandard {
-    use PdfStandard::{PdfA2a, PdfA2b, PdfA3a, PdfA3b, PdfA4, PdfA4e, PdfA4f, Standard, Tagged};
+    use PdfStandard::{
+        PdfA2a, PdfA2aUa1, PdfA2b, PdfA3a, PdfA3aUa1, PdfA3b, PdfA4, PdfA4e, PdfA4f, PdfUa1,
+        Standard, Tagged,
+    };
     match (a, b) {
         (Tagged | PdfA2a, PdfA2b) | (PdfA2b, Tagged | PdfA2a) => PdfA2a,
         (Tagged | PdfA3a | PdfA2a, PdfA3b)
         | (PdfA3b, Tagged | PdfA3a | PdfA2a)
         | (PdfA2a | PdfA2b, PdfA3a)
         | (PdfA3a, PdfA2a | PdfA2b) => PdfA3a,
+        (PdfUa1, PdfA2a | PdfA2b)
+        | (PdfA2a | PdfA2b, PdfUa1)
+        | (PdfA2aUa1, PdfA2a | PdfA2b | Tagged)
+        | (PdfA2a | PdfA2b | Tagged, PdfA2aUa1) => PdfA2aUa1,
+        (PdfUa1 | PdfA2aUa1, PdfA3a | PdfA3b)
+        | (PdfA3a | PdfA3b, PdfUa1 | PdfA2aUa1)
+        | (PdfA3aUa1, PdfA3a | PdfA3b | PdfA2a | PdfA2b | PdfUa1 | Tagged)
+        | (PdfA3a | PdfA3b | PdfA2a | PdfA2b | PdfUa1 | Tagged, PdfA3aUa1) => PdfA3aUa1,
         (Standard | Tagged, x) | (x, Standard | Tagged) => x,
         (PdfA2b, PdfA3b) | (PdfA3b, PdfA2b) => PdfA3b,
         (PdfA4 | PdfA4e, PdfA4f) | (PdfA4f, PdfA4 | PdfA4e) => PdfA4f,

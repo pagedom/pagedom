@@ -257,6 +257,11 @@ class Document:
     def pdf_standard(self) -> str:
         return self._inner.pdf_standard
 
+    @property
+    def diagnostics(self) -> list[dict[str, object]]:
+        """Return deterministic, sorted non-fatal render diagnostics emitted for this document."""
+        return self._inner.diagnostics
+
     def copy(self, pages: Iterable[Page | int] | None = None) -> Document:
         """Return a new Document containing the selected/reordered pages (or all pages)."""
         if pages is None:

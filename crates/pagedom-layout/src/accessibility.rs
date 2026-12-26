@@ -976,3 +976,103 @@ pub(crate) fn mark_fragments_as_artifact(fragments: &mut [crate::Fragment], kind
         }
     }
 }
+
+/// Runs accessibility preflight checks over the DOM regardless of whether strict
+/// PDF/UA-1 tagging is enabled, recording [`crate::diagnostics::DiagnosticCode::AccessibilityIssue`]
+/// warnings for:
+/// - missing `<html lang="...">`
+/// - missing non-empty `<title>`
+/// - informative `<img>` missing `alt` / `aria-label` / `title`
+/// - skipped heading levels (e.g. `<h1>` followed by `<h3>`)
+pub(crate) fn collect_accessibility_diagnostics(
+    doc: &Document,
+    style_tree: &StyleTree,
+    metadata: &DocumentMetadata,
+    out: &crate::diagnostics::DiagnosticCollector,
+) {
+    use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
+
+    if metadata.language.as_deref().is_none_or(str::is_empty) {
+        out.push(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::AccessibilityIssue,
+            "document is missing <html lang=\"...\"> attribute",
+            Some(String::from("html")),
+            None,
+        ));
+    }
+
+    if metadata.title.as_deref().is_none_or(str::is_empty) {
+        out.push(Diagnostic::new(
+            DiagnosticSeverity::Warning,
+            DiagnosticCode::AccessibilityIssue,
+            "document is missing a non-empty <title>",
+            Some(String::from("title")),
+            None,
+        ));
+    }
+
+    let mut prev_heading_level: Option<u8> = None;
+    let start = doc.body().unwrap_or_else(|| doc.root());
+    for node_id in doc.descendants(start) {
+        let Some(el) = doc.element(node_id) else {
+            continue;
+        };
+        let style = style_tree.get(node_id);
+        if style.display == Display::None || matches!(style.position, Position::Running(_)) {
+            continue;
+        }
+        if is_decorative_or_hidden(el) {
+            continue;
+        }
+
+        let tag_lower = el.tag.to_ascii_lowercase();
+        if tag_lower == "img" && !is_decorative_img(el) && extract_img_alt(el).is_none() {
+            let target = el
+                .attr("src")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            out.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::AccessibilityIssue,
+                "informative <img> is missing alt text",
+                target,
+                None,
+            ));
+        }
+
+        let heading_level = match tag_lower.as_str() {
+            "h1" => Some(1),
+            "h2" => Some(2),
+            "h3" => Some(3),
+            "h4" => Some(4),
+            "h5" => Some(5),
+            "h6" => Some(6),
+            _ => el
+                .attr("role")
+                .filter(|r| r.trim().eq_ignore_ascii_case("heading"))
+                .map(|_| {
+                    el.attr("aria-level")
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                        .unwrap_or(2)
+                        .clamp(1, 6)
+                }),
+        };
+
+        if let Some(level) = heading_level {
+            if let Some(prev) = prev_heading_level
+                && level > prev + 1
+            {
+                out.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::AccessibilityIssue,
+                    format!("skipped heading level: <h{prev}> followed by <h{level}>"),
+                    Some(format!("h{level}")),
+                    None,
+                ));
+            }
+            prev_heading_level = Some(level);
+        }
+    }
+}

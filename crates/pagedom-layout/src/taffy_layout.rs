@@ -590,16 +590,29 @@ fn measure_taffy_leaf(
         TaffyItemCtx::Block(block) => {
             let (raw_min, raw_max) =
                 measure_block_content_intrinsic_widths_cached(block, session, font_cx, layout_cx);
-            let content_w = match available_space.width {
-                AvailableSpace::MinContent => raw_min,
-                AvailableSpace::MaxContent => raw_max,
-                AvailableSpace::Definite(avail) => {
-                    let avail = avail.max(0.0);
-                    if known_dimensions.width.is_some() {
-                        avail
-                    } else {
-                        raw_max.min(avail).max(raw_min.min(avail))
-                    }
+            let content_w = if known_dimensions.width.is_some() {
+                match available_space.width {
+                    AvailableSpace::Definite(avail) => avail.max(0.0),
+                    AvailableSpace::MinContent => raw_min,
+                    AvailableSpace::MaxContent => raw_max,
+                }
+            } else {
+                match block.style.width {
+                    SizeValue::MinContent => raw_min,
+                    SizeValue::MaxContent => raw_max,
+                    SizeValue::FitContent => match available_space.width {
+                        AvailableSpace::MinContent => raw_min,
+                        AvailableSpace::MaxContent => raw_max,
+                        AvailableSpace::Definite(avail) => raw_min.max(raw_max.min(avail.max(0.0))),
+                    },
+                    _ => match available_space.width {
+                        AvailableSpace::MinContent => raw_min,
+                        AvailableSpace::MaxContent => raw_max,
+                        AvailableSpace::Definite(avail) => {
+                            let avail = avail.max(0.0);
+                            raw_max.min(avail).max(raw_min.min(avail))
+                        }
+                    },
                 }
             };
             let content_h = if let Some(kh) = known_dimensions.height {
@@ -841,7 +854,12 @@ fn measure_flex_grid_intrinsic_widths_cached(
             SizeValue::Calc(expr) if expr.is_percent_free() => {
                 expr.evaluate(Pt::ZERO).raw().max(0.0)
             }
-            SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => 0.0,
+            SizeValue::Auto
+            | SizeValue::MinContent
+            | SizeValue::MaxContent
+            | SizeValue::FitContent
+            | SizeValue::Percent(_)
+            | SizeValue::Calc(_) => 0.0,
         };
 
         let mut min_w = 0.0_f32;
@@ -1820,6 +1838,7 @@ fn emit_taffy_node_unsplit_at(
                     replaced.natural_width,
                     replaced.natural_height,
                     replaced.style.object_fit,
+                    replaced.style.object_position,
                 );
                 inner.push(Fragment {
                     rect: draw_rect,
@@ -2098,7 +2117,9 @@ fn to_taffy_style(
 
 fn size_to_dim(sz: &SizeValue, reference: Option<Pt>) -> Dimension {
     match sz {
-        SizeValue::Auto => Dimension::AUTO,
+        SizeValue::Auto | SizeValue::MinContent | SizeValue::MaxContent | SizeValue::FitContent => {
+            Dimension::AUTO
+        }
         SizeValue::Length(pt) => Dimension::length(pt.raw().max(0.0)),
         SizeValue::Percent(pct) => Dimension::percent(*pct / 100.0),
         SizeValue::Calc(expr) => {
@@ -2115,7 +2136,9 @@ fn size_to_dim(sz: &SizeValue, reference: Option<Pt>) -> Dimension {
 
 fn size_to_lp(sz: &SizeValue, reference: Option<Pt>) -> LengthPercentage {
     match sz {
-        SizeValue::Auto => LengthPercentage::length(0.0),
+        SizeValue::Auto | SizeValue::MinContent | SizeValue::MaxContent | SizeValue::FitContent => {
+            LengthPercentage::length(0.0)
+        }
         SizeValue::Length(pt) => LengthPercentage::length(pt.raw().max(0.0)),
         SizeValue::Percent(pct) => LengthPercentage::percent(*pct / 100.0),
         SizeValue::Calc(expr) => {

@@ -44,8 +44,8 @@ pub use values::{
     RawGridTrackSize, SizeLength,
 };
 pub use visual::{
-    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BoxShadow,
-    GradientDirection, GradientStop, HorizontalSide, LengthOrPercent, ListStyleImage,
+    BackgroundClip, BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize,
+    BoxShadow, GradientDirection, GradientStop, HorizontalSide, LengthOrPercent, ListStyleImage,
     ListStylePosition, ListStyleShorthand, ListStyleType, Overflow, OverflowWrap, RadialShape,
     RadialSize, RawBackgroundImage, RawBackgroundPosition, RawBackgroundShorthand,
     RawBackgroundSize, RawBoxShadow, RawGradientStop, RawRadialSize, RawTextDecoration,
@@ -470,26 +470,36 @@ impl CalcSize {
     }
 }
 
-/// Resolved CSS dimension (`auto`, absolute/em length in points, percentage, or `calc()`/`min()`/`max()`/`clamp()`).
+/// Resolved CSS dimension (`auto`, intrinsic sizing keyword, absolute/em length in points,
+/// percentage, or `calc()`/`min()`/`max()`/`clamp()`).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum SizeValue {
     #[default]
     Auto,
+    MinContent,
+    MaxContent,
+    FitContent,
     Length(Pt),
     Percent(f32),
     Calc(Arc<CalcSize>),
 }
 
 impl SizeValue {
-    /// Resolves this dimension against `reference` width, returning `None` for `auto`.
+    /// Resolves this dimension against `reference` width, returning `None` for `auto` or intrinsic keywords.
     #[must_use]
     pub fn resolve(&self, reference: Pt) -> Option<Pt> {
         match self {
-            Self::Auto => None,
+            Self::Auto | Self::MinContent | Self::MaxContent | Self::FitContent => None,
             Self::Length(pt) => Some(Pt(pt.raw().max(0.0))),
             Self::Percent(pct) => Some(Pt(((pct / 100.0) * reference.raw()).max(0.0))),
             Self::Calc(expr) => Some(Pt(expr.evaluate(reference).raw().max(0.0))),
         }
+    }
+
+    /// Returns `true` when this dimension is an intrinsic sizing keyword (`min-content`, `max-content`, `fit-content`).
+    #[must_use]
+    pub const fn is_intrinsic(&self) -> bool {
+        matches!(self, Self::MinContent | Self::MaxContent | Self::FitContent)
     }
 }
 
@@ -1069,6 +1079,7 @@ pub struct ComputedStyle {
     pub background_size: BackgroundSize,
     pub background_position: BackgroundPosition,
     pub background_repeat: BackgroundRepeat,
+    pub background_clip: BackgroundClip,
     pub box_shadows: Vec<BoxShadow>,
     pub opacity: f32,
     pub visibility: Visibility,
@@ -1133,6 +1144,7 @@ pub struct ComputedStyle {
     pub grid_row_start: GridLinePlacement,
     pub grid_row_end: GridLinePlacement,
     pub object_fit: ObjectFit,
+    pub object_position: BackgroundPosition,
     pub page: Option<String>,
     pub position: Position,
     pub top: InsetValue,
@@ -1199,6 +1211,7 @@ impl Default for ComputedStyle {
             background_size: BackgroundSize::Auto,
             background_position: BackgroundPosition::default(),
             background_repeat: BackgroundRepeat::Repeat,
+            background_clip: BackgroundClip::BorderBox,
             box_shadows: Vec::new(),
             opacity: 1.0,
             visibility: Visibility::Visible,
@@ -1263,6 +1276,7 @@ impl Default for ComputedStyle {
             grid_row_start: GridLinePlacement::Auto,
             grid_row_end: GridLinePlacement::Auto,
             object_fit: ObjectFit::Fill,
+            object_position: BackgroundPosition::default(),
             page: None,
             position: Position::Static,
             top: InsetValue::Auto,

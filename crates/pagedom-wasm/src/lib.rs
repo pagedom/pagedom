@@ -251,6 +251,12 @@ mod js_api {
         }
     }
 
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = JSON, js_name = parse)]
+        fn parse_diagnostics_json(s: &str) -> JsValue;
+    }
+
     /// Laid-out multi-page document handle supporting page inspection, slicing, and merging.
     #[wasm_bindgen]
     pub struct WasmDocument {
@@ -278,6 +284,21 @@ mod js_api {
         #[must_use]
         pub fn title(&self) -> Option<String> {
             self.inner.title().map(ToOwned::to_owned)
+        }
+
+        /// Returns diagnostics collected during layout and painting as a JSON array string.
+        #[wasm_bindgen(js_name = diagnosticsJson)]
+        #[must_use]
+        pub fn diagnostics_json(&self) -> String {
+            pagedom::diagnostics_to_json(self.inner.diagnostics())
+        }
+
+        /// Returns diagnostics collected during layout and painting as a JS array of objects
+        /// (`{ severity, code, message, target, page }`).
+        #[wasm_bindgen]
+        #[must_use]
+        pub fn diagnostics(&self) -> JsValue {
+            parse_diagnostics_json(&self.diagnostics_json())
         }
 
         /// Target PDF conformance standard string (e.g., `"standard"`, `"pdf/a-3a"`, `"pdf/a-4"`).
@@ -375,6 +396,7 @@ mod js_api {
     #[wasm_bindgen]
     pub struct PagedomEngine {
         inner: CoreWasmEngine,
+        last_diagnostics: Vec<pagedom::Diagnostic>,
     }
 
     impl Default for PagedomEngine {
@@ -391,7 +413,15 @@ mod js_api {
         pub fn new() -> Self {
             Self {
                 inner: CoreWasmEngine::new(),
+                last_diagnostics: Vec::new(),
             }
+        }
+
+        /// Returns diagnostics from the most recent `renderHtml` call as a JS array of objects.
+        #[wasm_bindgen(js_name = lastDiagnostics)]
+        #[must_use]
+        pub fn last_diagnostics(&self) -> JsValue {
+            parse_diagnostics_json(&pagedom::diagnostics_to_json(&self.last_diagnostics))
         }
 
         /// Registers an in-memory `.ttf`, `.otf`, `.ttc`, `.woff`, or `.woff2` font binary.
@@ -456,7 +486,7 @@ mod js_api {
         pub fn set_pdf_standard(&mut self, standard: &str) -> Result<(), JsValue> {
             let parsed = super::PdfStandard::parse(standard).ok_or_else(|| {
                 JsValue::from_str(&format!(
-                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', 'pdf/a-2a', 'pdf/a-3b', 'pdf/a-3a', 'pdf/a-4', 'pdf/a-4f', or 'pdf/a-4e'"
+                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', 'pdf/a-2a', 'pdf/a-3b', 'pdf/a-3a', 'pdf/a-2a+ua-1', 'pdf/a-3a+ua-1', 'pdf/a-4', 'pdf/a-4f', or 'pdf/a-4e'"
                 ))
             })?;
             self.inner.set_pdf_standard(parsed);
@@ -548,12 +578,14 @@ mod js_api {
         /// # Errors
         /// Throws a JS `Error` string if rendering fails or exceeds resource limits.
         #[wasm_bindgen(js_name = renderHtml)]
-        pub fn render_html(&self, html: &str) -> Result<Vec<u8>, JsValue> {
-            let (pdf, _) = self
+        pub fn render_html(&mut self, html: &str) -> Result<Vec<u8>, JsValue> {
+            let doc = self
                 .inner
-                .render_profiled(html, Vec::new())
+                .layout_document(html, Vec::new())
                 .map_err(|msg| JsValue::from_str(&msg))?;
-            Ok(pdf)
+            self.last_diagnostics = doc.diagnostics().to_vec();
+            doc.to_pdf()
+                .map_err(|err| JsValue::from_str(&err.to_string()))
         }
 
         /// Renders an HTML string with additional author CSS stylesheets into PDF bytes.
@@ -562,15 +594,17 @@ mod js_api {
         /// Throws a JS `Error` string if rendering fails or exceeds resource limits.
         #[wasm_bindgen(js_name = renderHtmlWithCss)]
         pub fn render_html_with_css(
-            &self,
+            &mut self,
             html: &str,
             extra_css: Vec<String>,
         ) -> Result<Vec<u8>, JsValue> {
-            let (pdf, _) = self
+            let doc = self
                 .inner
-                .render_profiled(html, extra_css)
+                .layout_document(html, extra_css)
                 .map_err(|msg| JsValue::from_str(&msg))?;
-            Ok(pdf)
+            self.last_diagnostics = doc.diagnostics().to_vec();
+            doc.to_pdf()
+                .map_err(|err| JsValue::from_str(&err.to_string()))
         }
 
         /// Lays out HTML (plus optional extra CSS) into an inspectable, sliceable [`WasmDocument`].
@@ -823,6 +857,8 @@ mod raw_abi {
             7 => super::PdfStandard::PdfA4,
             8 => super::PdfStandard::PdfA4f,
             9 => super::PdfStandard::PdfA4e,
+            10 => super::PdfStandard::PdfA2aUa1,
+            11 => super::PdfStandard::PdfA3aUa1,
             _ => super::PdfStandard::Standard,
         };
         engine.set_pdf_standard(standard);

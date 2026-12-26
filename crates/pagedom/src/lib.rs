@@ -17,8 +17,8 @@ use pagedom_css::parser::{extract_import_urls, media_query_matches_print, parse_
 use pagedom_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
 use pagedom_dom::{Document as DomDoc, DomError, StyleSource};
 use pagedom_layout::{
-    DEFAULT_MAX_NESTING_DEPTH, DocumentMetadata, FontContext, LayoutDocument, LayoutError,
-    layout_document_profiled_with_resources,
+    DEFAULT_MAX_NESTING_DEPTH, DiagnosticCollector, DocumentMetadata, FontContext, LayoutDocument,
+    LayoutError, is_remote_url, layout_document_profiled_with_diagnostics,
 };
 use pagedom_paint::paint_document;
 use pagedom_pdf_backend::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
@@ -30,14 +30,23 @@ pub use document::{Document, OverlayMode, PageInfo};
 pub use pagedom_css::{ComputedStyle, Edges, PageSize};
 pub use pagedom_dom::Document as DomDocument;
 pub use pagedom_layout::{
-    ArtifactKind, BookmarkItem, DocumentMetadata as PdfMetadata, FontContext as Fonts, FragmentTag,
-    LayoutTimings, ListNumbering, MemoryResourceLoader, NamedAnchor, Rect, ResourceKind,
-    ResourceLoader, StructNode, StructNodeId, StructRole, StructTree, TableHeaderScope,
-    TextDirection,
+    ArtifactKind, BookmarkItem, Diagnostic, DiagnosticCode, DiagnosticSeverity,
+    DocumentMetadata as PdfMetadata, FontContext as Fonts, FragmentTag, LayoutTimings,
+    ListNumbering, MemoryResourceLoader, NamedAnchor, Rect, ResourceKind, ResourceLoader,
+    StructNode, StructNodeId, StructRole, StructTree, TableHeaderScope, TextDirection,
+    diagnostics_to_json,
 };
 pub use pagedom_pdf_backend::PdfStandard as Conformance;
 pub use pagedom_pdf_backend::{AttachmentRelationship, PdfAttachment, PdfDateTime, PdfStandard};
 pub use profile::RenderProfile;
+
+/// Output of [`Engine::render_html_with_diagnostics`], bundling the deterministic PDF bytes
+/// with sorted, deduplicated non-fatal [`Diagnostic`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderOutput {
+    pub pdf: Vec<u8>,
+    pub diagnostics: Vec<Diagnostic>,
+}
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +225,24 @@ impl Engine {
             options.base_dir.as_deref(),
             options.resource_loader.as_deref(),
             &options.extra_stylesheets,
+            None,
+        );
+        let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
+        Ok((doc, style_tree))
+    }
+
+    fn parse_and_style_with_diagnostics(
+        html: &str,
+        options: &RenderOptions,
+        collector: &DiagnosticCollector,
+    ) -> Result<(DomDoc, StyleTree), PagedomError> {
+        let doc = DomDoc::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
+        let stylesheet = load_document_stylesheets(
+            &doc,
+            options.base_dir.as_deref(),
+            options.resource_loader.as_deref(),
+            &options.extra_stylesheets,
+            Some(collector),
         );
         let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
         Ok((doc, style_tree))
@@ -238,9 +265,10 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<LayoutDocument, PagedomError> {
-        let (doc, style_tree) = self.parse_and_style(html, options)?;
+        let collector = DiagnosticCollector::new();
+        let (doc, style_tree) = Self::parse_and_style_with_diagnostics(html, options, &collector)?;
         let mut font_cx = self.clone_font_context();
-        let (layout, _) = layout_document_profiled_with_resources(
+        let (mut layout, _) = layout_document_profiled_with_diagnostics(
             &doc,
             &style_tree,
             &mut font_cx,
@@ -249,7 +277,9 @@ impl Engine {
             options.base_dir.as_deref(),
             options.resource_loader.as_deref(),
             options.pdf_standard.enables_tagging(),
+            Some(&collector),
         )?;
+        layout.diagnostics = collector.finish();
         Ok(layout)
     }
 
@@ -272,10 +302,11 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<Document, PagedomError> {
-        let (doc, style_tree) = self.parse_and_style(html, options)?;
+        let collector = DiagnosticCollector::new();
+        let (doc, style_tree) = Self::parse_and_style_with_diagnostics(html, options, &collector)?;
         let mut font_cx = self.clone_font_context();
         let svg_disable_system_fonts = !font_cx.uses_system_fonts();
-        let (layout, _) = layout_document_profiled_with_resources(
+        let (layout, _) = layout_document_profiled_with_diagnostics(
             &doc,
             &style_tree,
             &mut font_cx,
@@ -284,11 +315,39 @@ impl Engine {
             options.base_dir.as_deref(),
             options.resource_loader.as_deref(),
             options.pdf_standard.enables_tagging(),
+            Some(&collector),
         )?;
         let display_lists = paint_document(&layout);
-        let pdf_metadata =
-            build_pdf_document_metadata(&doc, &layout, options, svg_disable_system_fonts);
-        Ok(Document::from_parts(&layout, display_lists, pdf_metadata))
+        let pdf_metadata = build_pdf_document_metadata(
+            &doc,
+            &layout,
+            options,
+            svg_disable_system_fonts,
+            Some(&collector),
+        );
+        let diagnostics = collector.finish();
+        Ok(Document::from_parts(
+            &layout,
+            display_lists,
+            pdf_metadata,
+            diagnostics,
+        ))
+    }
+
+    /// Renders an HTML+CSS string with explicit [`RenderOptions`], returning both
+    /// the deterministic PDF bytes and sorted, deduplicated non-fatal [`Diagnostic`]s.
+    ///
+    /// # Errors
+    /// Returns [`PagedomError`] on resource limit or pipeline failure.
+    pub fn render_html_with_diagnostics(
+        &self,
+        html: &str,
+        options: &RenderOptions,
+    ) -> Result<RenderOutput, PagedomError> {
+        let document = self.render_document_with(html, options)?;
+        let diagnostics = document.diagnostics().to_vec();
+        let pdf = document.to_pdf()?;
+        Ok(RenderOutput { pdf, diagnostics })
     }
 
     /// Renders an HTML+CSS string into PDF bytes.
@@ -335,6 +394,7 @@ impl Engine {
             options.base_dir.as_deref(),
             options.resource_loader.as_deref(),
             &options.extra_stylesheets,
+            None,
         );
         let css_parse_us = t_css_parse.elapsed_us();
 
@@ -344,7 +404,7 @@ impl Engine {
 
         let mut font_cx = self.clone_font_context();
         let svg_disable_system_fonts = !font_cx.uses_system_fonts();
-        let (layout, layout_timings) = layout_document_profiled_with_resources(
+        let (layout, layout_timings) = layout_document_profiled_with_diagnostics(
             &doc,
             &style_tree,
             &mut font_cx,
@@ -353,6 +413,7 @@ impl Engine {
             options.base_dir.as_deref(),
             options.resource_loader.as_deref(),
             options.pdf_standard.enables_tagging(),
+            None,
         )?;
 
         let t_paint = Stopwatch::start();
@@ -361,7 +422,7 @@ impl Engine {
 
         let t_pdf = Stopwatch::start();
         let metadata =
-            build_pdf_document_metadata(&doc, &layout, options, svg_disable_system_fonts);
+            build_pdf_document_metadata(&doc, &layout, options, svg_disable_system_fonts, None);
         let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
         let pdf_emit_us = t_pdf.elapsed_us();
 
@@ -437,6 +498,7 @@ fn build_pdf_document_metadata(
     layout: &LayoutDocument,
     options: &RenderOptions,
     svg_disable_system_fonts: bool,
+    diagnostics: Option<&DiagnosticCollector>,
 ) -> PdfDocumentMetadata {
     let merged_meta = merge_document_metadata(&layout.metadata, &options.metadata);
     let creation_date = options
@@ -446,6 +508,7 @@ fn build_pdf_document_metadata(
         doc,
         options.base_dir.as_deref(),
         options.resource_loader.as_deref(),
+        diagnostics,
     );
     attachments.extend(options.attachments.iter().cloned());
     PdfDocumentMetadata {
@@ -520,6 +583,7 @@ fn load_document_stylesheets(
     base_dir: Option<&Path>,
     resource_loader: Option<&dyn ResourceLoader>,
     extra_stylesheets: &[String],
+    diagnostics: Option<&DiagnosticCollector>,
 ) -> Stylesheet {
     let mut stylesheet = Stylesheet::default();
     let mut loaded_count = 0usize;
@@ -544,6 +608,7 @@ fn load_document_stylesheets(
                     &mut active_paths,
                     &mut active_urls,
                     &mut stylesheet,
+                    diagnostics,
                 );
             }
             StyleSource::Link { href, media } => {
@@ -562,6 +627,7 @@ fn load_document_stylesheets(
                     &mut active_paths,
                     &mut active_urls,
                     &mut stylesheet,
+                    diagnostics,
                 );
             }
         }
@@ -577,6 +643,7 @@ fn load_document_stylesheets(
             &mut active_paths,
             &mut active_urls,
             &mut stylesheet,
+            diagnostics,
         );
     }
 
@@ -593,6 +660,7 @@ fn parse_css_with_imports(
     active_paths: &mut HashSet<PathBuf>,
     active_urls: &mut HashSet<String>,
     stylesheet: &mut Stylesheet,
+    diagnostics: Option<&DiagnosticCollector>,
 ) {
     if depth < MAX_IMPORT_DEPTH {
         for url in extract_import_urls(css) {
@@ -605,13 +673,14 @@ fn parse_css_with_imports(
                 active_paths,
                 active_urls,
                 stylesheet,
+                diagnostics,
             );
         }
     }
     parse_stylesheet_into(css, stylesheet);
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn load_external_css_url(
     raw_url: &str,
     base_dir: Option<&Path>,
@@ -621,8 +690,18 @@ fn load_external_css_url(
     active_paths: &mut HashSet<PathBuf>,
     active_urls: &mut HashSet<String>,
     stylesheet: &mut Stylesheet,
+    diagnostics: Option<&DiagnosticCollector>,
 ) {
     if *loaded_count >= MAX_EXTERNAL_STYLESHEETS || depth > MAX_IMPORT_DEPTH {
+        if let Some(diag) = diagnostics {
+            diag.push(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::ImportCycle,
+                format!("@import exceeded maximum depth ({MAX_IMPORT_DEPTH}) or stylesheet limit"),
+                Some(raw_url.trim().to_owned()),
+                None,
+            ));
+        }
         return;
     }
     let url = raw_url.trim();
@@ -642,6 +721,7 @@ fn load_external_css_url(
                 active_paths,
                 active_urls,
                 stylesheet,
+                diagnostics,
             );
         }
         return;
@@ -653,6 +733,15 @@ fn load_external_css_url(
     {
         let key = url.to_owned();
         if !active_urls.insert(key.clone()) {
+            if let Some(diag) = diagnostics {
+                diag.push(Diagnostic::new(
+                    DiagnosticSeverity::Error,
+                    DiagnosticCode::ImportCycle,
+                    format!("detected cyclic CSS @import involving '{url}'"),
+                    Some(url.to_owned()),
+                    None,
+                ));
+            }
             return;
         }
         if let Ok(css) = String::from_utf8(bytes) {
@@ -666,6 +755,7 @@ fn load_external_css_url(
                 active_paths,
                 active_urls,
                 stylesheet,
+                diagnostics,
             );
         }
         active_urls.remove(&key);
@@ -673,10 +763,41 @@ fn load_external_css_url(
     }
 
     let Some((candidate, bytes)) = load_local_asset(url, base_dir, MAX_STYLESHEET_BYTES) else {
+        if let Some(diag) = diagnostics
+            && !url.to_ascii_lowercase().starts_with("data:")
+        {
+            let (code, msg) = if is_remote_url(url) {
+                (
+                    DiagnosticCode::BlockedRemoteResource,
+                    format!("blocked remote stylesheet resource in offline mode: {url}"),
+                )
+            } else {
+                (
+                    DiagnosticCode::MissingResource,
+                    format!("could not resolve stylesheet resource: {url}"),
+                )
+            };
+            diag.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                code,
+                msg,
+                Some(url.to_owned()),
+                None,
+            ));
+        }
         return;
     };
     let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
     if !active_paths.insert(canonical.clone()) {
+        if let Some(diag) = diagnostics {
+            diag.push(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::ImportCycle,
+                format!("detected cyclic CSS @import involving '{url}'"),
+                Some(url.to_owned()),
+                None,
+            ));
+        }
         return;
     }
     if let Ok(css) = String::from_utf8(bytes) {
@@ -691,6 +812,7 @@ fn load_external_css_url(
             active_paths,
             active_urls,
             stylesheet,
+            diagnostics,
         );
     }
     active_paths.remove(&canonical);
@@ -700,6 +822,7 @@ fn load_html_attachments(
     doc: &DomDoc,
     base_dir: Option<&Path>,
     resource_loader: Option<&dyn ResourceLoader>,
+    diagnostics: Option<&DiagnosticCollector>,
 ) -> Vec<PdfAttachment> {
     let mut out = Vec::new();
     for link in doc.attachment_links() {
@@ -763,6 +886,26 @@ fn load_html_attachments(
                 att = att.with_description(desc);
             }
             out.push(att);
+        } else if let Some(diag) = diagnostics {
+            let trimmed = link.href.trim();
+            let (code, msg) = if is_remote_url(trimmed) {
+                (
+                    DiagnosticCode::BlockedRemoteResource,
+                    format!("blocked remote attachment resource in offline mode: {trimmed}"),
+                )
+            } else {
+                (
+                    DiagnosticCode::MissingResource,
+                    format!("could not resolve attachment resource: {trimmed}"),
+                )
+            };
+            diag.push(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                code,
+                msg,
+                Some(trimmed.to_owned()),
+                None,
+            ));
         }
     }
     out

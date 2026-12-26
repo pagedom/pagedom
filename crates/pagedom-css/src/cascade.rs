@@ -8,6 +8,7 @@ use pagedom_dom::{Document, NodeData, NodeId};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::calc::UnitContext;
 use crate::modern::{
     BorderCmykColors, ClipCornerRadii, ClipPath, CmykColor, ColumnWidth, PageBleed, PageMarks,
     RawClipPath, RawColumnWidth, RawPageBleed, RawShapeRadius, ShapeRadius, parse_page_bleed,
@@ -269,6 +270,7 @@ pub struct StyleTree {
     layer_ranks: HashMap<String, usize>,
     font_faces: Vec<FontFaceRule>,
     root_font_size: Pt,
+    root_line_height: Pt,
     page_base_style: ComputedStyle,
     page_custom_vars: Option<Arc<HashMap<String, String>>>,
     styles: Vec<ComputedStyle>,
@@ -360,6 +362,7 @@ impl StyleTree {
             &self.page_base_style,
             self.page_custom_vars.as_ref(),
             self.root_font_size,
+            self.root_line_height,
             page_number,
             page_name,
             is_blank,
@@ -418,40 +421,53 @@ pub fn resolve_styles(
     let mut styles = vec![ComputedStyle::default(); doc.len()];
     let mut custom_vars: Vec<Option<Arc<HashMap<String, String>>>> = vec![None; doc.len()];
     let mut root_font_size = Pt(12.0);
+    let mut root_line_height = Pt(default_root.font_size.raw() * default_root.line_height);
     let mut root_vars: Option<Arc<HashMap<String, String>>> = None;
+
+    // Pre-compute the base `@page` content area so `vw`/`vh`/`vmin`/`vmax` resolve against
+    // the document's active page geometry rather than hardcoded A4 fallback dimensions.
+    let initial_page =
+        resolve_base_page_geometry(&author_sheet.page_rules, &layer_ranks, default_page);
+    let viewport_width = initial_page.content_width();
+    let viewport_height = initial_page.content_height();
 
     // Pre-order traversal guarantees parents are always resolved before children.
     for node_id in doc.descendants(doc.root()) {
         let parent_idx = doc.get(node_id).parent.map(NodeId::index);
-        let parent_font_size = parent_idx.map_or(default_root.font_size, |p| styles[p].font_size);
+        let parent_style_ref = parent_idx.map_or(&default_root, |p| &styles[p]);
+        let parent_font_size = parent_style_ref.font_size;
+        let parent_line_height =
+            Pt(parent_style_ref.font_size.raw() * parent_style_ref.line_height);
         let parent_vars = parent_idx.and_then(|p| custom_vars[p].clone());
+        let cascade_units = CascadeUnits {
+            parent_em: parent_font_size,
+            parent_lh: parent_line_height,
+            rem: root_font_size,
+            rlh: root_line_height,
+            vw_100: viewport_width,
+            vh_100: viewport_height,
+        };
 
         match &doc.get(node_id).data {
             NodeData::Element(el) => {
-                let mut computed = inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
+                let mut computed = inherit_from(parent_style_ref);
                 apply_html_bidi_and_lang_hints(el, &mut computed);
                 let node_vars = if let Some(matched) = &matched_all[node_id.index()] {
-                    apply_declarations(
-                        &mut computed,
-                        matched,
-                        parent_font_size,
-                        root_font_size,
-                        parent_vars,
-                    )
+                    apply_declarations(&mut computed, matched, cascade_units, parent_vars)
                 } else {
                     parent_vars
                 };
 
                 if el.tag.eq_ignore_ascii_case("html") {
                     root_font_size = computed.font_size;
+                    root_line_height = Pt(computed.font_size.raw() * computed.line_height);
                     root_vars.clone_from(&node_vars);
                 }
                 styles[node_id.index()] = computed;
                 custom_vars[node_id.index()] = node_vars;
             }
             NodeData::Text(_) => {
-                styles[node_id.index()] =
-                    inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
+                styles[node_id.index()] = inherit_from(parent_style_ref);
                 custom_vars[node_id.index()] = parent_vars;
             }
             _ => {
@@ -488,6 +504,14 @@ pub fn resolve_styles(
             continue;
         }
         let parent_vars = custom_vars[node_id.index()].clone();
+        let parent_units = CascadeUnits {
+            parent_em: parent_style.font_size,
+            parent_lh: Pt(parent_style.font_size.raw() * parent_style.line_height),
+            rem: root_font_size,
+            rlh: root_line_height,
+            vw_100: viewport_width,
+            vh_100: viewport_height,
+        };
 
         if has_before {
             let mut decls = Vec::new();
@@ -518,13 +542,7 @@ pub fn resolve_styles(
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(
-                    &mut ps,
-                    &decls,
-                    parent_style.font_size,
-                    root_font_size,
-                    parent_vars.clone(),
-                );
+                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
                 if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
                     && ps.display != Display::None
                 {
@@ -562,13 +580,7 @@ pub fn resolve_styles(
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(
-                    &mut ps,
-                    &decls,
-                    parent_style.font_size,
-                    root_font_size,
-                    parent_vars.clone(),
-                );
+                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
                 if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
                     && ps.display != Display::None
                 {
@@ -605,13 +617,7 @@ pub fn resolve_styles(
                 decls.sort_by_key(|d| d.key);
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
-                let _ = apply_declarations(
-                    &mut ps,
-                    &decls,
-                    parent_style.font_size,
-                    root_font_size,
-                    parent_vars.clone(),
-                );
+                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
                 first_letter_styles.insert(node_id, ps);
             }
         }
@@ -644,13 +650,7 @@ pub fn resolve_styles(
                 decls.sort_by_key(|d| d.key);
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
-                let _ = apply_declarations(
-                    &mut ps,
-                    &decls,
-                    parent_style.font_size,
-                    root_font_size,
-                    parent_vars.clone(),
-                );
+                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
                 first_line_styles.insert(node_id, ps);
             }
         }
@@ -689,13 +689,15 @@ pub fn resolve_styles(
                 let mut ps = inherit_from(call_base_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(
-                    &mut ps,
-                    &call_decls,
-                    call_base_style.font_size,
-                    root_font_size,
-                    parent_vars.clone(),
-                );
+                let call_units = CascadeUnits {
+                    parent_em: call_base_style.font_size,
+                    parent_lh: Pt(call_base_style.font_size.raw() * call_base_style.line_height),
+                    rem: root_font_size,
+                    rlh: root_line_height,
+                    vw_100: viewport_width,
+                    vh_100: viewport_height,
+                };
+                let _ = apply_declarations(&mut ps, &call_decls, call_units, parent_vars.clone());
                 if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
                     footnote_call_styles.insert(node_id, ps);
                 }
@@ -729,13 +731,7 @@ pub fn resolve_styles(
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(
-                    &mut ps,
-                    &marker_decls,
-                    parent_style.font_size,
-                    root_font_size,
-                    parent_vars,
-                );
+                let _ = apply_declarations(&mut ps, &marker_decls, parent_units, parent_vars);
                 if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
                     footnote_marker_styles.insert(node_id, ps);
                 }
@@ -758,6 +754,7 @@ pub fn resolve_styles(
         default_page,
         page_custom_vars.as_ref(),
         root_font_size,
+        root_line_height,
     );
 
     StyleTree {
@@ -768,6 +765,7 @@ pub fn resolve_styles(
         layer_ranks,
         font_faces: author_sheet.font_faces.clone(),
         root_font_size,
+        root_line_height,
         page_base_style,
         page_custom_vars,
         styles,
@@ -780,12 +778,47 @@ pub fn resolve_styles(
     }
 }
 
+fn resolve_base_page_geometry(
+    page_rules: &[PageRule],
+    layer_ranks: &HashMap<String, usize>,
+    default_page: PageStyle,
+) -> PageStyle {
+    let mut matching_base: Vec<(usize, usize, &PageRule)> = page_rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| {
+            rule.selectors
+                .iter()
+                .any(|s| s.name.is_none() && s.pseudos.is_empty())
+        })
+        .map(|(order, rule)| {
+            let layer_rank = rule
+                .layer
+                .as_deref()
+                .and_then(|name| layer_ranks.get(name))
+                .copied()
+                .unwrap_or(usize::MAX);
+            (layer_rank, order, rule)
+        })
+        .collect();
+    matching_base.sort_by_key(|&(layer_rank, order, _)| (layer_rank, order));
+
+    let mut base = default_page;
+    let mut base_bleed = PageBleed::Auto;
+    let mut base_marks = PageMarks::NONE;
+    for (_, _, rule) in matching_base {
+        apply_page_rule(&mut base, &mut base_bleed, &mut base_marks, rule);
+    }
+    base
+}
+
 fn resolve_page_styles(
     page_rules: &[PageRule],
     layer_ranks: &HashMap<String, usize>,
     default_page: PageStyle,
     base_vars: Option<&Arc<HashMap<String, String>>>,
     root_font_size: Pt,
+    root_line_height: Pt,
 ) -> (PageStyle, Option<PageStyle>) {
     let mut matching_base: Vec<(usize, usize, &PageRule)> = page_rules
         .iter()
@@ -830,6 +863,7 @@ fn resolve_page_styles(
         &ComputedStyle::default(),
         base_vars,
         root_font_size,
+        root_line_height,
         1,
         None,
         false,
@@ -851,6 +885,7 @@ fn resolve_page_for(
     base_doc_style: &ComputedStyle,
     base_vars: Option<&Arc<HashMap<String, String>>>,
     root_font_size: Pt,
+    root_line_height: Pt,
     page_number: usize,
     page_name: Option<&str>,
     is_blank: bool,
@@ -918,11 +953,18 @@ fn resolve_page_for(
     page_ordered_decls.sort_by_key(|d| d.key);
 
     let mut page_ctx_style = inherit_from(base_doc_style);
+    let initial_page_units = CascadeUnits {
+        parent_em: base_doc_style.font_size,
+        parent_lh: Pt(base_doc_style.font_size.raw() * base_doc_style.line_height),
+        rem: root_font_size,
+        rlh: root_line_height,
+        vw_100: page.content_width(),
+        vh_100: page.content_height(),
+    };
     let page_vars = apply_declarations(
         &mut page_ctx_style,
         &page_ordered_decls,
-        base_doc_style.font_size,
-        root_font_size,
+        initial_page_units,
         base_vars.cloned(),
     );
     // Apply literal descriptors and deferred `var()` descriptors per rule in sorted
@@ -1002,13 +1044,15 @@ fn resolve_page_for(
                     | Property::BorderTopColor(_)
             )
         });
-        let _ = apply_declarations(
-            &mut footnote_area,
-            &fn_decls,
-            page_ctx_style.font_size,
-            root_font_size,
-            page_vars.clone(),
-        );
+        let fn_units = CascadeUnits {
+            parent_em: page_ctx_style.font_size,
+            parent_lh: Pt(page_ctx_style.font_size.raw() * page_ctx_style.line_height),
+            rem: root_font_size,
+            rlh: root_line_height,
+            vw_100: page.content_width(),
+            vh_100: page.content_height(),
+        };
+        let _ = apply_declarations(&mut footnote_area, &fn_decls, fn_units, page_vars.clone());
         if !has_border_override {
             footnote_area.borders.top = default_border;
         }
@@ -1052,13 +1096,15 @@ fn resolve_page_for(
         mb_style.text_align = kind.default_text_align();
         mb_style.vertical_align = kind.default_vertical_align();
         mb_style.content = ContentValue::Normal;
-        let _ = apply_declarations(
-            &mut mb_style,
-            &box_decls,
-            page_ctx_style.font_size,
-            root_font_size,
-            page_vars.clone(),
-        );
+        let mb_units = CascadeUnits {
+            parent_em: page_ctx_style.font_size,
+            parent_lh: Pt(page_ctx_style.font_size.raw() * page_ctx_style.line_height),
+            rem: root_font_size,
+            rlh: root_line_height,
+            vw_100: page.content_width(),
+            vh_100: page.content_height(),
+        };
+        let _ = apply_declarations(&mut mb_style, &box_decls, mb_units, page_vars.clone());
 
         // Per CSS Paged Media §4.2, a margin box is generated iff `content` is neither `normal` nor `none`.
         if !matches!(mb_style.content, ContentValue::Normal | ContentValue::None) {
@@ -1483,6 +1529,16 @@ fn collect_sheet<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct CascadeUnits {
+    parent_em: Pt,
+    parent_lh: Pt,
+    rem: Pt,
+    rlh: Pt,
+    vw_100: Pt,
+    vh_100: Pt,
+}
+
 #[derive(Default)]
 struct PendingSideRule {
     width: Option<Length>,
@@ -1501,15 +1557,14 @@ impl PendingSideRule {
         self,
         current_color: Color,
         current_cmyk: Option<CmykColor>,
-        em: Pt,
-        rem: Pt,
+        ctx: UnitContext,
     ) -> (BorderSide, Option<CmykColor>) {
         let style = self.style.unwrap_or(BorderStyle::None);
         let width = match style {
             BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
-            _ => self
-                .width
-                .map_or(Pt::from_px(3.0), |len| len.resolve(em, rem, em)),
+            _ => self.width.map_or(Pt::from_px(3.0), |len| {
+                len.resolve_with_context(ctx, ctx.em)
+            }),
         };
         let (color, cmyk) = self
             .color
@@ -1572,14 +1627,15 @@ impl PendingBorders {
         self,
         current_color: Color,
         current_cmyk: Option<CmykColor>,
-        em: Pt,
-        rem: Pt,
+        ctx: UnitContext,
     ) -> (Borders, BorderCmykColors) {
         let resolve_side = |w: Option<Length>, s: Option<BorderStyle>, c: Option<ColorValue>| {
             let style = s.unwrap_or(BorderStyle::None);
             let width = match style {
                 BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
-                _ => w.map_or(Pt::from_px(3.0), |len| len.resolve(em, rem, em)),
+                _ => w.map_or(Pt::from_px(3.0), |len| {
+                    len.resolve_with_context(ctx, ctx.em)
+                }),
             };
             let (color, cmyk) = c
                 .unwrap_or(ColorValue::CurrentColor)
@@ -1630,8 +1686,7 @@ enum BorderSideSlot {
 fn apply_declarations(
     computed: &mut ComputedStyle,
     decls: &[OrderedDecl<'_>],
-    parent_font_size: Pt,
-    root_font_size: Pt,
+    units: CascadeUnits,
     parent_vars: Option<Arc<HashMap<String, String>>>,
 ) -> Option<Arc<HashMap<String, String>>> {
     // Pass 0 (fast-path skipped when no custom properties or `var()` exist):
@@ -1692,17 +1747,25 @@ fn apply_declarations(
         }
     };
 
-    // Pass 1: resolve `font-size`, `color`, and `direction` first so `em`, `currentColor`,
+    // Pass 1a: resolve `font-size`, `color`, and `direction` first so `em`, `currentColor`,
     // and logical inline properties (`margin-inline-start`, `padding-inline-start`, etc.)
     // resolve accurately.
+    let font_size_ctx = UnitContext {
+        em: units.parent_em,
+        rem: units.rem,
+        lh: units.parent_lh,
+        rlh: units.rlh,
+        vw_100: units.vw_100,
+        vh_100: units.vh_100,
+    };
     iter_props(&mut |prop| match prop {
         Property::FontSize(val) => {
             computed.font_size = match val {
                 FontSizeValue::Length(len) => {
-                    len.resolve(parent_font_size, root_font_size, parent_font_size)
+                    len.resolve_with_context(font_size_ctx, units.parent_em)
                 }
-                FontSizeValue::Smaller => Pt(parent_font_size.raw() / 1.2),
-                FontSizeValue::Larger => Pt(parent_font_size.raw() * 1.2),
+                FontSizeValue::Smaller => Pt(units.parent_em.raw() / 1.2),
+                FontSizeValue::Larger => Pt(units.parent_em.raw() * 1.2),
             };
         }
         Property::Color(ColorValue::Color(c)) => {
@@ -1720,8 +1783,41 @@ fn apply_declarations(
         _ => {}
     });
 
-    let em = computed.font_size;
-    let rem = root_font_size;
+    // Pass 1b: resolve `line-height` against the element's resolved `font-size` and parent's `lh`
+    // so `lh` on all other properties reflects the element's own computed `line-height`.
+    let line_height_ctx = UnitContext {
+        em: computed.font_size,
+        rem: units.rem,
+        lh: units.parent_lh,
+        rlh: units.rlh,
+        vw_100: units.vw_100,
+        vh_100: units.vh_100,
+    };
+    iter_props(&mut |prop| {
+        if let Property::LineHeight(lh) = prop {
+            computed.line_height = match lh {
+                LineHeightValue::Normal => 1.2,
+                LineHeightValue::Number(n) => *n,
+                LineHeightValue::Length(len) => {
+                    let resolved = len.resolve_with_context(line_height_ctx, computed.font_size);
+                    if computed.font_size.raw() > 0.0 {
+                        resolved.raw() / computed.font_size.raw()
+                    } else {
+                        1.2
+                    }
+                }
+            };
+        }
+    });
+
+    let ctx = UnitContext {
+        em: computed.font_size,
+        rem: units.rem,
+        lh: Pt(computed.font_size.raw() * computed.line_height),
+        rlh: units.rlh,
+        vw_100: units.vw_100,
+        vh_100: units.vh_100,
+    };
     let current_color = computed.color;
     let current_cmyk = computed.cmyk_color;
     let is_rtl = computed.direction == Direction::Rtl;
@@ -1733,15 +1829,16 @@ fn apply_declarations(
     iter_props(&mut |prop| match prop {
         Property::Display(d) => computed.display = *d,
         Property::BoxSizing(bs) => computed.box_sizing = *bs,
-        Property::Width(sz) => computed.width = resolve_size_len(sz, em, rem),
-        Property::Height(sz) => computed.height = resolve_size_len(sz, em, rem),
-        Property::MinWidth(sz) => computed.min_width = resolve_size_len(sz, em, rem),
-        Property::MaxWidth(sz) => computed.max_width = resolve_size_len(sz, em, rem),
-        Property::MinHeight(sz) => computed.min_height = resolve_size_len(sz, em, rem),
-        Property::MaxHeight(sz) => computed.max_height = resolve_size_len(sz, em, rem),
+        Property::Width(sz) => computed.width = resolve_size_len(sz, ctx),
+        Property::Height(sz) => computed.height = resolve_size_len(sz, ctx),
+        Property::MinWidth(sz) => computed.min_width = resolve_size_len(sz, ctx),
+        Property::MaxWidth(sz) => computed.max_width = resolve_size_len(sz, ctx),
+        Property::MinHeight(sz) => computed.min_height = resolve_size_len(sz, ctx),
+        Property::MaxHeight(sz) => computed.max_height = resolve_size_len(sz, ctx),
         Property::AspectRatio(ar) => computed.aspect_ratio = *ar,
         Property::Color(_)
         | Property::FontSize(_)
+        | Property::LineHeight(_)
         | Property::Direction(_)
         | Property::Custom { .. }
         | Property::DeferredVar { .. } => {}
@@ -1759,17 +1856,18 @@ fn apply_declarations(
         Property::BackgroundImage(imgs) => {
             computed.background_images = imgs
                 .iter()
-                .map(|img| resolve_background_image(img, current_color, em, rem))
+                .map(|img| resolve_background_image(img, current_color, ctx))
                 .filter(|img| !matches!(img, BackgroundImage::None))
                 .collect();
         }
         Property::BackgroundSize(sz) => {
-            computed.background_size = resolve_background_size(sz, em, rem);
+            computed.background_size = resolve_background_size(sz, ctx);
         }
         Property::BackgroundPosition(pos) => {
-            computed.background_position = resolve_background_position(pos, em, rem);
+            computed.background_position = resolve_background_position(pos, ctx);
         }
         Property::BackgroundRepeat(r) => computed.background_repeat = *r,
+        Property::BackgroundClip(c) => computed.background_clip = *c,
         Property::Background(sh) => {
             let (srgb, cmyk) = sh.color.map_or((Color::TRANSPARENT, None), |c| {
                 c.resolve(current_color, current_cmyk)
@@ -1779,18 +1877,19 @@ fn apply_declarations(
             computed.background_images = sh
                 .images
                 .iter()
-                .map(|img| resolve_background_image(img, current_color, em, rem))
+                .map(|img| resolve_background_image(img, current_color, ctx))
                 .filter(|img| !matches!(img, BackgroundImage::None))
                 .collect();
             computed.background_position = sh
                 .position
                 .as_ref()
                 .map_or_else(BackgroundPosition::default, |p| {
-                    resolve_background_position(p, em, rem)
+                    resolve_background_position(p, ctx)
                 });
-            computed.background_size = sh.size.as_ref().map_or(BackgroundSize::Auto, |s| {
-                resolve_background_size(s, em, rem)
-            });
+            computed.background_size = sh
+                .size
+                .as_ref()
+                .map_or(BackgroundSize::Auto, |s| resolve_background_size(s, ctx));
             computed.background_repeat = sh.repeat.unwrap_or(BackgroundRepeat::Repeat);
         }
         Property::BoxShadow(shadows) => {
@@ -1798,10 +1897,14 @@ fn apply_declarations(
                 .iter()
                 .map(|s| BoxShadow {
                     inset: s.inset,
-                    offset_x: s.offset_x.resolve(em, rem, em),
-                    offset_y: s.offset_y.resolve(em, rem, em),
-                    blur_radius: Pt(s.blur_radius.resolve(em, rem, em).raw().max(0.0)),
-                    spread_radius: s.spread_radius.resolve(em, rem, em),
+                    offset_x: s.offset_x.resolve_with_context(ctx, ctx.em),
+                    offset_y: s.offset_y.resolve_with_context(ctx, ctx.em),
+                    blur_radius: Pt(s
+                        .blur_radius
+                        .resolve_with_context(ctx, ctx.em)
+                        .raw()
+                        .max(0.0)),
+                    spread_radius: s.spread_radius.resolve_with_context(ctx, ctx.em),
                     color: resolve_color_val(s.color, current_color),
                 })
                 .collect();
@@ -1815,35 +1918,20 @@ fn apply_declarations(
         Property::OverflowX(ox) => computed.overflow_x = *ox,
         Property::OverflowY(oy) => computed.overflow_y = *oy,
         Property::Transform(ops) => {
-            computed.transform = ops
-                .iter()
-                .map(|op| resolve_transform_op(op, em, rem))
-                .collect();
+            computed.transform = ops.iter().map(|op| resolve_transform_op(op, ctx)).collect();
         }
         Property::TransformOrigin(orig) => {
             computed.transform_origin = TransformOrigin {
-                x: resolve_len_or_pct(&orig.x, em, rem),
-                y: resolve_len_or_pct(&orig.y, em, rem),
+                x: resolve_len_or_pct(&orig.x, ctx),
+                y: resolve_len_or_pct(&orig.y, ctx),
             };
         }
         Property::FontFamily(f) => computed.font_family = Arc::clone(f),
         Property::FontWeight(w) => computed.font_weight = *w,
         Property::FontStyle(s) => computed.font_style = *s,
-        Property::LineHeight(lh) => {
-            computed.line_height = match lh {
-                LineHeightValue::Normal => 1.2,
-                LineHeightValue::Number(n) => *n,
-                LineHeightValue::Length(len) => {
-                    let resolved = len.resolve(em, rem, em);
-                    if em.raw() > 0.0 {
-                        resolved.raw() / em.raw()
-                    } else {
-                        1.2
-                    }
-                }
-            };
+        Property::LetterSpacing(len) => {
+            computed.letter_spacing = len.resolve_with_context(ctx, ctx.em);
         }
-        Property::LetterSpacing(len) => computed.letter_spacing = len.resolve(em, rem, em),
         Property::TextAlign(a) => computed.text_align = *a,
         Property::TextTransform(t) => computed.text_transform = *t,
         Property::TextDecoration(raw) => {
@@ -1860,7 +1948,7 @@ fn apply_declarations(
                 .thickness
                 .as_ref()
                 .map_or(TextDecorationThickness::Auto, |t| {
-                    resolve_decoration_thickness(t, em, rem)
+                    resolve_decoration_thickness(t, ctx)
                 });
         }
         Property::TextDecorationLine(line) => computed.text_decoration.line = *line,
@@ -1873,12 +1961,12 @@ fn apply_declarations(
             };
         }
         Property::TextDecorationThickness(t) => {
-            computed.text_decoration.thickness = resolve_decoration_thickness(t, em, rem);
+            computed.text_decoration.thickness = resolve_decoration_thickness(t, ctx);
         }
         Property::WhiteSpace(ws) => computed.white_space = *ws,
         Property::OverflowWrap(ow) => computed.overflow_wrap = *ow,
         Property::WordBreak(wb) => computed.word_break = *wb,
-        Property::TextIndent(len) => computed.text_indent = resolve_text_indent(len, em, rem),
+        Property::TextIndent(len) => computed.text_indent = resolve_text_indent(len, ctx),
         Property::ListStyle(sh) => {
             computed.list_style_type = sh.list_type.clone().unwrap_or(ListStyleType::Disc);
             computed.list_style_position = sh.position.unwrap_or(ListStylePosition::Outside);
@@ -1895,7 +1983,7 @@ fn apply_declarations(
                     computed.margin_top_auto = true;
                 }
                 MarginLength::Length(l) => {
-                    computed.margin.top = l.resolve(em, rem, em);
+                    computed.margin.top = l.resolve_with_context(ctx, ctx.em);
                     computed.margin_top_auto = false;
                 }
             }
@@ -1905,7 +1993,7 @@ fn apply_declarations(
                     computed.margin_bottom_auto = true;
                 }
                 MarginLength::Length(l) => {
-                    computed.margin.bottom = l.resolve(em, rem, em);
+                    computed.margin.bottom = l.resolve_with_context(ctx, ctx.em);
                     computed.margin_bottom_auto = false;
                 }
             }
@@ -1915,7 +2003,7 @@ fn apply_declarations(
                     computed.margin_right_auto = true;
                 }
                 MarginLength::Length(l) => {
-                    computed.margin.right = l.resolve(em, rem, em);
+                    computed.margin.right = l.resolve_with_context(ctx, ctx.em);
                     computed.margin_right_auto = false;
                 }
             }
@@ -1925,7 +2013,7 @@ fn apply_declarations(
                     computed.margin_left_auto = true;
                 }
                 MarginLength::Length(l) => {
-                    computed.margin.left = l.resolve(em, rem, em);
+                    computed.margin.left = l.resolve_with_context(ctx, ctx.em);
                     computed.margin_left_auto = false;
                 }
             }
@@ -1936,7 +2024,7 @@ fn apply_declarations(
                 computed.margin_top_auto = true;
             }
             MarginLength::Length(len) => {
-                computed.margin.top = len.resolve(em, rem, em);
+                computed.margin.top = len.resolve_with_context(ctx, ctx.em);
                 computed.margin_top_auto = false;
             }
         },
@@ -1946,7 +2034,7 @@ fn apply_declarations(
                 computed.margin_right_auto = true;
             }
             MarginLength::Length(len) => {
-                computed.margin.right = len.resolve(em, rem, em);
+                computed.margin.right = len.resolve_with_context(ctx, ctx.em);
                 computed.margin_right_auto = false;
             }
         },
@@ -1956,7 +2044,7 @@ fn apply_declarations(
                 computed.margin_bottom_auto = true;
             }
             MarginLength::Length(len) => {
-                computed.margin.bottom = len.resolve(em, rem, em);
+                computed.margin.bottom = len.resolve_with_context(ctx, ctx.em);
                 computed.margin_bottom_auto = false;
             }
         },
@@ -1966,7 +2054,7 @@ fn apply_declarations(
                 computed.margin_left_auto = true;
             }
             MarginLength::Length(len) => {
-                computed.margin.left = len.resolve(em, rem, em);
+                computed.margin.left = len.resolve_with_context(ctx, ctx.em);
                 computed.margin_left_auto = false;
             }
         },
@@ -1982,7 +2070,7 @@ fn apply_declarations(
                     *auto_flag = true;
                 }
                 MarginLength::Length(len) => {
-                    *edge = len.resolve(em, rem, em);
+                    *edge = len.resolve_with_context(ctx, ctx.em);
                     *auto_flag = false;
                 }
             }
@@ -1999,29 +2087,29 @@ fn apply_declarations(
                     *auto_flag = true;
                 }
                 MarginLength::Length(len) => {
-                    *edge = len.resolve(em, rem, em);
+                    *edge = len.resolve_with_context(ctx, ctx.em);
                     *auto_flag = false;
                 }
             }
         }
         Property::Padding(b) => {
             computed.padding = Edges {
-                top: b.top.resolve(em, rem, em),
-                right: b.right.resolve(em, rem, em),
-                bottom: b.bottom.resolve(em, rem, em),
-                left: b.left.resolve(em, rem, em),
+                top: b.top.resolve_with_context(ctx, ctx.em),
+                right: b.right.resolve_with_context(ctx, ctx.em),
+                bottom: b.bottom.resolve_with_context(ctx, ctx.em),
+                left: b.left.resolve_with_context(ctx, ctx.em),
             };
         }
         Property::PaddingTop(l) | Property::PaddingBlockStart(l) => {
-            computed.padding.top = l.resolve(em, rem, em);
+            computed.padding.top = l.resolve_with_context(ctx, ctx.em);
         }
-        Property::PaddingRight(l) => computed.padding.right = l.resolve(em, rem, em),
+        Property::PaddingRight(l) => computed.padding.right = l.resolve_with_context(ctx, ctx.em),
         Property::PaddingBottom(l) | Property::PaddingBlockEnd(l) => {
-            computed.padding.bottom = l.resolve(em, rem, em);
+            computed.padding.bottom = l.resolve_with_context(ctx, ctx.em);
         }
-        Property::PaddingLeft(l) => computed.padding.left = l.resolve(em, rem, em),
+        Property::PaddingLeft(l) => computed.padding.left = l.resolve_with_context(ctx, ctx.em),
         Property::PaddingInlineStart(l) => {
-            let val = l.resolve(em, rem, em);
+            let val = l.resolve_with_context(ctx, ctx.em);
             if is_rtl {
                 computed.padding.right = val;
             } else {
@@ -2029,7 +2117,7 @@ fn apply_declarations(
             }
         }
         Property::PaddingInlineEnd(l) => {
-            let val = l.resolve(em, rem, em);
+            let val = l.resolve_with_context(ctx, ctx.em);
             if is_rtl {
                 computed.padding.left = val;
             } else {
@@ -2094,27 +2182,42 @@ fn apply_declarations(
         Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
         Property::BorderRadius(r) => {
             computed.border_radius = CornerRadii {
-                top_left: Pt(r.top_left.resolve(em, rem, em).raw().max(0.0)),
-                top_right: Pt(r.top_right.resolve(em, rem, em).raw().max(0.0)),
-                bottom_right: Pt(r.bottom_right.resolve(em, rem, em).raw().max(0.0)),
-                bottom_left: Pt(r.bottom_left.resolve(em, rem, em).raw().max(0.0)),
+                top_left: Pt(r.top_left.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
+                top_right: Pt(r.top_right.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
+                bottom_right: Pt(r
+                    .bottom_right
+                    .resolve_with_context(ctx, ctx.em)
+                    .raw()
+                    .max(0.0)),
+                bottom_left: Pt(r
+                    .bottom_left
+                    .resolve_with_context(ctx, ctx.em)
+                    .raw()
+                    .max(0.0)),
             };
         }
         Property::BorderTopLeftRadius(l) => {
-            computed.border_radius.top_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            computed.border_radius.top_left =
+                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
         }
         Property::BorderTopRightRadius(l) => {
-            computed.border_radius.top_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            computed.border_radius.top_right =
+                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
         }
         Property::BorderBottomRightRadius(l) => {
-            computed.border_radius.bottom_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            computed.border_radius.bottom_right =
+                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
         }
         Property::BorderBottomLeftRadius(l) => {
-            computed.border_radius.bottom_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            computed.border_radius.bottom_left =
+                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
         }
         Property::BorderCollapse(bc) => computed.border_collapse = *bc,
         Property::BorderSpacing(h, v) => {
-            computed.border_spacing = (h.resolve(em, rem, em), v.resolve(em, rem, em));
+            computed.border_spacing = (
+                h.resolve_with_context(ctx, ctx.em),
+                v.resolve_with_context(ctx, ctx.em),
+            );
         }
         Property::TableLayout(tl) => computed.table_layout = *tl,
         Property::CaptionSide(cs) => computed.caption_side = *cs,
@@ -2130,11 +2233,11 @@ fn apply_declarations(
         }
         Property::FlexGrow(g) => computed.flex_grow = *g,
         Property::FlexShrink(s) => computed.flex_shrink = *s,
-        Property::FlexBasis(b) => computed.flex_basis = resolve_size_len(b, em, rem),
+        Property::FlexBasis(b) => computed.flex_basis = resolve_size_len(b, ctx),
         Property::Flex(sh) => {
             computed.flex_grow = sh.grow;
             computed.flex_shrink = sh.shrink;
-            computed.flex_basis = resolve_size_len(&sh.basis, em, rem);
+            computed.flex_basis = resolve_size_len(&sh.basis, ctx);
         }
         Property::JustifyContent(jc) => computed.justify_content = *jc,
         Property::AlignItems(ai) => computed.align_items = *ai,
@@ -2143,34 +2246,34 @@ fn apply_declarations(
         Property::JustifyItems(ji) => computed.justify_items = *ji,
         Property::JustifySelf(js) => computed.justify_self = *js,
         Property::Gap(g) => {
-            computed.row_gap = resolve_gap_len(&g.row, em, rem);
-            computed.column_gap = resolve_gap_len(&g.column, em, rem);
+            computed.row_gap = resolve_gap_len(&g.row, ctx);
+            computed.column_gap = resolve_gap_len(&g.column, ctx);
         }
-        Property::RowGap(l) => computed.row_gap = resolve_gap_len(l, em, rem),
-        Property::ColumnGap(l) => computed.column_gap = resolve_gap_len(l, em, rem),
+        Property::RowGap(l) => computed.row_gap = resolve_gap_len(l, ctx),
+        Property::ColumnGap(l) => computed.column_gap = resolve_gap_len(l, ctx),
         Property::Order(o) => computed.order = *o,
         Property::GridTemplateColumns(entries) => {
             computed.grid_template_columns = entries
                 .iter()
-                .map(|e| resolve_grid_track_entry(e, em, rem))
+                .map(|e| resolve_grid_track_entry(e, ctx))
                 .collect();
         }
         Property::GridTemplateRows(entries) => {
             computed.grid_template_rows = entries
                 .iter()
-                .map(|e| resolve_grid_track_entry(e, em, rem))
+                .map(|e| resolve_grid_track_entry(e, ctx))
                 .collect();
         }
         Property::GridAutoColumns(tracks) => {
             computed.grid_auto_columns = tracks
                 .iter()
-                .map(|t| resolve_grid_track_size(t, em, rem))
+                .map(|t| resolve_grid_track_size(t, ctx))
                 .collect();
         }
         Property::GridAutoRows(tracks) => {
             computed.grid_auto_rows = tracks
                 .iter()
-                .map(|t| resolve_grid_track_size(t, em, rem))
+                .map(|t| resolve_grid_track_size(t, ctx))
                 .collect();
         }
         Property::GridAutoFlow(flow) => computed.grid_auto_flow = *flow,
@@ -2187,17 +2290,20 @@ fn apply_declarations(
         Property::GridRowStart(s) => computed.grid_row_start = *s,
         Property::GridRowEnd(e) => computed.grid_row_end = *e,
         Property::ObjectFit(of) => computed.object_fit = *of,
+        Property::ObjectPosition(pos) => {
+            computed.object_position = resolve_background_position(pos, ctx);
+        }
         Property::Page(name) => computed.page.clone_from(name),
         Property::Position(pos) => computed.position = pos.clone(),
-        Property::Top(sz) => computed.top = resolve_inset_len(sz, em, rem),
-        Property::Right(sz) => computed.right = resolve_inset_len(sz, em, rem),
-        Property::Bottom(sz) => computed.bottom = resolve_inset_len(sz, em, rem),
-        Property::Left(sz) => computed.left = resolve_inset_len(sz, em, rem),
+        Property::Top(sz) => computed.top = resolve_inset_len(sz, ctx),
+        Property::Right(sz) => computed.right = resolve_inset_len(sz, ctx),
+        Property::Bottom(sz) => computed.bottom = resolve_inset_len(sz, ctx),
+        Property::Left(sz) => computed.left = resolve_inset_len(sz, ctx),
         Property::Inset(b) => {
-            computed.top = resolve_margin_as_inset(&b.top, em, rem);
-            computed.right = resolve_margin_as_inset(&b.right, em, rem);
-            computed.bottom = resolve_margin_as_inset(&b.bottom, em, rem);
-            computed.left = resolve_margin_as_inset(&b.left, em, rem);
+            computed.top = resolve_margin_as_inset(&b.top, ctx);
+            computed.right = resolve_margin_as_inset(&b.right, ctx);
+            computed.bottom = resolve_margin_as_inset(&b.bottom, ctx);
+            computed.left = resolve_margin_as_inset(&b.left, ctx);
         }
         Property::ZIndex(z) => computed.z_index = *z,
         Property::Float(f) => computed.float_mode = *f,
@@ -2215,10 +2321,10 @@ fn apply_declarations(
         Property::Orphans(n) => computed.orphans = *n,
         Property::Widows(n) => computed.widows = *n,
         Property::ColumnCount(c) => computed.column_count = *c,
-        Property::ColumnWidth(w) => computed.column_width = resolve_column_width(w, em, rem),
+        Property::ColumnWidth(w) => computed.column_width = resolve_column_width(w, ctx),
         Property::Columns(sh) => {
             computed.column_count = sh.count;
-            computed.column_width = resolve_column_width(&sh.width, em, rem);
+            computed.column_width = resolve_column_width(&sh.width, ctx);
         }
         Property::ColumnRule(sh) => pending_column_rule.set(sh),
         Property::ColumnRuleWidth(l) => pending_column_rule.width = Some(l.clone()),
@@ -2229,23 +2335,29 @@ fn apply_declarations(
         Property::Hyphens(h) => computed.hyphens = *h,
         Property::FontFeatureSettings(list) => computed.font_feature_settings.clone_from(list),
         Property::FontVariantNumeric(fvn) => computed.font_variant_numeric = *fvn,
-        Property::WordSpacing(l) => computed.word_spacing = l.resolve(em, rem, em),
+        Property::WordSpacing(l) => computed.word_spacing = l.resolve_with_context(ctx, ctx.em),
         Property::BoxDecorationBreak(b) => computed.box_decoration_break = *b,
         Property::TextOverflow(t) => computed.text_overflow = *t,
         Property::Outline(sh) => pending_outline.set(sh),
         Property::OutlineWidth(l) => pending_outline.width = Some(l.clone()),
         Property::OutlineStyle(s) => pending_outline.style = Some(*s),
         Property::OutlineColor(c) => pending_outline.color = Some(*c),
-        Property::OutlineOffset(l) => computed.outline_offset = l.resolve(em, rem, em),
-        Property::ClipPath(cp) => computed.clip_path = resolve_clip_path(cp, em, rem),
+        Property::OutlineOffset(l) => {
+            computed.outline_offset = l.resolve_with_context(ctx, ctx.em);
+        }
+        Property::ClipPath(cp) => computed.clip_path = resolve_clip_path(cp, ctx),
         Property::MixBlendMode(bm) => computed.mix_blend_mode = *bm,
         Property::TextShadow(raw) => {
             computed.text_shadows = raw
                 .iter()
                 .map(|s| crate::TextShadow {
-                    offset_x: s.offset_x.resolve(em, rem, em),
-                    offset_y: s.offset_y.resolve(em, rem, em),
-                    blur_radius: Pt(s.blur_radius.resolve(em, rem, em).raw().max(0.0)),
+                    offset_x: s.offset_x.resolve_with_context(ctx, ctx.em),
+                    offset_y: s.offset_y.resolve_with_context(ctx, ctx.em),
+                    blur_radius: Pt(s
+                        .blur_radius
+                        .resolve_with_context(ctx, ctx.em)
+                        .raw()
+                        .max(0.0)),
                     color: s.color.and_then(|c| match c {
                         ColorValue::CurrentColor => None,
                         other => Some(other.to_srgb(current_color)),
@@ -2256,14 +2368,13 @@ fn apply_declarations(
         Property::FontVariationSettings(list) => computed.font_variation_settings.clone_from(list),
     });
 
-    let (borders, cmyk_borders) = pending_borders.resolve(current_color, current_cmyk, em, rem);
+    let (borders, cmyk_borders) = pending_borders.resolve(current_color, current_cmyk, ctx);
     computed.borders = borders;
     computed.cmyk_border_colors = cmyk_borders;
-    let (outline, outline_cmyk) = pending_outline.resolve(current_color, current_cmyk, em, rem);
+    let (outline, outline_cmyk) = pending_outline.resolve(current_color, current_cmyk, ctx);
     computed.outline = outline;
     computed.cmyk_outline_color = outline_cmyk;
-    let (col_rule, col_rule_cmyk) =
-        pending_column_rule.resolve(current_color, current_cmyk, em, rem);
+    let (col_rule, col_rule_cmyk) = pending_column_rule.resolve(current_color, current_cmyk, ctx);
     computed.column_rule = col_rule;
     computed.cmyk_column_rule_color = col_rule_cmyk;
     node_vars
@@ -2273,24 +2384,24 @@ fn resolve_color_val(c: ColorValue, current_color: Color) -> Color {
     c.to_srgb(current_color)
 }
 
-fn resolve_column_width(w: &RawColumnWidth, em: Pt, rem: Pt) -> ColumnWidth {
+fn resolve_column_width(w: &RawColumnWidth, ctx: UnitContext) -> ColumnWidth {
     match w {
         RawColumnWidth::Auto => ColumnWidth::Auto,
         RawColumnWidth::Length(len) => {
-            ColumnWidth::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
+            ColumnWidth::Length(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)))
         }
     }
 }
 
-fn resolve_shape_radius(r: &RawShapeRadius, em: Pt, rem: Pt) -> ShapeRadius {
+fn resolve_shape_radius(r: &RawShapeRadius, ctx: UnitContext) -> ShapeRadius {
     match r {
         RawShapeRadius::ClosestSide => ShapeRadius::ClosestSide,
         RawShapeRadius::FarthestSide => ShapeRadius::FarthestSide,
-        RawShapeRadius::Length(len) => ShapeRadius::Length(resolve_len_or_pct(len, em, rem)),
+        RawShapeRadius::Length(len) => ShapeRadius::Length(resolve_len_or_pct(len, ctx)),
     }
 }
 
-fn resolve_clip_path(raw: &RawClipPath, em: Pt, rem: Pt) -> ClipPath {
+fn resolve_clip_path(raw: &RawClipPath, ctx: UnitContext) -> ClipPath {
     match raw {
         RawClipPath::None => ClipPath::None,
         RawClipPath::Inset {
@@ -2300,54 +2411,49 @@ fn resolve_clip_path(raw: &RawClipPath, em: Pt, rem: Pt) -> ClipPath {
             left,
             round,
         } => ClipPath::Inset {
-            top: resolve_len_or_pct(top, em, rem),
-            right: resolve_len_or_pct(right, em, rem),
-            bottom: resolve_len_or_pct(bottom, em, rem),
-            left: resolve_len_or_pct(left, em, rem),
+            top: resolve_len_or_pct(top, ctx),
+            right: resolve_len_or_pct(right, ctx),
+            bottom: resolve_len_or_pct(bottom, ctx),
+            left: resolve_len_or_pct(left, ctx),
             round: round
                 .as_ref()
                 .map_or_else(ClipCornerRadii::default, |r| ClipCornerRadii {
-                    top_left: resolve_len_or_pct(&r.top_left, em, rem),
-                    top_right: resolve_len_or_pct(&r.top_right, em, rem),
-                    bottom_right: resolve_len_or_pct(&r.bottom_right, em, rem),
-                    bottom_left: resolve_len_or_pct(&r.bottom_left, em, rem),
+                    top_left: resolve_len_or_pct(&r.top_left, ctx),
+                    top_right: resolve_len_or_pct(&r.top_right, ctx),
+                    bottom_right: resolve_len_or_pct(&r.bottom_right, ctx),
+                    bottom_left: resolve_len_or_pct(&r.bottom_left, ctx),
                 }),
         },
         RawClipPath::Circle { radius, center } => ClipPath::Circle {
-            radius: resolve_shape_radius(radius, em, rem),
-            center: resolve_background_position(center, em, rem),
+            radius: resolve_shape_radius(radius, ctx),
+            center: resolve_background_position(center, ctx),
         },
         RawClipPath::Ellipse { rx, ry, center } => ClipPath::Ellipse {
-            rx: resolve_shape_radius(rx, em, rem),
-            ry: resolve_shape_radius(ry, em, rem),
-            center: resolve_background_position(center, em, rem),
+            rx: resolve_shape_radius(rx, ctx),
+            ry: resolve_shape_radius(ry, ctx),
+            center: resolve_background_position(center, ctx),
         },
         RawClipPath::Polygon { fill_rule, points } => ClipPath::Polygon {
             fill_rule: *fill_rule,
             points: points
                 .iter()
-                .map(|(x, y)| {
-                    (
-                        resolve_len_or_pct(x, em, rem),
-                        resolve_len_or_pct(y, em, rem),
-                    )
-                })
+                .map(|(x, y)| (resolve_len_or_pct(x, ctx), resolve_len_or_pct(y, ctx)))
                 .collect(),
         },
     }
 }
 
-fn resolve_len_or_pct(len: &Length, em: Pt, rem: Pt) -> LengthOrPercent {
+fn resolve_len_or_pct(len: &Length, ctx: UnitContext) -> LengthOrPercent {
     match len {
         Length::Percent(p) => LengthOrPercent::Percent(*p),
-        other => LengthOrPercent::Length(other.resolve(em, rem, em)),
+        other => LengthOrPercent::Length(other.resolve_with_context(ctx, ctx.em)),
     }
 }
 
-fn resolve_text_indent(len: &Length, em: Pt, rem: Pt) -> TextIndent {
+fn resolve_text_indent(len: &Length, ctx: UnitContext) -> TextIndent {
     match len {
         Length::Percent(p) => TextIndent::Percent(*p),
-        Length::Calc(expr) => match expr.to_calc_size(em, rem) {
+        Length::Calc(expr) => match expr.to_calc_size_with_context(ctx) {
             CalcSize::Linear {
                 percent: 0.0,
                 length,
@@ -2357,14 +2463,13 @@ fn resolve_text_indent(len: &Length, em: Pt, rem: Pt) -> TextIndent {
             }
             other => TextIndent::Calc(Arc::new(other)),
         },
-        other => TextIndent::Length(other.resolve(em, rem, em)),
+        other => TextIndent::Length(other.resolve_with_context(ctx, ctx.em)),
     }
 }
 
 fn resolve_decoration_thickness(
     raw: &RawTextDecorationThickness,
-    em: Pt,
-    rem: Pt,
+    ctx: UnitContext,
 ) -> TextDecorationThickness {
     match raw {
         RawTextDecorationThickness::Auto => TextDecorationThickness::Auto,
@@ -2372,27 +2477,31 @@ fn resolve_decoration_thickness(
         RawTextDecorationThickness::Length(Length::Percent(p)) => {
             TextDecorationThickness::Percent(*p)
         }
-        RawTextDecorationThickness::Length(len) => {
-            TextDecorationThickness::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
-        }
+        RawTextDecorationThickness::Length(len) => TextDecorationThickness::Length(Pt(len
+            .resolve_with_context(ctx, ctx.em)
+            .raw()
+            .max(0.0))),
     }
 }
 
-fn resolve_background_position(pos: &RawBackgroundPosition, em: Pt, rem: Pt) -> BackgroundPosition {
+fn resolve_background_position(
+    pos: &RawBackgroundPosition,
+    ctx: UnitContext,
+) -> BackgroundPosition {
     BackgroundPosition {
-        x: resolve_len_or_pct(&pos.x, em, rem),
-        y: resolve_len_or_pct(&pos.y, em, rem),
+        x: resolve_len_or_pct(&pos.x, ctx),
+        y: resolve_len_or_pct(&pos.y, ctx),
     }
 }
 
-fn resolve_background_size(sz: &RawBackgroundSize, em: Pt, rem: Pt) -> BackgroundSize {
+fn resolve_background_size(sz: &RawBackgroundSize, ctx: UnitContext) -> BackgroundSize {
     match sz {
         RawBackgroundSize::Auto => BackgroundSize::Auto,
         RawBackgroundSize::Cover => BackgroundSize::Cover,
         RawBackgroundSize::Contain => BackgroundSize::Contain,
         RawBackgroundSize::Explicit(w, h) => BackgroundSize::Explicit(
-            w.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
-            h.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+            w.as_ref().map(|l| resolve_len_or_pct(l, ctx)),
+            h.as_ref().map(|l| resolve_len_or_pct(l, ctx)),
         ),
     }
 }
@@ -2400,14 +2509,13 @@ fn resolve_background_size(sz: &RawBackgroundSize, em: Pt, rem: Pt) -> Backgroun
 fn resolve_gradient_stops(
     stops: &[RawGradientStop],
     current_color: Color,
-    em: Pt,
-    rem: Pt,
+    ctx: UnitContext,
 ) -> Vec<GradientStop> {
     stops
         .iter()
         .map(|s| GradientStop {
             color: resolve_color_val(s.color, current_color),
-            position: s.position.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+            position: s.position.as_ref().map(|l| resolve_len_or_pct(l, ctx)),
         })
         .collect()
 }
@@ -2415,8 +2523,7 @@ fn resolve_gradient_stops(
 fn resolve_background_image(
     raw: &RawBackgroundImage,
     current_color: Color,
-    em: Pt,
-    rem: Pt,
+    ctx: UnitContext,
 ) -> BackgroundImage {
     match raw {
         RawBackgroundImage::None => BackgroundImage::None,
@@ -2427,7 +2534,7 @@ fn resolve_background_image(
             repeating,
         } => BackgroundImage::LinearGradient {
             direction: *direction,
-            stops: resolve_gradient_stops(stops, current_color, em, rem),
+            stops: resolve_gradient_stops(stops, current_color, ctx),
             repeating: *repeating,
         },
         RawBackgroundImage::RadialGradient {
@@ -2443,15 +2550,15 @@ fn resolve_background_image(
                 RawRadialSize::ClosestCorner => RadialSize::ClosestCorner,
                 RawRadialSize::FarthestCorner => RadialSize::FarthestCorner,
                 RawRadialSize::Explicit(a, b) => RadialSize::Explicit(
-                    resolve_len_or_pct(a, em, rem),
-                    b.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+                    resolve_len_or_pct(a, ctx),
+                    b.as_ref().map(|l| resolve_len_or_pct(l, ctx)),
                 ),
             };
             BackgroundImage::RadialGradient {
                 shape: *shape,
                 size: resolved_size,
-                position: resolve_background_position(position, em, rem),
-                stops: resolve_gradient_stops(stops, current_color, em, rem),
+                position: resolve_background_position(position, ctx),
+                stops: resolve_gradient_stops(stops, current_color, ctx),
                 repeating: *repeating,
             }
         }
@@ -2462,19 +2569,18 @@ fn resolve_background_image(
             repeating,
         } => BackgroundImage::ConicGradient {
             from_angle: *from_angle,
-            position: resolve_background_position(position, em, rem),
-            stops: resolve_gradient_stops(stops, current_color, em, rem),
+            position: resolve_background_position(position, ctx),
+            stops: resolve_gradient_stops(stops, current_color, ctx),
             repeating: *repeating,
         },
     }
 }
 
-fn resolve_transform_op(op: &RawTransformOp, em: Pt, rem: Pt) -> TransformOp {
+fn resolve_transform_op(op: &RawTransformOp, ctx: UnitContext) -> TransformOp {
     match op {
-        RawTransformOp::Translate(tx, ty) => TransformOp::Translate(
-            resolve_len_or_pct(tx, em, rem),
-            resolve_len_or_pct(ty, em, rem),
-        ),
+        RawTransformOp::Translate(tx, ty) => {
+            TransformOp::Translate(resolve_len_or_pct(tx, ctx), resolve_len_or_pct(ty, ctx))
+        }
         RawTransformOp::Scale(sx, sy) => TransformOp::Scale(*sx, *sy),
         RawTransformOp::Rotate(rad) => TransformOp::Rotate(*rad),
         RawTransformOp::Skew(ax, ay) => TransformOp::Skew(*ax, *ay),
@@ -2482,20 +2588,28 @@ fn resolve_transform_op(op: &RawTransformOp, em: Pt, rem: Pt) -> TransformOp {
     }
 }
 
-fn resolve_size_len(sz: &SizeLength, em: Pt, rem: Pt) -> SizeValue {
+fn resolve_size_len(sz: &SizeLength, ctx: UnitContext) -> SizeValue {
     match sz {
         SizeLength::Auto => SizeValue::Auto,
+        SizeLength::MinContent => SizeValue::MinContent,
+        SizeLength::MaxContent => SizeValue::MaxContent,
+        SizeLength::FitContent => SizeValue::FitContent,
         SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(*p),
-        SizeLength::Length(Length::Calc(expr)) => simplify_calc_size(expr.to_calc_size(em, rem)),
-        SizeLength::Length(len) => SizeValue::Length(len.resolve(em, rem, em)),
+        SizeLength::Length(Length::Calc(expr)) => {
+            simplify_calc_size(expr.to_calc_size_with_context(ctx))
+        }
+        SizeLength::Length(len) => SizeValue::Length(len.resolve_with_context(ctx, ctx.em)),
     }
 }
 
-fn resolve_inset_len(sz: &SizeLength, em: Pt, rem: Pt) -> InsetValue {
+fn resolve_inset_len(sz: &SizeLength, ctx: UnitContext) -> InsetValue {
     match sz {
-        SizeLength::Auto => InsetValue::Auto,
+        SizeLength::Auto
+        | SizeLength::MinContent
+        | SizeLength::MaxContent
+        | SizeLength::FitContent => InsetValue::Auto,
         SizeLength::Length(Length::Percent(p)) => InsetValue::Percent(*p),
-        SizeLength::Length(Length::Calc(expr)) => match expr.to_calc_size(em, rem) {
+        SizeLength::Length(Length::Calc(expr)) => match expr.to_calc_size_with_context(ctx) {
             CalcSize::Linear {
                 percent: 0.0,
                 length,
@@ -2505,14 +2619,14 @@ fn resolve_inset_len(sz: &SizeLength, em: Pt, rem: Pt) -> InsetValue {
             }
             other => InsetValue::Calc(Arc::new(other)),
         },
-        SizeLength::Length(len) => InsetValue::Length(len.resolve(em, rem, em)),
+        SizeLength::Length(len) => InsetValue::Length(len.resolve_with_context(ctx, ctx.em)),
     }
 }
 
-fn resolve_margin_as_inset(m: &MarginLength, em: Pt, rem: Pt) -> InsetValue {
+fn resolve_margin_as_inset(m: &MarginLength, ctx: UnitContext) -> InsetValue {
     match m {
         MarginLength::Auto => InsetValue::Auto,
-        MarginLength::Length(len) => resolve_inset_len(&SizeLength::Length(len.clone()), em, rem),
+        MarginLength::Length(len) => resolve_inset_len(&SizeLength::Length(len.clone()), ctx),
     }
 }
 
@@ -2527,57 +2641,57 @@ fn simplify_calc_size(calc: CalcSize) -> SizeValue {
     }
 }
 
-fn resolve_gap_len(len: &Length, em: Pt, rem: Pt) -> SizeValue {
+fn resolve_gap_len(len: &Length, ctx: UnitContext) -> SizeValue {
     match len {
         Length::Percent(p) => SizeValue::Percent(*p),
-        Length::Calc(expr) => simplify_calc_size(expr.to_calc_size(em, rem)),
-        other => SizeValue::Length(Pt(other.resolve(em, rem, em).raw().max(0.0))),
+        Length::Calc(expr) => simplify_calc_size(expr.to_calc_size_with_context(ctx)),
+        other => SizeValue::Length(Pt(other.resolve_with_context(ctx, ctx.em).raw().max(0.0))),
     }
 }
 
-fn resolve_grid_breadth(b: &RawGridTrackBreadth, em: Pt, rem: Pt) -> GridTrackBreadth {
+fn resolve_grid_breadth(b: &RawGridTrackBreadth, ctx: UnitContext) -> GridTrackBreadth {
     match b {
         RawGridTrackBreadth::Auto => GridTrackBreadth::Auto,
         RawGridTrackBreadth::MinContent => GridTrackBreadth::MinContent,
         RawGridTrackBreadth::MaxContent => GridTrackBreadth::MaxContent,
         RawGridTrackBreadth::Fr(fr) => GridTrackBreadth::Fr(*fr),
         RawGridTrackBreadth::Length(Length::Percent(p)) => GridTrackBreadth::Percent(*p),
-        RawGridTrackBreadth::Length(Length::Calc(expr)) => match expr.to_calc_size(em, rem) {
-            CalcSize::Linear {
-                percent: 0.0,
-                length,
-            } => GridTrackBreadth::Length(Pt(length.raw().max(0.0))),
-            CalcSize::Linear { percent, length } if length.raw() == 0.0 => {
-                GridTrackBreadth::Percent(percent.max(0.0))
+        RawGridTrackBreadth::Length(Length::Calc(expr)) => {
+            match expr.to_calc_size_with_context(ctx) {
+                CalcSize::Linear {
+                    percent: 0.0,
+                    length,
+                } => GridTrackBreadth::Length(Pt(length.raw().max(0.0))),
+                CalcSize::Linear { percent, length } if length.raw() == 0.0 => {
+                    GridTrackBreadth::Percent(percent.max(0.0))
+                }
+                other => GridTrackBreadth::Length(Pt(other.evaluate(Pt::ZERO).raw().max(0.0))),
             }
-            other => GridTrackBreadth::Length(Pt(other.evaluate(Pt::ZERO).raw().max(0.0))),
-        },
+        }
         RawGridTrackBreadth::Length(len) => {
-            GridTrackBreadth::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
+            GridTrackBreadth::Length(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)))
         }
     }
 }
 
-fn resolve_grid_track_size(sz: &RawGridTrackSize, em: Pt, rem: Pt) -> GridTrackSize {
+fn resolve_grid_track_size(sz: &RawGridTrackSize, ctx: UnitContext) -> GridTrackSize {
     match sz {
-        RawGridTrackSize::Single(b) => GridTrackSize::Single(resolve_grid_breadth(b, em, rem)),
+        RawGridTrackSize::Single(b) => GridTrackSize::Single(resolve_grid_breadth(b, ctx)),
         RawGridTrackSize::MinMax(min_b, max_b) => GridTrackSize::MinMax(
-            resolve_grid_breadth(min_b, em, rem),
-            resolve_grid_breadth(max_b, em, rem),
+            resolve_grid_breadth(min_b, ctx),
+            resolve_grid_breadth(max_b, ctx),
         ),
     }
 }
 
-fn resolve_grid_track_entry(entry: &RawGridTrackEntry, em: Pt, rem: Pt) -> GridTrackEntry {
+fn resolve_grid_track_entry(entry: &RawGridTrackEntry, ctx: UnitContext) -> GridTrackEntry {
     match entry {
-        RawGridTrackEntry::Single(sz) => {
-            GridTrackEntry::Single(resolve_grid_track_size(sz, em, rem))
-        }
+        RawGridTrackEntry::Single(sz) => GridTrackEntry::Single(resolve_grid_track_size(sz, ctx)),
         RawGridTrackEntry::Repeat(count, tracks) => GridTrackEntry::Repeat(
             *count,
             tracks
                 .iter()
-                .map(|t| resolve_grid_track_size(t, em, rem))
+                .map(|t| resolve_grid_track_size(t, ctx))
                 .collect(),
         ),
     }

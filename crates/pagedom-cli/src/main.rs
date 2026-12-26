@@ -29,10 +29,14 @@ fn print_usage() {
          --pdf-a2b | --pdf-a-2b      Emit PDF/A-2b archival PDF\n  \
          --pdf-a3a | --pdf-a-3a      Emit PDF/A-3a archival + tagged PDF\n  \
          --pdf-a3b | --pdf-a-3b      Emit PDF/A-3b archival PDF\n  \
+         --pdf-a2a-ua1               Emit dual PDF/A-2a + PDF/UA-1 PDF\n  \
+         --pdf-a3a-ua1               Emit dual PDF/A-3a + PDF/UA-1 PDF\n  \
          --pdf-a4  | --pdf-a-4       Emit PDF/A-4 (PDF 2.0) archival PDF\n  \
          --pdf-a4f | --pdf-a-4f      Emit PDF/A-4f (PDF 2.0 + embedded files) PDF\n  \
          --pdf-a4e | --pdf-a-4e      Emit PDF/A-4e (PDF 2.0 engineering) PDF\n  \
-         --pdf-standard <name>       Select standard by name (e.g. pdf/a-2a, pdf/a-4, pdf/ua-1)\n  \
+         --pdf-standard <name>       Select standard by name (e.g. pdf/a-2a, pdf/a-3a+ua-1, pdf/a-4, pdf/ua-1)\n  \
+         --diagnostics               Print structured render diagnostics to stderr\n  \
+         --strict-warnings           Exit non-zero if any Warning or Error diagnostic is emitted\n  \
          --pages <spec>              Select 1-based page ranges (e.g. 1-3,5 or 2- or -3)\n  \
          --watermark-html <file>     Stamp an HTML document as a foreground watermark on every page\n  \
          --background-html <file>    Stamp an HTML document as a background letterhead behind every page\n  \
@@ -202,6 +206,8 @@ struct CliConfig {
     attachments: Vec<AttachmentSpec>,
     watermark_html: Option<PathBuf>,
     background_html: Option<PathBuf>,
+    show_diagnostics: bool,
+    strict_warnings: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +244,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut attachments: Vec<AttachmentSpec> = Vec::new();
     let mut watermark_html: Option<PathBuf> = None;
     let mut background_html: Option<PathBuf> = None;
+    let mut show_diagnostics = false;
+    let mut strict_warnings = false;
 
     let mut i = 0;
     if args.first().map(String::as_str) == Some("watch") {
@@ -299,6 +307,19 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
             }
             "--pdf-a3b" | "--pdf-a-3b" => {
                 pdf_standard = pagedom::PdfStandard::PdfA3b;
+            }
+            "--pdf-a2a-ua1" | "--pdf-a-2a-ua-1" => {
+                pdf_standard = pagedom::PdfStandard::PdfA2aUa1;
+            }
+            "--pdf-a3a-ua1" | "--pdf-a-3a-ua-1" => {
+                pdf_standard = pagedom::PdfStandard::PdfA3aUa1;
+            }
+            "--diagnostics" => {
+                show_diagnostics = true;
+            }
+            "--strict-warnings" => {
+                show_diagnostics = true;
+                strict_warnings = true;
             }
             "--pdf-a4" | "--pdf-a-4" => {
                 pdf_standard = pagedom::PdfStandard::PdfA4;
@@ -458,6 +479,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         attachments,
         watermark_html,
         background_html,
+        show_diagnostics,
+        strict_warnings,
     })))
 }
 
@@ -771,14 +794,22 @@ fn write_profile_outputs(
     Ok(())
 }
 
+struct CliRenderResult {
+    bytes: Vec<u8>,
+    profile: Option<pagedom::RenderProfile>,
+    elapsed_ms: f64,
+    diagnostics: Vec<pagedom::Diagnostic>,
+}
+
 fn render_pdf_with_options(
     engine: &pagedom::Engine,
     html: &str,
     options: &pagedom::RenderOptions,
     pages: Option<&[PageRange]>,
     overlays: &OverlayInputs,
-) -> Result<(Vec<u8>, Option<pagedom::RenderProfile>, f64), String> {
-    if pages.is_some() || !overlays.is_empty() {
+    collect_diagnostics: bool,
+) -> Result<CliRenderResult, String> {
+    if pages.is_some() || !overlays.is_empty() || collect_diagnostics {
         let start = Instant::now();
         let mut doc = engine
             .render_document_with(html, options)
@@ -799,22 +830,38 @@ fn render_pdf_with_options(
                 .overlay(&wm_doc, pagedom::OverlayMode::Foreground)
                 .map_err(|err| format!("watermark overlay failed: {err}"))?;
         }
-        let bytes = if let Some(ranges) = pages {
+        if let Some(ranges) = pages {
             let indices = resolve_page_indices(ranges, doc.page_count())?;
-            doc.to_pdf_pages(&indices)
-                .map_err(|err| format!("page slicing failed: {err}"))?
+            doc = doc
+                .slice_pages(&indices)
+                .map_err(|err| format!("page slicing failed: {err}"))?;
+        }
+        let diagnostics = if collect_diagnostics {
+            doc.diagnostics().to_vec()
         } else {
-            doc.to_pdf()
-                .map_err(|err| format!("PDF serialization failed: {err}"))?
+            Vec::new()
         };
+        let bytes = doc
+            .to_pdf()
+            .map_err(|err| format!("PDF serialization failed: {err}"))?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        Ok((bytes, None, elapsed_ms))
+        Ok(CliRenderResult {
+            bytes,
+            profile: None,
+            elapsed_ms,
+            diagnostics,
+        })
     } else {
         let (bytes, profile) = engine
             .render_html_profiled(html, options)
             .map_err(|err| format!("render failed: {err}"))?;
         let elapsed_ms = profile.total_us as f64 / 1000.0;
-        Ok((bytes, Some(profile), elapsed_ms))
+        Ok(CliRenderResult {
+            bytes,
+            profile: Some(profile),
+            elapsed_ms,
+            diagnostics: Vec::new(),
+        })
     }
 }
 
@@ -823,8 +870,22 @@ fn render_once(
     config: &CliConfig,
 ) -> Result<(usize, f64, Option<pagedom::RenderProfile>), String> {
     let (html, options, overlays) = load_render_inputs(config)?;
-    let (bytes, profile, elapsed_ms) =
-        render_pdf_with_options(engine, &html, &options, config.pages.as_deref(), &overlays)?;
+    let rendered = render_pdf_with_options(
+        engine,
+        &html,
+        &options,
+        config.pages.as_deref(),
+        &overlays,
+        config.show_diagnostics,
+    )?;
+    if config.show_diagnostics {
+        for diag in &rendered.diagnostics {
+            eprintln!("{diag}");
+        }
+    }
+    let bytes = rendered.bytes;
+    let profile = rendered.profile;
+    let elapsed_ms = rendered.elapsed_ms;
     fs::write(&config.output, &bytes)
         .map_err(|err| format!("failed to write {}: {err}", config.output.display()))?;
     Ok((bytes.len(), elapsed_ms, profile))
@@ -888,6 +949,7 @@ fn run_watch(engine: &pagedom::Engine, config: &CliConfig) -> ExitCode {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let config = match parse_args(&args) {
@@ -925,20 +987,51 @@ fn main() -> ExitCode {
 
     let mut last_pdf = Vec::new();
     let mut last_profile: Option<pagedom::RenderProfile> = None;
+    let mut last_diagnostics: Vec<pagedom::Diagnostic> = Vec::new();
     let mut render_times_ms = Vec::with_capacity(config.runs);
 
-    for _ in 0..config.runs {
-        match render_pdf_with_options(&engine, &html, &options, config.pages.as_deref(), &overlays)
-        {
-            Ok((bytes, profile, elapsed_ms)) => {
-                render_times_ms.push(elapsed_ms);
-                last_pdf = bytes;
-                last_profile = profile;
+    for run_idx in 0..config.runs {
+        let want_diag = config.show_diagnostics && run_idx + 1 == config.runs;
+        match render_pdf_with_options(
+            &engine,
+            &html,
+            &options,
+            config.pages.as_deref(),
+            &overlays,
+            want_diag,
+        ) {
+            Ok(rendered) => {
+                render_times_ms.push(rendered.elapsed_ms);
+                last_pdf = rendered.bytes;
+                last_profile = rendered.profile;
+                if want_diag {
+                    last_diagnostics = rendered.diagnostics;
+                }
             }
             Err(err) => {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;
             }
+        }
+    }
+
+    if config.show_diagnostics {
+        let mut has_warning_or_error = false;
+        for diag in &last_diagnostics {
+            eprintln!("{diag}");
+            if matches!(
+                diag.severity,
+                pagedom::DiagnosticSeverity::Warning | pagedom::DiagnosticSeverity::Error
+            ) {
+                has_warning_or_error = true;
+            }
+        }
+        if config.strict_warnings && has_warning_or_error {
+            eprintln!(
+                "error: aborting due to --strict-warnings ({} diagnostic(s))",
+                last_diagnostics.len()
+            );
+            return ExitCode::FAILURE;
         }
     }
 
@@ -1091,6 +1184,8 @@ mod tests {
             attachments: vec![],
             watermark_html: None,
             background_html: None,
+            show_diagnostics: false,
+            strict_warnings: false,
         };
 
         let snap1 = collect_watch_snapshot(&cfg);
@@ -1262,20 +1357,30 @@ mod tests {
         let options = pagedom::RenderOptions::default();
         let ranges = parse_page_spec("2,3").expect("parse ranges");
         let empty_overlays = OverlayInputs::default();
-        let (bytes, profile, _) =
-            render_pdf_with_options(&engine, html, &options, Some(&ranges), &empty_overlays)
-                .expect("slice render");
-        assert!(bytes.starts_with(b"%PDF-1."));
+        let sliced = render_pdf_with_options(
+            &engine,
+            html,
+            &options,
+            Some(&ranges),
+            &empty_overlays,
+            true,
+        )
+        .expect("slice render");
+        assert!(sliced.bytes.starts_with(b"%PDF-1."));
         assert!(
-            profile.is_none(),
+            sliced.profile.is_none(),
             "sliced --pages render must not emit a zeroed RenderProfile"
         );
+        assert!(
+            !sliced.diagnostics.is_empty(),
+            "single-pass diagnostics should populate when collect_diagnostics is true"
+        );
 
-        let (full_bytes, full_profile, _) =
-            render_pdf_with_options(&engine, html, &options, None, &empty_overlays)
-                .expect("full render");
-        assert!(full_bytes.starts_with(b"%PDF-1."));
-        assert!(full_profile.is_some());
+        let full = render_pdf_with_options(&engine, html, &options, None, &empty_overlays, false)
+            .expect("full render");
+        assert!(full.bytes.starts_with(b"%PDF-1."));
+        assert!(full.profile.is_some());
+        assert_eq!(full.diagnostics.len(), 0);
 
         let overlays = OverlayInputs {
             background: Some(LoadedOverlay {
@@ -1288,12 +1393,11 @@ mod tests {
                 options: pagedom::RenderOptions::default(),
             }),
         };
-        let (stamped, stamped_profile, _) =
-            render_pdf_with_options(&engine, html, &options, None, &overlays)
-                .expect("overlay render");
-        assert!(stamped.starts_with(b"%PDF-1."));
-        assert!(stamped_profile.is_none());
-        assert_ne!(stamped, full_bytes);
+        let stamped = render_pdf_with_options(&engine, html, &options, None, &overlays, false)
+            .expect("overlay render");
+        assert!(stamped.bytes.starts_with(b"%PDF-1."));
+        assert!(stamped.profile.is_none());
+        assert_ne!(stamped.bytes, full.bytes);
     }
 
     #[test]

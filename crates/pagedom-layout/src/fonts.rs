@@ -18,6 +18,7 @@ use parley::fontique::{
 };
 
 use crate::FontContext;
+use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, is_remote_url};
 use crate::resources::{AssetContext, ResourceKind};
 
 /// Defensive maximum size for a single web font asset or decoded SFNT binary (32 MiB).
@@ -117,10 +118,45 @@ pub(crate) fn load_font_faces(
                     {
                         continue;
                     }
-                    let Some(raw) = load_font_url(url.trim(), assets) else {
+                    let trimmed_url = url.trim();
+                    let Some(raw) = load_font_url(trimmed_url, assets) else {
+                        if !trimmed_url.is_empty()
+                            && !trimmed_url.to_ascii_lowercase().starts_with("data:")
+                        {
+                            let (code, msg) = if is_remote_url(trimmed_url) {
+                                (
+                                    DiagnosticCode::BlockedRemoteResource,
+                                    format!(
+                                        "blocked remote @font-face resource in offline mode: {trimmed_url}"
+                                    ),
+                                )
+                            } else {
+                                (
+                                    DiagnosticCode::MissingResource,
+                                    format!("could not resolve @font-face resource: {trimmed_url}"),
+                                )
+                            };
+                            assets.record_diagnostic(Diagnostic::new(
+                                DiagnosticSeverity::Warning,
+                                code,
+                                msg,
+                                Some(trimmed_url.to_owned()),
+                                None,
+                            ));
+                        }
                         continue;
                     };
                     let Some(sfnt) = decode_font_bytes(raw) else {
+                        assets.record_diagnostic(Diagnostic::new(
+                            DiagnosticSeverity::Error,
+                            DiagnosticCode::InvalidFont,
+                            format!(
+                                "failed to decode @font-face font binary for family '{}'",
+                                rule.family
+                            ),
+                            Some(trimmed_url.to_owned()),
+                            None,
+                        ));
                         continue;
                     };
                     let override_info = OwnedFontOverride {

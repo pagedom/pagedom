@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use cssparser::{Parser, Token, color};
 
-use crate::calc::{CalcExpr, parse_math_length, parse_math_number};
+use crate::calc::{CalcExpr, UnitContext, parse_math_length, parse_math_number};
 
 use crate::{
     AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
@@ -23,8 +23,18 @@ pub enum Length {
     Mm(f32),
     Cm(f32),
     In(f32),
+    Pc(f32),
+    Q(f32),
     Em(f32),
     Rem(f32),
+    Ch(f32),
+    Ex(f32),
+    Lh(f32),
+    Rlh(f32),
+    Vw(f32),
+    Vh(f32),
+    Vmin(f32),
+    Vmax(f32),
     Percent(f32),
     Calc(Arc<CalcExpr>),
     Zero,
@@ -36,6 +46,17 @@ impl Length {
     /// Percentage lengths scale against `percent_base` (typically the parent's `font_size`).
     #[must_use]
     pub fn resolve(&self, em_font_size: Pt, rem_font_size: Pt, percent_base: Pt) -> Pt {
+        self.resolve_with_context(
+            UnitContext::from_fonts(em_font_size, rem_font_size),
+            percent_base,
+        )
+    }
+
+    /// Resolves a length using a full [`UnitContext`] (supporting `lh`, `rlh`, `vw`, `vh`, `vmin`, `vmax`).
+    #[must_use]
+    pub fn resolve_with_context(&self, ctx: UnitContext, percent_base: Pt) -> Pt {
+        let vw = ctx.vw_100.raw() / 100.0;
+        let vh = ctx.vh_100.raw() / 100.0;
         match self {
             Self::Zero => Pt::ZERO,
             Self::Pt(v) => Pt(*v),
@@ -43,10 +64,19 @@ impl Length {
             Self::Mm(v) => Pt::from_mm(*v),
             Self::Cm(v) => Pt::from_cm(*v),
             Self::In(v) => Pt::from_in(*v),
-            Self::Em(v) => Pt(*v * em_font_size.raw()),
-            Self::Rem(v) => Pt(*v * rem_font_size.raw()),
+            Self::Pc(v) => Pt(*v * 12.0),
+            Self::Q(v) => Pt(*v * (72.0 / 101.6)),
+            Self::Em(v) => Pt(*v * ctx.em.raw()),
+            Self::Rem(v) => Pt(*v * ctx.rem.raw()),
+            Self::Ch(v) | Self::Ex(v) => Pt(*v * 0.5 * ctx.em.raw()),
+            Self::Lh(v) => Pt(*v * ctx.lh.raw()),
+            Self::Rlh(v) => Pt(*v * ctx.rlh.raw()),
+            Self::Vw(v) => Pt(*v * vw),
+            Self::Vh(v) => Pt(*v * vh),
+            Self::Vmin(v) => Pt(*v * vw.min(vh)),
+            Self::Vmax(v) => Pt(*v * vw.max(vh)),
             Self::Percent(v) => Pt((*v / 100.0) * percent_base.raw()),
-            Self::Calc(expr) => expr.resolve(em_font_size, rem_font_size, percent_base),
+            Self::Calc(expr) => expr.resolve_with_context(ctx, percent_base),
         }
     }
 
@@ -60,8 +90,20 @@ impl Length {
             Self::Mm(v) => Some(Pt::from_mm(*v)),
             Self::Cm(v) => Some(Pt::from_cm(*v)),
             Self::In(v) => Some(Pt::from_in(*v)),
+            Self::Pc(v) => Some(Pt(*v * 12.0)),
+            Self::Q(v) => Some(Pt(*v * (72.0 / 101.6))),
             Self::Calc(expr) => expr.resolve_absolute(),
-            Self::Em(_) | Self::Rem(_) | Self::Percent(_) => None,
+            Self::Em(_)
+            | Self::Rem(_)
+            | Self::Ch(_)
+            | Self::Ex(_)
+            | Self::Lh(_)
+            | Self::Rlh(_)
+            | Self::Vw(_)
+            | Self::Vh(_)
+            | Self::Vmin(_)
+            | Self::Vmax(_)
+            | Self::Percent(_) => None,
         }
     }
 }
@@ -94,10 +136,13 @@ impl MarginBoxLengths {
     }
 }
 
-/// An un-resolved CSS `width` / dimension value (`auto` or [`Length`]).
+/// An un-resolved CSS `width` / dimension value (`auto`, intrinsic keyword, or [`Length`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum SizeLength {
     Auto,
+    MinContent,
+    MaxContent,
+    FitContent,
     Length(Length),
 }
 
@@ -201,10 +246,30 @@ pub fn parse_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError>
                 Ok(Length::Cm(*value))
             } else if unit.eq_ignore_ascii_case("in") {
                 Ok(Length::In(*value))
+            } else if unit.eq_ignore_ascii_case("pc") {
+                Ok(Length::Pc(*value))
+            } else if unit.eq_ignore_ascii_case("q") {
+                Ok(Length::Q(*value))
             } else if unit.eq_ignore_ascii_case("em") {
                 Ok(Length::Em(*value))
             } else if unit.eq_ignore_ascii_case("rem") {
                 Ok(Length::Rem(*value))
+            } else if unit.eq_ignore_ascii_case("ch") {
+                Ok(Length::Ch(*value))
+            } else if unit.eq_ignore_ascii_case("ex") {
+                Ok(Length::Ex(*value))
+            } else if unit.eq_ignore_ascii_case("lh") {
+                Ok(Length::Lh(*value))
+            } else if unit.eq_ignore_ascii_case("rlh") {
+                Ok(Length::Rlh(*value))
+            } else if unit.eq_ignore_ascii_case("vw") {
+                Ok(Length::Vw(*value))
+            } else if unit.eq_ignore_ascii_case("vh") {
+                Ok(Length::Vh(*value))
+            } else if unit.eq_ignore_ascii_case("vmin") {
+                Ok(Length::Vmin(*value))
+            } else if unit.eq_ignore_ascii_case("vmax") {
+                Ok(Length::Vmax(*value))
             } else {
                 Err(CssParseError)
             }
@@ -265,13 +330,31 @@ pub fn parse_margin_box_shorthand(
     }
 }
 
-/// Parses a CSS `width` value (`auto`, length, or percentage).
+/// Parses a CSS `width` value (`auto`, `min-content`, `max-content`, `fit-content`, length, or percentage).
 ///
 /// # Errors
-/// Returns [`CssParseError`] if the token is neither a length/percentage nor `auto`.
+/// Returns [`CssParseError`] if the token is not a recognized dimension or keyword.
 pub fn parse_size_length(input: &mut Parser<'_, '_>) -> Result<SizeLength, CssParseError> {
     if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
         return Ok(SizeLength::Auto);
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("min-content"))
+        .is_ok()
+    {
+        return Ok(SizeLength::MinContent);
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("max-content"))
+        .is_ok()
+    {
+        return Ok(SizeLength::MaxContent);
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("fit-content"))
+        .is_ok()
+    {
+        return Ok(SizeLength::FitContent);
     }
     parse_length(input).map(SizeLength::Length)
 }

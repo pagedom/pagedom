@@ -904,7 +904,11 @@ fn compute_auto_column_metrics(
             SizeValue::Calc(expr) if expr.is_percent_free() => {
                 spec_len[c] = Some(expr.evaluate(Pt::ZERO).raw().max(0.0));
             }
-            SizeValue::Auto | SizeValue::Calc(_) => {}
+            SizeValue::Auto
+            | SizeValue::MinContent
+            | SizeValue::MaxContent
+            | SizeValue::FitContent
+            | SizeValue::Calc(_) => {}
         }
     }
 
@@ -996,7 +1000,11 @@ fn compute_auto_column_metrics(
                             + cell_horizontal_chrome(cell, is_collapse);
                         spec_len[c] = Some(spec_len[c].map_or(w, |prev| prev.max(w)));
                     }
-                    SizeValue::Auto | SizeValue::Calc(_) => {}
+                    SizeValue::Auto
+                    | SizeValue::MinContent
+                    | SizeValue::MaxContent
+                    | SizeValue::FitContent
+                    | SizeValue::Calc(_) => {}
                 }
             } else {
                 span_constraints.push(SpanConstraint {
