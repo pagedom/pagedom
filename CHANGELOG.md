@@ -5,6 +5,25 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] - 2026-12-27
+
+### Added
+- **CSS `@property` (CSS Properties & Values API Level 1) (`pagedom-css`):**
+  - Added `PropertySyntax`, `SyntaxComponent`, `SyntaxMultiplier`, `PropertyRule`, `RegisteredProperty`, and deterministic `BTreeMap`-backed `PropertyRegistry` (`StyleTree::properties()`), parsing `@property --<name> { syntax; inherits; initial-value; }` at top level and inside `@media print`, `@supports`, and `@layer` blocks.
+  - Enforced computational-independence checks (`var()`, relative font/viewport units, `currentColor`, `light-dark()` rejected in `initial-value`), `|` alternations, `+`/`#` list multipliers, percentage-free `<length>` vs. `<length-percentage>` `calc()` validation, and zero-overhead fast paths when no `@property` rules are declared.
+  - Wired `inherits: false` reset-to-initial-value semantics, CSS-wide keywords (`initial`, `inherit`, `unset`, `revert`), and memoized DFS same-element dependency & cycle resolution across elements, pseudo-elements, `@container`, `@page`, `@footnote`, `@page` margin boxes, and inline `<svg>`.
+- **CSS Color Level 5 (`from <color>` Relative Colors, `light-dark()` & `color-scheme`) (`pagedom-css`):**
+  - Added inherited `color-scheme` (`normal | [light | dark]+ && only?`, defaulting to `Light` for print) and `light-dark(<color>, <color>)` deferred color resolution across all color properties.
+  - Implemented relative color syntax (`from <color>`) for all 7 color spaces (`rgb`/`rgba`, `hsl`/`hsla`, `hwb`, `oklab`, `oklch`, `lab`, `lch`) with channel keywords, `none`, `calc()`/`min()`/`max()`/`clamp()` channel math (depth-capped at 32), origin alpha preservation, eager folding for concrete operands, and deferred `currentColor` / `light-dark()` / `color-mix()` evaluation in cascade.
+- **Individual Transform Properties (`translate`, `scale`, `rotate`) (`pagedom-css`, `pagedom-layout`):**
+  - Added CSS Transforms Level 2 `translate`, `scale`, and `rotate` parsing/cascade (including 3D syntax compatibility), `ComputedStyle::{has_transform, effective_transform_ops, effective_transform_matrix}` composing in exact spec order (`translate → rotate → scale → transform`), and stacking-context integration.
+- **Vector/PDF-Native CSS `filter` Subset (`pagedom-css`, `pagedom-layout`, `pagedom-paint`):**
+  - Added `filter: none | <filter-function>+` (`opacity()`, `grayscale()`, `sepia()`, `brightness()`, `contrast()`, `invert()`, `saturate()`, `hue-rotate()`, `drop-shadow()`) with W3C 5×4 sRGB `ColorMatrix` composition, stacking-context creation, `PushFilter`/`PopFilter` display-list color transformation (suppressing `DeviceCMYK` overrides inside filtered scopes), opacity composition, and PDF/UA-1 artifact-tagged vector `drop-shadow()` across blocks, Flex/Grid/Tables, and replaced `<img>`/`<svg>` elements.
+- **Box Alignment `place-*` Shorthands, `text-wrap: balance` / `nowrap` & `@supports` (`pagedom-css`, `pagedom-layout`):**
+  - Added `place-items`, `place-content`, and `place-self` 1- and 2-value shorthands (`baseline` supported), inherited `text-wrap` / `text-wrap-mode` / `text-wrap-style` (`wrap`, `nowrap`, `balance`, `pretty`, `stable`), deterministic 12-iteration binary-search `text-wrap: balance` line-width balancing for 2–6 line blocks, and `@supports` registration for all 11 new `v0.8.0` properties.
+- **End-to-End Integration & Determinism Suite (`crates/pagedom/tests/v08_features.rs`):**
+  - Added 13 end-to-end and regression tests covering all 5 pillars plus a combined Tailwind v4 showcase verified byte-for-byte deterministic under `Standard`, `PDF/UA-1`, and `PDF/A-3a+UA-1`.
+
 ## [0.7.0] - 2026-12-26
 
 ### Added
