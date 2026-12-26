@@ -27,7 +27,7 @@ Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`pagedom` on 
   $env:LIB  = "$msvc\lib\x64;$sdk\um\x64;$sdk\ucrt\x64"
   cargo test --offline
   ```
-- **Release preflight:** `python scripts/check_release.py`
+- **Release preflight:** `python scripts/check_release.py` (when releasing, push `main` first, then push only the single tag `git push origin vX.Y.Z` — never `git push --tags` — to avoid macOS runner contention).
 - **Milestone hygiene:** 1 chat = 1 milestone. When finishing a milestone, run tests/clippy/fmt, record shipped changes in `CHANGELOG.md`, remove completed bullets from the roadmap below (keep this file under ~60 lines), and commit.
 
 ## Active Roadmap (`v0.6.0` shipped)

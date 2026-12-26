@@ -42,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux system fontconfig & test fonts
@@ -120,8 +120,6 @@ jobs:
             python: "3.12"
           - os: ubuntu-latest
             python: "3.13"
-          - os: macos-15-intel
-            python: "3.12"
           - os: windows-latest
             python: "3.12"
     steps:
@@ -138,6 +136,38 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Build abi3 wheel & run pytest
+        run: |
+          python -m pip install --upgrade pip maturin pytest
+          maturin build --release --out target/wheels
+          python -m pip install --force-reinstall --no-index --find-links target/wheels pagedom
+          pytest -v python/tests
+
+  macos:
+    name: macOS (Rust + Python Wheel)
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            crates/pagedom-py
+      - name: Pedantic Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Feature-gate combinations
+        run: |
+          cargo check -p pagedom --no-default-features
+          cargo check -p pagedom --no-default-features --features parallel
+          cargo check -p pagedom --no-default-features --features system-fonts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Build abi3 wheel & run pytest
         run: |
           python -m pip install --upgrade pip maturin pytest
