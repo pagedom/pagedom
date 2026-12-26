@@ -1891,6 +1891,10 @@ pub(crate) fn layout_unpaginated_children(
                     natural_box_h,
                     top_chrome + bottom_chrome,
                 );
+                if block.style.container_type != pagedom_css::ContainerType::Normal {
+                    let content_h = Pt((box_h - top_chrome - bottom_chrome).max(0.0));
+                    crate::record_container_box(block.node_id, &block.style, inner_w, content_h);
+                }
 
                 translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
 
@@ -2624,6 +2628,44 @@ fn append_section_slice_rows(
     }
 }
 
+/// Returns `true` if a table cell has no visible content (per CSS 2.1 §17.6.1.1 `empty-cells: hide`).
+fn cell_is_visually_empty(cell: &TableCell) -> bool {
+    use crate::inline::InlineItem;
+
+    fn child_has_visible_content(child: &BlockChild) -> bool {
+        match child {
+            BlockChild::Inline { items, .. } => items.iter().any(|it| match it {
+                InlineItem::Text { text, style, .. } => {
+                    style.visibility == pagedom_css::Visibility::Visible
+                        && !text.chars().all(char::is_whitespace)
+                }
+                InlineItem::LineBreak { .. } => false,
+                InlineItem::TargetCounter { style, .. }
+                | InlineItem::Leader { style, .. }
+                | InlineItem::ListMarker { style, .. } => {
+                    style.visibility == pagedom_css::Visibility::Visible
+                }
+                InlineItem::FootnoteCall(_) => true,
+            }),
+            BlockChild::Block(b) => {
+                b.is_hr
+                    || (b.style.visibility == pagedom_css::Visibility::Visible
+                        && has_visible_box(&b.style, &b.background_layers))
+                    || b.children.iter().any(child_has_visible_content)
+            }
+            BlockChild::FlexGrid(fg) => {
+                fg.style.visibility == pagedom_css::Visibility::Visible
+                    && (!fg.children.is_empty()
+                        || has_visible_box(&fg.style, &fg.background_layers))
+            }
+            BlockChild::Table(t) => t.style.visibility == pagedom_css::Visibility::Visible,
+            BlockChild::Replaced(r) => r.style.visibility == pagedom_css::Visibility::Visible,
+            BlockChild::RunningElement { .. } => false,
+        }
+    }
+    !cell.content.children.iter().any(child_has_visible_content)
+}
+
 /// Emits fragments for one page slice of a table starting at `slice_top_y`.
 ///
 /// Returns the total vertical height consumed by this slice.
@@ -2910,6 +2952,8 @@ fn emit_table_slice(
                 }
             } else if cell.style.visibility == pagedom_css::Visibility::Visible
                 && has_visible_box(&cell.style, &cell.content.background_layers)
+                && !(cell.style.empty_cells == pagedom_css::EmptyCells::Hide
+                    && cell_is_visually_empty(cell))
             {
                 out_fragments.push(Fragment {
                     rect: Rect {

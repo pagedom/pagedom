@@ -1712,6 +1712,7 @@ pub(crate) struct ActiveBox {
     cmyk_background_color: Option<pagedom_css::CmykColor>,
     background_layers: Vec<ResolvedBackgroundLayer>,
     background_clip: pagedom_css::BackgroundClip,
+    background_origin: pagedom_css::BackgroundOrigin,
     padding: pagedom_css::Edges,
     borders: Borders,
     cmyk_border_colors: pagedom_css::BorderCmykColors,
@@ -1781,6 +1782,7 @@ fn push_box_fragment_with_cmyk(
     background: Color,
     background_layers: Vec<ResolvedBackgroundLayer>,
     background_clip: pagedom_css::BackgroundClip,
+    background_origin: pagedom_css::BackgroundOrigin,
     padding: pagedom_css::Edges,
     borders: Borders,
     border_radius: CornerRadii,
@@ -1810,6 +1812,17 @@ fn push_box_fragment_with_cmyk(
             tag: FragmentTag::None,
         });
     }
+    let use_bg_origin = background_origin != pagedom_css::BackgroundOrigin::BorderBox;
+    if use_bg_origin {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PushBgOrigin {
+                origin: background_origin,
+                padding,
+            },
+            tag: FragmentTag::None,
+        });
+    }
     let idx = out.len();
     out.push(Fragment {
         rect,
@@ -1822,6 +1835,13 @@ fn push_box_fragment_with_cmyk(
         },
         tag: FragmentTag::Artifact(ArtifactKind::Layout),
     });
+    if use_bg_origin {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBgOrigin,
+            tag: FragmentTag::None,
+        });
+    }
     if use_bg_clip {
         out.push(Fragment {
             rect: Rect::default(),
@@ -1898,6 +1918,7 @@ fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, o
             active.background,
             Vec::new(),
             active.background_clip,
+            active.background_origin,
             active.padding,
             Borders::default(),
             CornerRadii::default(),
@@ -3082,6 +3103,17 @@ impl<'a> Paginator<'a> {
             }
         }
 
+        if style.container_type != pagedom_css::ContainerType::Normal {
+            let border_h = if self.current_page_idx == block_start_page {
+                (self.cursor_y.raw() - block_start_y.raw()).max(0.0)
+            } else {
+                (self.pages[block_start_page].style.content_height().raw() - block_start_y.raw())
+                    .max(0.0)
+            };
+            let content_h = Pt((border_h - top_chrome - bottom_chrome).max(0.0));
+            crate::record_container_box(block.node_id, style, content_width, content_h);
+        }
+
         if has_layer {
             self.close_box_slice();
         }
@@ -3385,6 +3417,7 @@ impl<'a> Paginator<'a> {
             cmyk_background_color: style.cmyk_background_color,
             background_layers: background_layers.to_vec(),
             background_clip: style.background_clip,
+            background_origin: style.background_origin,
             padding: style.padding,
             borders: style.borders,
             cmyk_border_colors: style.cmyk_border_colors,
@@ -5184,6 +5217,7 @@ pub(crate) fn wrap_unpaginated_box(
             style.background_color,
             background_layers.to_vec(),
             style.background_clip,
+            style.background_origin,
             style.padding,
             style.borders,
             style.border_radius,

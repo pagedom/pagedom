@@ -681,7 +681,7 @@ pub fn parse_line_height(input: &mut Parser<'_, '_>) -> Result<LineHeightValue, 
 /// Returns [`CssParseError`] on unsupported display keywords.
 pub fn parse_display(input: &mut Parser<'_, '_>) -> Result<Display, CssParseError> {
     let ident = input.expect_ident().map_err(|_| CssParseError)?;
-    if ident.eq_ignore_ascii_case("block") {
+    if ident.eq_ignore_ascii_case("block") || ident.eq_ignore_ascii_case("-webkit-box") {
         Ok(Display::Block)
     } else if ident.eq_ignore_ascii_case("inline") {
         Ok(Display::Inline)
@@ -1807,6 +1807,358 @@ pub fn parse_grid_line_shorthand(
         GridLinePlacement::Auto
     };
     Ok((start, end))
+}
+
+/// Parses 1 or 2 `<margin-length>` values for `margin-inline` / `margin-block`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid values or trailing tokens.
+pub fn parse_two_margin_lengths(
+    input: &mut Parser<'_, '_>,
+) -> Result<(MarginLength, MarginLength), CssParseError> {
+    let first = parse_margin_length(input)?;
+    input.skip_whitespace();
+    let second = if input.is_exhausted() {
+        first.clone()
+    } else {
+        let s = parse_margin_length(input)?;
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        s
+    };
+    Ok((first, second))
+}
+
+/// Parses 1 or 2 `<length>` values for `padding-inline` / `padding-block`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid values or trailing tokens.
+pub fn parse_two_lengths(input: &mut Parser<'_, '_>) -> Result<(Length, Length), CssParseError> {
+    let first = parse_length(input)?;
+    input.skip_whitespace();
+    let second = if input.is_exhausted() {
+        first.clone()
+    } else {
+        let s = parse_length(input)?;
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        s
+    };
+    Ok((first, second))
+}
+
+/// Parses 1 or 2 `<size-length>` values for `inset-inline` / `inset-block`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid values or trailing tokens.
+pub fn parse_two_size_lengths(
+    input: &mut Parser<'_, '_>,
+) -> Result<(SizeLength, SizeLength), CssParseError> {
+    let first = parse_size_length(input)?;
+    input.skip_whitespace();
+    let second = if input.is_exhausted() {
+        first.clone()
+    } else {
+        let s = parse_size_length(input)?;
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        s
+    };
+    Ok((first, second))
+}
+
+/// Parses CSS Grid Level 1 `grid-template-areas` (`none` or quoted row strings),
+/// validating equal row lengths and rectangular contiguous named areas.
+///
+/// # Errors
+/// Returns [`CssParseError`] on empty rows, mismatched column counts, or non-rectangular areas.
+pub fn parse_grid_template_areas(
+    input: &mut Parser<'_, '_>,
+) -> Result<crate::GridTemplateAreas, CssParseError> {
+    input.skip_whitespace();
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        return Ok(crate::GridTemplateAreas::default());
+    }
+
+    let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+    while !input.is_exhausted() {
+        let row_str = input
+            .expect_string_cloned()
+            .map_err(|_| CssParseError)?
+            .to_string();
+        let cells = tokenize_grid_area_row(&row_str)?;
+        if cells.is_empty() {
+            return Err(CssParseError);
+        }
+        if let Some(first_row) = rows.first()
+            && first_row.len() != cells.len()
+        {
+            return Err(CssParseError);
+        }
+        rows.push(cells);
+        input.skip_whitespace();
+    }
+
+    if rows.is_empty() {
+        return Err(CssParseError);
+    }
+    let num_rows = rows.len();
+    let num_cols = rows[0].len();
+
+    // Collect bounding boxes for each named area and preserve first-appearance order.
+    let mut order: Vec<String> = Vec::new();
+    let mut bounds: std::collections::HashMap<String, (usize, usize, usize, usize)> =
+        std::collections::HashMap::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, cell) in row.iter().enumerate() {
+            let Some(name) = cell else {
+                continue;
+            };
+            bounds
+                .entry(name.clone())
+                .and_modify(|(r0, r1, c0, c1)| {
+                    *r0 = (*r0).min(r);
+                    *r1 = (*r1).max(r);
+                    *c0 = (*c0).min(c);
+                    *c1 = (*c1).max(c);
+                })
+                .or_insert_with(|| {
+                    order.push(name.clone());
+                    (r, r, c, c)
+                });
+        }
+    }
+
+    // Validate every named area forms a solid rectangle per CSS Grid Level 1 §7.3.
+    let mut areas = Vec::with_capacity(order.len());
+    for name in order {
+        let (r0, r1, c0, c1) = bounds[&name];
+        for row in &rows[r0..=r1] {
+            for cell in &row[c0..=c1] {
+                if cell.as_deref() != Some(name.as_str()) {
+                    return Err(CssParseError);
+                }
+            }
+        }
+        areas.push(crate::GridTemplateArea {
+            name,
+            row_start: u16::try_from(r0 + 1).unwrap_or(u16::MAX),
+            row_end: u16::try_from(r1 + 2).unwrap_or(u16::MAX),
+            column_start: u16::try_from(c0 + 1).unwrap_or(u16::MAX),
+            column_end: u16::try_from(c1 + 2).unwrap_or(u16::MAX),
+        });
+    }
+
+    Ok(crate::GridTemplateAreas {
+        num_rows: u16::try_from(num_rows).unwrap_or(u16::MAX),
+        num_columns: u16::try_from(num_cols).unwrap_or(u16::MAX),
+        areas,
+    })
+}
+
+/// Tokenizes one `grid-template-areas` row string into cell names (`None` for `.` / `...` null cells).
+fn tokenize_grid_area_row(raw: &str) -> Result<Vec<Option<String>>, CssParseError> {
+    let mut cells = Vec::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_ascii_whitespace() {
+            i += 1;
+        } else if ch == '.' {
+            while i < chars.len() && chars[i] == '.' {
+                i += 1;
+            }
+            cells.push(None);
+        } else if ch.is_alphanumeric() || ch == '_' || ch == '-' || !ch.is_ascii() {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || chars[i] == '_'
+                    || chars[i] == '-'
+                    || !chars[i].is_ascii())
+            {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            cells.push(Some(ident));
+        } else {
+            return Err(CssParseError);
+        }
+    }
+    Ok(cells)
+}
+
+/// Parses CSS Grid `grid-area` (`<area-name>` or `<row-start> / <col-start> / <row-end> / <col-end>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on malformed syntax or more than 4 slash-separated values.
+pub fn parse_grid_area(input: &mut Parser<'_, '_>) -> Result<crate::GridAreaValue, CssParseError> {
+    input.skip_whitespace();
+    let state = input.state();
+    // Single `<custom-ident>` (neither `auto` nor `span`) names a grid template area.
+    if let Ok(ident) = input.expect_ident_cloned() {
+        let s = ident.as_ref();
+        if !s.eq_ignore_ascii_case("auto") && !s.eq_ignore_ascii_case("span") {
+            input.skip_whitespace();
+            if input.is_exhausted() {
+                return Ok(crate::GridAreaValue::Named(s.to_string()));
+            }
+        }
+    }
+    input.reset(&state);
+
+    let row_start = parse_grid_line_placement(input)?;
+    let mut column_start = GridLinePlacement::Auto;
+    let mut row_end = GridLinePlacement::Auto;
+    let mut column_end = GridLinePlacement::Auto;
+
+    if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+        column_start = parse_grid_line_placement(input)?;
+        if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+            row_end = parse_grid_line_placement(input)?;
+            if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+                column_end = parse_grid_line_placement(input)?;
+            }
+        }
+    }
+    input.skip_whitespace();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    Ok(crate::GridAreaValue::Lines {
+        row_start,
+        column_start,
+        row_end,
+        column_end,
+    })
+}
+
+/// Raw parsed SVG `fill` or `stroke` paint declaration value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawSvgPaint {
+    None,
+    Color(ColorValue),
+    Url(String),
+}
+
+/// Parses CSS SVG `fill` / `stroke` (`none`, `currentColor`, color, or `url(#id)`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid tokens.
+pub fn parse_svg_paint(input: &mut Parser<'_, '_>) -> Result<RawSvgPaint, CssParseError> {
+    input.skip_whitespace();
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        return Ok(RawSvgPaint::None);
+    }
+    let state = input.state();
+    match input.next() {
+        Ok(Token::UnquotedUrl(u)) => {
+            let s = u.to_string();
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(CssParseError);
+            }
+            return Ok(RawSvgPaint::Url(s));
+        }
+        Ok(Token::Function(f)) if f.eq_ignore_ascii_case("url") => {
+            let url = input
+                .parse_nested_block(|args| {
+                    args.skip_whitespace();
+                    let s = args.expect_string_cloned()?.to_string();
+                    args.skip_whitespace();
+                    if !args.is_exhausted() {
+                        return Err(args.new_custom_error(()));
+                    }
+                    Ok(s)
+                })
+                .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(CssParseError);
+            }
+            return Ok(RawSvgPaint::Url(url));
+        }
+        _ => input.reset(&state),
+    }
+    parse_color(input).map(RawSvgPaint::Color)
+}
+
+/// Parses SVG `stroke-width` (a non-negative `<length>` or unitless user-unit number in px).
+///
+/// # Errors
+/// Returns [`CssParseError`] on negative or invalid values.
+pub fn parse_svg_stroke_width(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError> {
+    input.skip_whitespace();
+    let state = input.state();
+    if let Ok(Token::Number { value, .. }) = input.next() {
+        let v = *value;
+        input.skip_whitespace();
+        if v >= 0.0 && input.is_exhausted() {
+            return Ok(Length::Px(v));
+        }
+    }
+    input.reset(&state);
+    parse_length(input)
+}
+
+/// Parses CSS `empty-cells: show | hide`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_empty_cells(input: &mut Parser<'_, '_>) -> Result<crate::EmptyCells, CssParseError> {
+    input.skip_whitespace();
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    let ec = if ident.eq_ignore_ascii_case("show") {
+        crate::EmptyCells::Show
+    } else if ident.eq_ignore_ascii_case("hide") {
+        crate::EmptyCells::Hide
+    } else {
+        return Err(CssParseError);
+    };
+    input.skip_whitespace();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    Ok(ec)
+}
+
+/// Parses CSS `line-clamp` / `-webkit-line-clamp` (`none` or positive integer `>= 1`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on non-positive integers or invalid tokens.
+pub fn parse_line_clamp(input: &mut Parser<'_, '_>) -> Result<Option<u32>, CssParseError> {
+    input.skip_whitespace();
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        return Ok(None);
+    }
+    let n = input.expect_integer().map_err(|_| CssParseError)?;
+    if n < 1 {
+        return Err(CssParseError);
+    }
+    input.skip_whitespace();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    Ok(Some(u32::try_from(n).unwrap_or(u32::MAX)))
 }
 
 /// Parses CSS `object-fit` (`fill`, `contain`, `cover`, `none`, `scale-down`).

@@ -23,7 +23,6 @@ mod resources;
 mod table;
 mod taffy_layout;
 
-#[cfg(feature = "parallel")]
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
@@ -32,10 +31,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pagedom_css::{
-    BackgroundClip, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors,
-    BorderSide, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii, CounterStyle, Edges,
-    GradientDirection, GradientStop, MixBlendMode, PageMarks, PageSize, PageStyle, Pt, RadialShape,
-    RadialSize, StyleTree, TextDecorationStyle, TextShadow,
+    BackgroundClip, BackgroundOrigin, BackgroundPosition, BackgroundRepeat, BackgroundSize,
+    BorderCmykColors, BorderSide, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii,
+    CounterStyle, Edges, GradientDirection, GradientStop, MixBlendMode, PageMarks, PageSize,
+    PageStyle, Pt, RadialShape, RadialSize, StyleTree, TextDecorationStyle, TextShadow,
 };
 use pagedom_dom::Document;
 use parley::fontique::{
@@ -552,6 +551,14 @@ pub enum FragmentKind {
     },
     /// Pops the most recently pushed `background-clip` scope.
     PopBgClip,
+    /// Pushes a `background-origin` (`border-box`, `padding-box`, or `content-box`) positioning
+    /// scope for enclosed [`Self::Box`] background gradient/image layers.
+    PushBgOrigin {
+        origin: BackgroundOrigin,
+        padding: Edges,
+    },
+    /// Pops the most recently pushed `background-origin` scope.
+    PopBgOrigin,
     /// Stroked CSS `outline` drawn outside `fragment.rect` (border box) with zero layout impact.
     Outline {
         side: BorderSide,
@@ -875,15 +882,31 @@ pub fn layout_document_profiled_with_diagnostics(
         Some(isolated)
     };
     let active_font_cx = scoped_font_cx.as_mut().unwrap_or(font_cx);
+    let worker_sync = active_font_cx.worker_sync();
+
+    let resolved_container_tree = if style_tree.has_container_queries() {
+        Some(resolve_container_queries_in_layout(
+            doc,
+            style_tree,
+            active_font_cx.as_parley_mut(),
+            &worker_sync,
+            max_pages,
+            max_nesting_depth,
+            assets,
+        )?)
+    } else {
+        None
+    };
+    let effective_style_tree = resolved_container_tree.as_ref().unwrap_or(style_tree);
+
     if let Some(diag) = collector {
-        collect_missing_font_family_diagnostics(doc, style_tree, active_font_cx, diag);
+        collect_missing_font_family_diagnostics(doc, effective_style_tree, active_font_cx, diag);
     }
     let custom_fonts = active_font_cx.custom_font_bytes();
     let custom_font_aliases = active_font_cx.custom_font_aliases();
-    let worker_sync = active_font_cx.worker_sync();
     let (mut layout, timings) = block::layout_tree(
         doc,
-        style_tree,
+        effective_style_tree,
         active_font_cx.as_parley_mut(),
         worker_sync,
         max_pages,
@@ -892,12 +915,135 @@ pub fn layout_document_profiled_with_diagnostics(
         enable_tagging,
     )?;
     if let Some(diag) = collector {
-        accessibility::collect_accessibility_diagnostics(doc, style_tree, &layout.metadata, diag);
+        accessibility::collect_accessibility_diagnostics(
+            doc,
+            effective_style_tree,
+            &layout.metadata,
+            diag,
+        );
         collect_box_overflow_diagnostics(&layout, diag);
     }
     layout.custom_fonts = custom_fonts;
     layout.custom_font_aliases = custom_font_aliases;
     Ok((layout, timings))
+}
+
+thread_local! {
+    static CONTAINER_SIZE_RECORDER: RefCell<Option<std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)>>> =
+        const { RefCell::new(None) };
+}
+
+struct ContainerRecorderGuard;
+
+impl ContainerRecorderGuard {
+    fn start() -> Self {
+        CONTAINER_SIZE_RECORDER.with(|cell| {
+            *cell.borrow_mut() = Some(std::collections::HashMap::new());
+        });
+        Self
+    }
+
+    fn take(self) -> std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)> {
+        let map = CONTAINER_SIZE_RECORDER
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        std::mem::forget(self);
+        map
+    }
+}
+
+impl Drop for ContainerRecorderGuard {
+    fn drop(&mut self) {
+        CONTAINER_SIZE_RECORDER.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+pub(crate) fn record_container_box(
+    node_id: Option<pagedom_dom::NodeId>,
+    style: &pagedom_css::ComputedStyle,
+    content_width: Pt,
+    content_height: Pt,
+) {
+    if style.container_type == pagedom_css::ContainerType::Normal {
+        return;
+    }
+    let Some(id) = node_id else {
+        return;
+    };
+    let h = match style.container_type {
+        pagedom_css::ContainerType::InlineSize => Pt::ZERO,
+        pagedom_css::ContainerType::Size => Pt(content_height.raw().max(0.0)),
+        pagedom_css::ContainerType::Normal => return,
+    };
+    CONTAINER_SIZE_RECORDER.with(|cell| {
+        if let Some(map) = cell.borrow_mut().as_mut() {
+            map.insert(id, (Pt(content_width.raw().max(0.0)), h));
+        }
+    });
+}
+
+fn has_nested_query_containers(doc: &Document, style_tree: &StyleTree) -> bool {
+    for node_id in doc.descendants(doc.root()) {
+        if style_tree.get(node_id).container_type == pagedom_css::ContainerType::Normal {
+            continue;
+        }
+        let mut cursor = doc.get(node_id).parent;
+        while let Some(anc) = cursor {
+            if style_tree.get(anc).container_type != pagedom_css::ContainerType::Normal {
+                return true;
+            }
+            cursor = doc.get(anc).parent;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_container_queries_in_layout(
+    doc: &Document,
+    base_style_tree: &StyleTree,
+    font_cx: &mut parley::FontContext,
+    worker_sync: &WorkerFontSync,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    assets: AssetContext<'_>,
+) -> Result<StyleTree, LayoutError> {
+    const MAX_CONTAINER_PASSES: usize = 4;
+    let measure_assets = AssetContext::new(assets.base_dir, assets.loader);
+    let mut current_tree: Option<StyleTree> = None;
+    let mut prev_sizes: std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)> =
+        std::collections::HashMap::new();
+
+    for pass in 0..MAX_CONTAINER_PASSES {
+        let tree_ref = current_tree.as_ref().unwrap_or(base_style_tree);
+        let guard = ContainerRecorderGuard::start();
+        let _ = block::layout_tree(
+            doc,
+            tree_ref,
+            font_cx,
+            worker_sync.clone(),
+            max_pages,
+            max_nesting_depth,
+            measure_assets,
+            false,
+        )?;
+        let sizes = guard.take();
+        if sizes.is_empty() {
+            return Ok(current_tree.unwrap_or_else(|| base_style_tree.clone()));
+        }
+        let converged = pass > 0 && sizes == prev_sizes;
+        let next_tree = tree_ref.resolve_with_container_sizes(doc, &sizes);
+        let nested = has_nested_query_containers(doc, &next_tree);
+        prev_sizes = sizes;
+        current_tree = Some(next_tree);
+        if converged || !nested {
+            break;
+        }
+    }
+
+    Ok(current_tree.unwrap_or_else(|| base_style_tree.clone()))
 }
 
 fn is_generic_font_family(name: &str) -> bool {

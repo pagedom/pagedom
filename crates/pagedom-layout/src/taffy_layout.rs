@@ -50,6 +50,7 @@ use crate::{Fragment, FragmentKind, FragmentTag, LayoutError, Rect, ResolvedBack
 #[derive(Debug, Clone)]
 pub(crate) struct FlexGridNode {
     pub id: Option<String>,
+    pub node_id: Option<NodeId>,
     pub style: ComputedStyle,
     pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub children: Vec<FlexGridItem>,
@@ -280,6 +281,7 @@ pub(crate) fn build_flex_grid_node(
 
     FlexGridNode {
         id: el_data.and_then(|e| e.id()).map(ToString::to_string),
+        node_id: Some(elem_id),
         style,
         background_layers,
         children,
@@ -548,6 +550,7 @@ fn build_taffy_subtree<'a>(
         Some(Pt((root_border_box_width.raw() - h_chrome).max(0.0)))
     };
 
+    let parent_areas = &node.style.grid_template_areas;
     let mut child_ids = Vec::with_capacity(node.children.len());
     for item in &node.children {
         let id = match item {
@@ -558,20 +561,38 @@ fn build_taffy_subtree<'a>(
                     false,
                     content_ref_width.unwrap_or(root_border_box_width),
                 );
+                if !parent_areas.areas.is_empty()
+                    && nested.style.grid_area.is_some()
+                    && let Ok(existing) = tree.style(nested_id).cloned()
+                {
+                    let mut patched = existing;
+                    apply_grid_area_placement(&parent_areas.areas, &nested.style, &mut patched);
+                    let _ = tree.set_style(nested_id, patched);
+                }
                 nested_id
             }
             FlexGridItem::Block(block) => {
-                let style = to_taffy_style(&block.style, false, false, false, content_ref_width);
+                let mut style =
+                    to_taffy_style(&block.style, false, false, false, content_ref_width);
+                if !parent_areas.areas.is_empty() {
+                    apply_grid_area_placement(&parent_areas.areas, &block.style, &mut style);
+                }
                 tree.new_leaf_with_context(style, TaffyItemCtx::Block(block))
                     .expect("taffy leaf allocation cannot fail")
             }
             FlexGridItem::Table(table) => {
-                let style = to_taffy_style(&table.style, false, true, false, content_ref_width);
+                let mut style = to_taffy_style(&table.style, false, true, false, content_ref_width);
+                if !parent_areas.areas.is_empty() {
+                    apply_grid_area_placement(&parent_areas.areas, &table.style, &mut style);
+                }
                 tree.new_leaf_with_context(style, TaffyItemCtx::Table(table))
                     .expect("taffy leaf allocation cannot fail")
             }
             FlexGridItem::Replaced(replaced) => {
-                let style = to_taffy_replaced_style(replaced, content_ref_width);
+                let mut style = to_taffy_replaced_style(replaced, content_ref_width);
+                if !parent_areas.areas.is_empty() {
+                    apply_grid_area_placement(&parent_areas.areas, &replaced.style, &mut style);
+                }
                 tree.new_leaf_with_context(style, TaffyItemCtx::Replaced(replaced))
                     .expect("taffy leaf allocation cannot fail")
             }
@@ -581,6 +602,22 @@ fn build_taffy_subtree<'a>(
 
     let mut container_style =
         to_taffy_style(&node.style, true, false, false, Some(root_border_box_width));
+    if matches!(
+        node.style.display,
+        CssDisplay::Grid | CssDisplay::InlineGrid
+    ) && !parent_areas.areas.is_empty()
+    {
+        while container_style.grid_template_columns.len() < usize::from(parent_areas.num_columns) {
+            container_style
+                .grid_template_columns
+                .push(GridTemplateComponent::Single(TrackSizingFunction::AUTO));
+        }
+        while container_style.grid_template_rows.len() < usize::from(parent_areas.num_rows) {
+            container_style
+                .grid_template_rows
+                .push(GridTemplateComponent::Single(TrackSizingFunction::AUTO));
+        }
+    }
     if is_root {
         // Outer margins & width are already resolved by Pagedom's BFC; lock root border-box width.
         container_style.margin = tf::Rect::zero();
@@ -1275,6 +1312,10 @@ fn layout_children_cached(
                     width: bw_box,
                     height: Pt(box_h),
                 };
+                if block.style.container_type != pagedom_css::ContainerType::Normal {
+                    let content_h = Pt((box_h - top_chrome - bottom_chrome).max(0.0));
+                    crate::record_container_box(block.node_id, &block.style, inner_w, content_h);
+                }
                 let mut box_frags = Vec::new();
                 wrap_unpaginated_box(
                     box_rect,
@@ -1419,6 +1460,16 @@ fn layout_unpaginated_flex_grid_with_session(
         .layout(computed.root)
         .map_or(0.0, |l| l.size.height.max(0.0));
 
+    if node.style.container_type != pagedom_css::ContainerType::Normal {
+        let bw = node.style.borders.widths();
+        let cw = Pt((border_box_w.raw()
+            - bw.horizontal().raw()
+            - node.style.padding.horizontal().raw())
+        .max(0.0));
+        let ch = Pt((total_h - bw.vertical().raw() - node.style.padding.vertical().raw()).max(0.0));
+        crate::record_container_box(node.node_id, &node.style, cw, ch);
+    }
+
     let mut out = Vec::new();
     emit_taffy_node_unsplit(
         &computed.tree,
@@ -1526,6 +1577,16 @@ pub(crate) fn layout_flex_grid_paginated(
         .layout(computed.root)
         .map_or(0.0, |l| l.size.height.max(0.0));
 
+    if node.style.container_type != pagedom_css::ContainerType::Normal {
+        let bw = node.style.borders.widths();
+        let cw = Pt((border_box_w.raw()
+            - bw.horizontal().raw()
+            - node.style.padding.horizontal().raw())
+        .max(0.0));
+        let ch = Pt((total_h - bw.vertical().raw() - node.style.padding.vertical().raw()).max(0.0));
+        crate::record_container_box(node.node_id, &node.style, cw, ch);
+    }
+
     // Check `break-inside: avoid` before committing top margin.
     if paginator.page_has_content {
         let margin_gap = paginator.peek_collapsed_margin(style.margin.top);
@@ -1555,6 +1616,13 @@ pub(crate) fn layout_flex_grid_paginated(
             paginator.font_cx,
             &mut paginator.layout_cx,
             &mut frags,
+        );
+        record_taffy_bookmarks_and_anchors(
+            &computed.tree,
+            computed.root,
+            border_box_x.raw(),
+            top_y,
+            paginator,
         );
         paginator.current_page_mut().fragments.extend(frags);
         paginator.cursor_y = Pt(paginator.cursor_y.raw() + total_h);
@@ -1865,9 +1933,104 @@ fn emit_band_unsplit(
                 &mut paginator.layout_cx,
                 &mut frags,
             );
+            record_taffy_bookmarks_and_anchors(tree, child_id, abs_x, abs_y, paginator);
         }
     }
     paginator.current_page_mut().fragments.extend(frags);
+}
+
+fn record_block_tree_bookmarks_and_anchors(
+    block: &BlockNode,
+    x: Pt,
+    y: Pt,
+    paginator: &mut Paginator<'_>,
+) {
+    if let Some(id) = &block.id {
+        paginator.record_anchor(id, x, y);
+    }
+    if let Some(bm) = &block.bookmark {
+        paginator.record_bookmark(bm, x, y);
+    }
+    for child in &block.children {
+        match child {
+            BlockChild::Block(b) => record_block_tree_bookmarks_and_anchors(b, x, y, paginator),
+            BlockChild::FlexGrid(fg) => {
+                if let Some(id) = &fg.id {
+                    paginator.record_anchor(id, x, y);
+                }
+                for item in &fg.children {
+                    record_flex_grid_item_bookmarks_and_anchors(item, x, y, paginator);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn record_flex_grid_item_bookmarks_and_anchors(
+    item: &FlexGridItem,
+    x: Pt,
+    y: Pt,
+    paginator: &mut Paginator<'_>,
+) {
+    match item {
+        FlexGridItem::Block(b) => record_block_tree_bookmarks_and_anchors(b, x, y, paginator),
+        FlexGridItem::FlexGrid(fg) => {
+            if let Some(id) = &fg.id {
+                paginator.record_anchor(id, x, y);
+            }
+            for child in &fg.children {
+                record_flex_grid_item_bookmarks_and_anchors(child, x, y, paginator);
+            }
+        }
+        FlexGridItem::Replaced(r) => {
+            if let Some(id) = &r.id {
+                paginator.record_anchor(id, x, y);
+            }
+        }
+        FlexGridItem::Table(_) => {}
+    }
+}
+
+fn record_taffy_bookmarks_and_anchors(
+    tree: &TaffyTree<TaffyItemCtx<'_>>,
+    node_id: TaffyNodeId,
+    abs_x: f32,
+    abs_y: f32,
+    paginator: &mut Paginator<'_>,
+) {
+    let Some(ctx) = tree.get_node_context(node_id) else {
+        return;
+    };
+    match ctx {
+        TaffyItemCtx::Container(fg) => {
+            if let Some(id) = &fg.id {
+                paginator.record_anchor(id, Pt(abs_x), Pt(abs_y));
+            }
+            if let Ok(children) = tree.children(node_id) {
+                for child_id in children {
+                    if let Ok(cl) = tree.layout(child_id) {
+                        record_taffy_bookmarks_and_anchors(
+                            tree,
+                            child_id,
+                            abs_x + cl.location.x,
+                            abs_y + cl.location.y,
+                            paginator,
+                        );
+                    }
+                }
+            }
+        }
+        TaffyItemCtx::Block(block) => {
+            record_block_tree_bookmarks_and_anchors(block, Pt(abs_x), Pt(abs_y), paginator);
+        }
+        TaffyItemCtx::Replaced(replaced) => {
+            if let Some(id) = &replaced.id {
+                paginator.record_anchor(id, Pt(abs_x), Pt(abs_y));
+            }
+        }
+        TaffyItemCtx::Table(_) => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1909,6 +2072,13 @@ fn emit_taffy_node_unsplit_at(
 
     match ctx {
         TaffyItemCtx::Container(fg) => {
+            if fg.style.container_type != pagedom_css::ContainerType::Normal {
+                let bw = fg.style.borders.widths();
+                let cw =
+                    Pt((w - bw.horizontal().raw() - fg.style.padding.horizontal().raw()).max(0.0));
+                let ch = Pt((h - bw.vertical().raw() - fg.style.padding.vertical().raw()).max(0.0));
+                crate::record_container_box(fg.node_id, &fg.style, cw, ch);
+            }
             let mut inner = Vec::new();
             if let Ok(children) = tree.children(node_id) {
                 for child_id in children {
@@ -1935,6 +2105,15 @@ fn emit_taffy_node_unsplit_at(
             wrap_unpaginated_box(box_rect, &fg.style, &fg.background_layers, inner, out);
         }
         TaffyItemCtx::Block(block) => {
+            if block.style.container_type != pagedom_css::ContainerType::Normal {
+                let bw = block.style.borders.widths();
+                let cw = Pt(
+                    (w - bw.horizontal().raw() - block.style.padding.horizontal().raw()).max(0.0),
+                );
+                let ch =
+                    Pt((h - bw.vertical().raw() - block.style.padding.vertical().raw()).max(0.0));
+                crate::record_container_box(block.node_id, &block.style, cw, ch);
+            }
             let mut inner = Vec::new();
             if !block.is_hr {
                 let bw = block.style.borders.widths();
@@ -2086,6 +2265,35 @@ fn to_taffy_replaced_style(
         style.size.height = Dimension::length(ah.raw());
     }
     style
+}
+
+fn apply_grid_area_placement(
+    areas: &[pagedom_css::GridTemplateArea],
+    css: &ComputedStyle,
+    style: &mut TaffyStyle,
+) {
+    let Some(area_name) = css.grid_area.as_deref() else {
+        return;
+    };
+    let Some(area) = areas.iter().find(|a| a.name == area_name) else {
+        return;
+    };
+    if css.grid_row_start == CssGridLinePlacement::Auto {
+        style.grid_row.start =
+            GridPlacement::from_line_index(i16::try_from(area.row_start).unwrap_or(i16::MAX));
+    }
+    if css.grid_row_end == CssGridLinePlacement::Auto {
+        style.grid_row.end =
+            GridPlacement::from_line_index(i16::try_from(area.row_end).unwrap_or(i16::MAX));
+    }
+    if css.grid_column_start == CssGridLinePlacement::Auto {
+        style.grid_column.start =
+            GridPlacement::from_line_index(i16::try_from(area.column_start).unwrap_or(i16::MAX));
+    }
+    if css.grid_column_end == CssGridLinePlacement::Auto {
+        style.grid_column.end =
+            GridPlacement::from_line_index(i16::try_from(area.column_end).unwrap_or(i16::MAX));
+    }
 }
 
 #[allow(clippy::too_many_lines)]

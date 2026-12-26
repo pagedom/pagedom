@@ -207,6 +207,34 @@ pub fn parse_background_clip(input: &mut Parser<'_, '_>) -> Result<BackgroundCli
     }
 }
 
+/// CSS `background-origin` positioning area (defaults to `padding-box` per CSS Backgrounds 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundOrigin {
+    BorderBox,
+    #[default]
+    PaddingBox,
+    ContentBox,
+}
+
+/// Parses CSS `background-origin: border-box | padding-box | content-box`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if the value is not a recognized box keyword.
+pub fn parse_background_origin(
+    input: &mut Parser<'_, '_>,
+) -> Result<BackgroundOrigin, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("border-box") {
+        Ok(BackgroundOrigin::BorderBox)
+    } else if ident.eq_ignore_ascii_case("padding-box") {
+        Ok(BackgroundOrigin::PaddingBox)
+    } else if ident.eq_ignore_ascii_case("content-box") {
+        Ok(BackgroundOrigin::ContentBox)
+    } else {
+        Err(CssParseError)
+    }
+}
+
 /// CSS `overflow` / `overflow-x` / `overflow-y` property.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Overflow {

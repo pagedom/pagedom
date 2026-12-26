@@ -8,6 +8,10 @@ use cssparser::{
     StyleSheetParser, Token, parse_important,
 };
 
+use crate::container::{
+    ContainerQueryClause, ContainerType, parse_container_name, parse_container_prelude,
+    parse_container_shorthand, parse_container_type,
+};
 use crate::modern::{
     BoxDecorationBreak, ColumnCount, ColumnFill, ColumnSpan, FontFeatureSetting,
     FontVariantNumeric, FontVariationSetting, Hyphens, MixBlendMode, PageMarks, RawClipPath,
@@ -21,33 +25,37 @@ use crate::selector::{Selector, parse_selector_list};
 use crate::values::{
     BorderRadiusLengths, BorderShorthand, BoxLengths, ColorValue, FlexShorthand, FontSizeValue,
     GapLengths, Length, LineHeightValue, MarginBoxLengths, MarginLength, RawGridTrackEntry,
-    RawGridTrackSize, SizeLength, parse_align_content, parse_align_items, parse_align_self,
-    parse_aspect_ratio, parse_bookmark_label, parse_bookmark_level, parse_bookmark_state,
-    parse_border_collapse, parse_border_radius, parse_border_shorthand, parse_border_spacing,
-    parse_border_style, parse_border_width, parse_box_shorthand, parse_box_sizing,
-    parse_break_rule, parse_caption_side, parse_clear_mode, parse_color, parse_content_value,
-    parse_counter_ops, parse_direction, parse_display, parse_flex_direction, parse_flex_flow,
-    parse_flex_shorthand, parse_flex_wrap, parse_float_mode, parse_font_family, parse_font_size,
-    parse_font_style, parse_font_weight, parse_gap, parse_gap_single, parse_grid_auto_flow,
-    parse_grid_auto_tracks, parse_grid_line_placement, parse_grid_line_shorthand,
+    RawGridTrackSize, RawSvgPaint, SizeLength, parse_align_content, parse_align_items,
+    parse_align_self, parse_aspect_ratio, parse_bookmark_label, parse_bookmark_level,
+    parse_bookmark_state, parse_border_collapse, parse_border_radius, parse_border_shorthand,
+    parse_border_spacing, parse_border_style, parse_border_width, parse_box_shorthand,
+    parse_box_sizing, parse_break_rule, parse_caption_side, parse_clear_mode, parse_color,
+    parse_content_value, parse_counter_ops, parse_direction, parse_display, parse_empty_cells,
+    parse_flex_direction, parse_flex_flow, parse_flex_shorthand, parse_flex_wrap, parse_float_mode,
+    parse_font_family, parse_font_size, parse_font_style, parse_font_weight, parse_gap,
+    parse_gap_single, parse_grid_area, parse_grid_auto_flow, parse_grid_auto_tracks,
+    parse_grid_line_placement, parse_grid_line_shorthand, parse_grid_template_areas,
     parse_grid_template_tracks, parse_i32, parse_justify_content, parse_justify_items,
-    parse_justify_self, parse_length, parse_letter_spacing, parse_line_height,
+    parse_justify_self, parse_length, parse_letter_spacing, parse_line_clamp, parse_line_height,
     parse_margin_box_shorthand, parse_margin_length, parse_non_negative_f32, parse_object_fit,
     parse_page_property, parse_page_size, parse_position, parse_positive_u16, parse_size_length,
-    parse_size_length_or_none, parse_string_set, parse_table_layout, parse_text_align,
-    parse_text_transform, parse_unicode_bidi, parse_vertical_align, parse_z_index,
+    parse_size_length_or_none, parse_string_set, parse_svg_paint, parse_svg_stroke_width,
+    parse_table_layout, parse_text_align, parse_text_transform, parse_two_lengths,
+    parse_two_margin_lengths, parse_two_size_lengths, parse_unicode_bidi, parse_vertical_align,
+    parse_z_index,
 };
 use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::visual::{
-    BackgroundClip, BackgroundRepeat, ListStyleImage, ListStylePosition, ListStyleShorthand,
-    ListStyleType, Overflow, OverflowWrap, RawBackgroundImage, RawBackgroundPosition,
-    RawBackgroundShorthand, RawBackgroundSize, RawBoxShadow, RawTextDecoration,
-    RawTextDecorationThickness, RawTransformOp, RawTransformOrigin, TextDecorationLine,
-    TextDecorationStyle, Visibility, WhiteSpace, WordBreak, parse_background_clip,
-    parse_background_image_list, parse_background_repeat, parse_background_shorthand,
-    parse_background_size, parse_box_shadow, parse_list_style_image, parse_list_style_position,
-    parse_list_style_shorthand, parse_list_style_type, parse_opacity, parse_overflow,
-    parse_overflow_single, parse_overflow_wrap, parse_position_2d, parse_text_decoration_line,
+    BackgroundClip, BackgroundOrigin, BackgroundRepeat, ListStyleImage, ListStylePosition,
+    ListStyleShorthand, ListStyleType, Overflow, OverflowWrap, RawBackgroundImage,
+    RawBackgroundPosition, RawBackgroundShorthand, RawBackgroundSize, RawBoxShadow,
+    RawTextDecoration, RawTextDecorationThickness, RawTransformOp, RawTransformOrigin,
+    TextDecorationLine, TextDecorationStyle, Visibility, WhiteSpace, WordBreak,
+    parse_background_clip, parse_background_image_list, parse_background_origin,
+    parse_background_repeat, parse_background_shorthand, parse_background_size, parse_box_shadow,
+    parse_list_style_image, parse_list_style_position, parse_list_style_shorthand,
+    parse_list_style_type, parse_opacity, parse_overflow, parse_overflow_single,
+    parse_overflow_wrap, parse_position_2d, parse_text_decoration_line,
     parse_text_decoration_shorthand, parse_text_decoration_style, parse_text_decoration_thickness,
     parse_transform, parse_transform_origin, parse_visibility, parse_white_space, parse_word_break,
 };
@@ -100,6 +108,8 @@ pub struct StyleRule {
     pub declarations: Vec<Declaration>,
     /// Optional cascade layer path (e.g. `"base"` or `"framework.reset"`). `None` means unlayered.
     pub layer: Option<String>,
+    /// Optional enclosing `@container` query clauses (outermost first; empty for normal rules).
+    pub container_conditions: Vec<ContainerQueryClause>,
 }
 
 /// Optional `@page` pseudo-class selector (`:first`, `:left`, `:right`, `:blank`).
@@ -375,6 +385,56 @@ pub enum Property {
     MixBlendMode(MixBlendMode),
     TextShadow(Vec<RawTextShadow>),
     FontVariationSettings(Vec<FontVariationSetting>),
+    // v0.7.0 container query, grid areas & logical properties:
+    ContainerType(ContainerType),
+    ContainerName(Vec<String>),
+    Container(Vec<String>, ContainerType),
+    GridTemplateAreas(crate::GridTemplateAreas),
+    GridArea(crate::GridAreaValue),
+    MarginInline(MarginLength, MarginLength),
+    MarginBlock(MarginLength, MarginLength),
+    PaddingInline(Length, Length),
+    PaddingBlock(Length, Length),
+    InsetInline(SizeLength, SizeLength),
+    InsetInlineStart(SizeLength),
+    InsetInlineEnd(SizeLength),
+    InsetBlock(SizeLength, SizeLength),
+    InsetBlockStart(SizeLength),
+    InsetBlockEnd(SizeLength),
+    BorderInline(BorderShorthand),
+    BorderBlock(BorderShorthand),
+    BorderBlockStart(BorderShorthand),
+    BorderBlockEnd(BorderShorthand),
+    BorderInlineWidth(Length),
+    BorderBlockWidth(Length),
+    BorderInlineStartWidth(Length),
+    BorderInlineEndWidth(Length),
+    BorderBlockStartWidth(Length),
+    BorderBlockEndWidth(Length),
+    BorderInlineStyle(BorderStyle),
+    BorderBlockStyle(BorderStyle),
+    BorderInlineStartStyle(BorderStyle),
+    BorderInlineEndStyle(BorderStyle),
+    BorderBlockStartStyle(BorderStyle),
+    BorderBlockEndStyle(BorderStyle),
+    BorderInlineColor(ColorValue),
+    BorderBlockColor(ColorValue),
+    BorderInlineStartColor(ColorValue),
+    BorderInlineEndColor(ColorValue),
+    BorderBlockStartColor(ColorValue),
+    BorderBlockEndColor(ColorValue),
+    BorderStartStartRadius(Length),
+    BorderStartEndRadius(Length),
+    BorderEndStartRadius(Length),
+    BorderEndEndRadius(Length),
+    SvgFill(RawSvgPaint),
+    SvgStroke(RawSvgPaint),
+    SvgStrokeWidth(Length),
+    SvgFillOpacity(f32),
+    SvgStrokeOpacity(f32),
+    EmptyCells(crate::EmptyCells),
+    LineClamp(Option<u32>),
+    BackgroundOrigin(BackgroundOrigin),
     /// A CSS custom property declaration (`--name: <raw value>`).
     Custom {
         name: String,
@@ -539,11 +599,15 @@ fn parse_supports_in_parens(input: &mut Parser<'_, '_>, depth: usize) -> Option<
         Token::ParenthesisBlock => input
             .parse_nested_block(|nested| {
                 nested.skip_whitespace();
-                // Try parenthesized condition (`not ...`, nested `(...)`, etc.) first.
+                // Try parenthesized condition (`not ...`, nested `(...)`, `selector(...)`) first.
                 let state = nested.state();
-                let starts_with_cond = matches!(nested.next(), Ok(Token::ParenthesisBlock)) || {
-                    nested.reset(&state);
-                    nested.try_parse(|p| p.expect_ident_matching("not")).is_ok()
+                let starts_with_cond = match nested.next() {
+                    Ok(Token::ParenthesisBlock) => true,
+                    Ok(Token::Function(f)) if f.eq_ignore_ascii_case("selector") => true,
+                    _ => {
+                        nested.reset(&state);
+                        nested.try_parse(|p| p.expect_ident_matching("not")).is_ok()
+                    }
                 };
                 nested.reset(&state);
                 let result = if starts_with_cond {
@@ -555,6 +619,18 @@ fn parse_supports_in_parens(input: &mut Parser<'_, '_>, depth: usize) -> Option<
                 // so drain the block so failed declarations evaluate to `Some(false)`.
                 while nested.next().is_ok() {}
                 Ok::<bool, ParseError<'_, ()>>(result)
+            })
+            .ok(),
+        Token::Function(func) if func.eq_ignore_ascii_case("selector") => input
+            .parse_nested_block(|nested| {
+                let ok = parse_selector_list(nested).is_ok_and(|list| {
+                    list.len() == 1 && {
+                        nested.skip_whitespace();
+                        nested.is_exhausted()
+                    }
+                });
+                while nested.next().is_ok() {}
+                Ok::<bool, ParseError<'_, ()>>(ok)
             })
             .ok(),
         _ => None,
@@ -641,6 +717,7 @@ enum AtRulePrelude {
     CounterStyle(String),
     Media { matches_print: bool },
     Supports { matches: bool },
+    Container(ContainerQueryClause),
     LayerStmt(Vec<String>),
     LayerSingle(String),
     LayerBlockAnon,
@@ -722,6 +799,9 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
             let matches = parse_supports_condition(input, self.depth);
             while input.next().is_ok() {}
             Ok(AtRulePrelude::Supports { matches })
+        } else if name.eq_ignore_ascii_case("container") {
+            let clause = parse_container_prelude(input).map_err(|_| input.new_custom_error(()))?;
+            Ok(AtRulePrelude::Container(clause))
         } else if name.eq_ignore_ascii_case("layer") {
             parse_layer_prelude(input).map_err(|()| input.new_custom_error(()))
         } else {
@@ -880,6 +960,27 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     nested.counter_styles = tmp.counter_styles;
                 }
                 Ok(TopLevelRule::NestedSheet(nested))
+            }
+            AtRulePrelude::Container(clause) => {
+                let mut tmp = Stylesheet {
+                    layers: std::mem::take(self.layers),
+                    next_anon_layer: *self.next_anon_layer,
+                    ..Stylesheet::default()
+                };
+                parse_top_level_rules(input, &mut tmp, self.layer_prefix, self.depth + 1);
+                *self.layers = tmp.layers;
+                *self.next_anon_layer = tmp.next_anon_layer;
+                for rule in &mut tmp.rules {
+                    rule.container_conditions.insert(0, clause.clone());
+                }
+                Ok(TopLevelRule::NestedSheet(Stylesheet {
+                    rules: tmp.rules,
+                    page_rules: Vec::new(),
+                    font_faces: Vec::new(),
+                    counter_styles: Vec::new(),
+                    layers: Vec::new(),
+                    next_anon_layer: 0,
+                }))
             }
             AtRulePrelude::LayerSingle(name) => {
                 let full_layer = register_layer(self.layers, self.layer_prefix, &name);
@@ -1120,6 +1221,7 @@ fn parse_style_body(
                         selectors: parent_selectors.to_vec(),
                         declarations: std::mem::take(&mut current_decls),
                         layer: layer_prefix.map(ToString::to_string),
+                        container_conditions: Vec::new(),
                     });
                 }
                 out.extend(nested_rules);
@@ -1131,6 +1233,7 @@ fn parse_style_body(
             selectors: parent_selectors.to_vec(),
             declarations: current_decls,
             layer: layer_prefix.map(ToString::to_string),
+            container_conditions: Vec::new(),
         });
     }
 }
@@ -1144,6 +1247,7 @@ enum StyleBodyItem {
 enum NestedAtPrelude {
     Media { matches_print: bool },
     Supports { matches: bool },
+    Container(ContainerQueryClause),
     LayerStmt(Vec<String>),
     LayerSingle(String),
     LayerBlockAnon,
@@ -1235,6 +1339,9 @@ impl<'i> AtRuleParser<'i> for StyleBodyParser<'_> {
             let matches = parse_supports_condition(input, self.depth);
             while input.next().is_ok() {}
             Ok(NestedAtPrelude::Supports { matches })
+        } else if name.eq_ignore_ascii_case("container") {
+            let clause = parse_container_prelude(input).map_err(|_| input.new_custom_error(()))?;
+            Ok(NestedAtPrelude::Container(clause))
         } else if name.eq_ignore_ascii_case("layer") {
             match parse_layer_prelude(input).map_err(|()| input.new_custom_error(()))? {
                 AtRulePrelude::LayerStmt(names) => Ok(NestedAtPrelude::LayerStmt(names)),
@@ -1273,12 +1380,17 @@ impl<'i> AtRuleParser<'i> for StyleBodyParser<'_> {
         _start: &ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
+        let mut container_clause: Option<ContainerQueryClause> = None;
         let (active, next_layer) = match prelude {
             NestedAtPrelude::Media { matches_print } => {
                 (matches_print, self.layer_prefix.map(ToString::to_string))
             }
             NestedAtPrelude::Supports { matches } => {
                 (matches, self.layer_prefix.map(ToString::to_string))
+            }
+            NestedAtPrelude::Container(clause) => {
+                container_clause = Some(clause);
+                (true, self.layer_prefix.map(ToString::to_string))
             }
             NestedAtPrelude::LayerSingle(n) => (
                 true,
@@ -1306,6 +1418,11 @@ impl<'i> AtRuleParser<'i> for StyleBodyParser<'_> {
                 self.depth + 1,
                 &mut nested_rules,
             );
+            if let Some(clause) = container_clause {
+                for rule in &mut nested_rules {
+                    rule.container_conditions.insert(0, clause.clone());
+                }
+            }
         }
         Ok(StyleBodyItem::NestedRules(nested_rules))
     }
@@ -1938,12 +2055,14 @@ pub(crate) fn parse_property(
     match lower.as_str() {
         "display" => parse_display(input).map(Property::Display),
         "box-sizing" => parse_box_sizing(input).map(Property::BoxSizing),
-        "width" => parse_size_length(input).map(Property::Width),
-        "height" => parse_size_length(input).map(Property::Height),
-        "min-width" => parse_size_length(input).map(Property::MinWidth),
-        "max-width" => parse_size_length_or_none(input).map(Property::MaxWidth),
-        "min-height" => parse_size_length(input).map(Property::MinHeight),
-        "max-height" => parse_size_length_or_none(input).map(Property::MaxHeight),
+        "width" | "inline-size" => parse_size_length(input).map(Property::Width),
+        "height" | "block-size" => parse_size_length(input).map(Property::Height),
+        "min-width" | "min-inline-size" => parse_size_length(input).map(Property::MinWidth),
+        "max-width" | "max-inline-size" => parse_size_length_or_none(input).map(Property::MaxWidth),
+        "min-height" | "min-block-size" => parse_size_length(input).map(Property::MinHeight),
+        "max-height" | "max-block-size" => {
+            parse_size_length_or_none(input).map(Property::MaxHeight)
+        }
         "aspect-ratio" => parse_aspect_ratio(input).map(Property::AspectRatio),
         "color" => parse_color(input).map(Property::Color),
         "background" => parse_background_shorthand(input).map(Property::Background),
@@ -1953,6 +2072,7 @@ pub(crate) fn parse_property(
         "background-position" => parse_position_2d(input).map(Property::BackgroundPosition),
         "background-repeat" => parse_background_repeat(input).map(Property::BackgroundRepeat),
         "background-clip" => parse_background_clip(input).map(Property::BackgroundClip),
+        "background-origin" => parse_background_origin(input).map(Property::BackgroundOrigin),
         "box-shadow" => parse_box_shadow(input).map(Property::BoxShadow),
         "opacity" => parse_opacity(input).map(Property::Opacity),
         "visibility" => parse_visibility(input).map(Property::Visibility),
@@ -2001,6 +2121,10 @@ pub(crate) fn parse_property(
         "margin-right" => parse_margin_length(input).map(Property::MarginRight),
         "margin-bottom" => parse_margin_length(input).map(Property::MarginBottom),
         "margin-left" => parse_margin_length(input).map(Property::MarginLeft),
+        "margin-inline" => {
+            parse_two_margin_lengths(input).map(|(s, e)| Property::MarginInline(s, e))
+        }
+        "margin-block" => parse_two_margin_lengths(input).map(|(s, e)| Property::MarginBlock(s, e)),
         "margin-inline-start" => parse_margin_length(input).map(Property::MarginInlineStart),
         "margin-inline-end" => parse_margin_length(input).map(Property::MarginInlineEnd),
         "margin-block-start" => parse_margin_length(input).map(Property::MarginBlockStart),
@@ -2010,6 +2134,8 @@ pub(crate) fn parse_property(
         "padding-right" => parse_length(input).map(Property::PaddingRight),
         "padding-bottom" => parse_length(input).map(Property::PaddingBottom),
         "padding-left" => parse_length(input).map(Property::PaddingLeft),
+        "padding-inline" => parse_two_lengths(input).map(|(s, e)| Property::PaddingInline(s, e)),
+        "padding-block" => parse_two_lengths(input).map(|(s, e)| Property::PaddingBlock(s, e)),
         "padding-inline-start" => parse_length(input).map(Property::PaddingInlineStart),
         "padding-inline-end" => parse_length(input).map(Property::PaddingInlineEnd),
         "padding-block-start" => parse_length(input).map(Property::PaddingBlockStart),
@@ -2019,8 +2145,42 @@ pub(crate) fn parse_property(
         "border-right" => parse_border_shorthand(input).map(Property::BorderRight),
         "border-bottom" => parse_border_shorthand(input).map(Property::BorderBottom),
         "border-left" => parse_border_shorthand(input).map(Property::BorderLeft),
+        "border-inline" => parse_border_shorthand(input).map(Property::BorderInline),
+        "border-block" => parse_border_shorthand(input).map(Property::BorderBlock),
         "border-inline-start" => parse_border_shorthand(input).map(Property::BorderInlineStart),
         "border-inline-end" => parse_border_shorthand(input).map(Property::BorderInlineEnd),
+        "border-block-start" => parse_border_shorthand(input).map(Property::BorderBlockStart),
+        "border-block-end" => parse_border_shorthand(input).map(Property::BorderBlockEnd),
+        "border-inline-width" => parse_border_width(input).map(Property::BorderInlineWidth),
+        "border-block-width" => parse_border_width(input).map(Property::BorderBlockWidth),
+        "border-inline-start-width" => {
+            parse_border_width(input).map(Property::BorderInlineStartWidth)
+        }
+        "border-inline-end-width" => parse_border_width(input).map(Property::BorderInlineEndWidth),
+        "border-block-start-width" => {
+            parse_border_width(input).map(Property::BorderBlockStartWidth)
+        }
+        "border-block-end-width" => parse_border_width(input).map(Property::BorderBlockEndWidth),
+        "border-inline-style" => parse_border_style(input).map(Property::BorderInlineStyle),
+        "border-block-style" => parse_border_style(input).map(Property::BorderBlockStyle),
+        "border-inline-start-style" => {
+            parse_border_style(input).map(Property::BorderInlineStartStyle)
+        }
+        "border-inline-end-style" => parse_border_style(input).map(Property::BorderInlineEndStyle),
+        "border-block-start-style" => {
+            parse_border_style(input).map(Property::BorderBlockStartStyle)
+        }
+        "border-block-end-style" => parse_border_style(input).map(Property::BorderBlockEndStyle),
+        "border-inline-color" => parse_color(input).map(Property::BorderInlineColor),
+        "border-block-color" => parse_color(input).map(Property::BorderBlockColor),
+        "border-inline-start-color" => parse_color(input).map(Property::BorderInlineStartColor),
+        "border-inline-end-color" => parse_color(input).map(Property::BorderInlineEndColor),
+        "border-block-start-color" => parse_color(input).map(Property::BorderBlockStartColor),
+        "border-block-end-color" => parse_color(input).map(Property::BorderBlockEndColor),
+        "border-start-start-radius" => parse_length(input).map(Property::BorderStartStartRadius),
+        "border-start-end-radius" => parse_length(input).map(Property::BorderStartEndRadius),
+        "border-end-start-radius" => parse_length(input).map(Property::BorderEndStartRadius),
+        "border-end-end-radius" => parse_length(input).map(Property::BorderEndEndRadius),
         "border-width" => parse_box_shorthand(input, false).map(Property::BorderWidth),
         "border-top-width" => parse_border_width(input).map(Property::BorderTopWidth),
         "border-right-width" => parse_border_width(input).map(Property::BorderRightWidth),
@@ -2066,6 +2226,8 @@ pub(crate) fn parse_property(
             parse_grid_template_tracks(input).map(Property::GridTemplateColumns)
         }
         "grid-template-rows" => parse_grid_template_tracks(input).map(Property::GridTemplateRows),
+        "grid-template-areas" => parse_grid_template_areas(input).map(Property::GridTemplateAreas),
+        "grid-area" => parse_grid_area(input).map(Property::GridArea),
         "grid-auto-columns" => parse_grid_auto_tracks(input).map(Property::GridAutoColumns),
         "grid-auto-rows" => parse_grid_auto_tracks(input).map(Property::GridAutoRows),
         "grid-auto-flow" => parse_grid_auto_flow(input).map(Property::GridAutoFlow),
@@ -2084,6 +2246,12 @@ pub(crate) fn parse_property(
         "bottom" => parse_size_length(input).map(Property::Bottom),
         "left" => parse_size_length(input).map(Property::Left),
         "inset" => parse_margin_box_shorthand(input).map(Property::Inset),
+        "inset-inline" => parse_two_size_lengths(input).map(|(s, e)| Property::InsetInline(s, e)),
+        "inset-inline-start" => parse_size_length(input).map(Property::InsetInlineStart),
+        "inset-inline-end" => parse_size_length(input).map(Property::InsetInlineEnd),
+        "inset-block" => parse_two_size_lengths(input).map(|(s, e)| Property::InsetBlock(s, e)),
+        "inset-block-start" => parse_size_length(input).map(Property::InsetBlockStart),
+        "inset-block-end" => parse_size_length(input).map(Property::InsetBlockEnd),
         "z-index" => parse_z_index(input).map(Property::ZIndex),
         "float" => parse_float_mode(input).map(Property::Float),
         "clear" => parse_clear_mode(input).map(Property::Clear),
@@ -2137,6 +2305,16 @@ pub(crate) fn parse_property(
         "outline-color" => parse_color(input).map(Property::OutlineColor),
         "outline-offset" => parse_length(input).map(Property::OutlineOffset),
         "clip-path" => parse_clip_path(input).map(Property::ClipPath),
+        "container-type" => parse_container_type(input).map(Property::ContainerType),
+        "container-name" => parse_container_name(input).map(Property::ContainerName),
+        "container" => parse_container_shorthand(input).map(|(n, t)| Property::Container(n, t)),
+        "fill" => parse_svg_paint(input).map(Property::SvgFill),
+        "stroke" => parse_svg_paint(input).map(Property::SvgStroke),
+        "stroke-width" => parse_svg_stroke_width(input).map(Property::SvgStrokeWidth),
+        "fill-opacity" => parse_opacity(input).map(Property::SvgFillOpacity),
+        "stroke-opacity" => parse_opacity(input).map(Property::SvgStrokeOpacity),
+        "empty-cells" => parse_empty_cells(input).map(Property::EmptyCells),
+        "line-clamp" | "-webkit-line-clamp" => parse_line_clamp(input).map(Property::LineClamp),
         _ => Err(crate::CssParseError),
     }
 }
@@ -2149,11 +2327,17 @@ fn is_supported_property_name(lower_name: &str) -> bool {
         "display"
             | "box-sizing"
             | "width"
+            | "inline-size"
             | "height"
+            | "block-size"
             | "min-width"
+            | "min-inline-size"
             | "max-width"
+            | "max-inline-size"
             | "min-height"
+            | "min-block-size"
             | "max-height"
+            | "max-block-size"
             | "aspect-ratio"
             | "color"
             | "background"
@@ -2163,6 +2347,7 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "background-position"
             | "background-repeat"
             | "background-clip"
+            | "background-origin"
             | "box-shadow"
             | "opacity"
             | "visibility"
@@ -2270,6 +2455,44 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "order"
             | "grid-template-columns"
             | "grid-template-rows"
+            | "grid-template-areas"
+            | "grid-area"
+            | "margin-inline"
+            | "margin-block"
+            | "padding-inline"
+            | "padding-block"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "border-inline"
+            | "border-block"
+            | "border-block-start"
+            | "border-block-end"
+            | "border-inline-width"
+            | "border-block-width"
+            | "border-inline-start-width"
+            | "border-inline-end-width"
+            | "border-block-start-width"
+            | "border-block-end-width"
+            | "border-inline-style"
+            | "border-block-style"
+            | "border-inline-start-style"
+            | "border-inline-end-style"
+            | "border-block-start-style"
+            | "border-block-end-style"
+            | "border-inline-color"
+            | "border-block-color"
+            | "border-inline-start-color"
+            | "border-inline-end-color"
+            | "border-block-start-color"
+            | "border-block-end-color"
+            | "border-start-start-radius"
+            | "border-start-end-radius"
+            | "border-end-start-radius"
+            | "border-end-end-radius"
             | "grid-auto-columns"
             | "grid-auto-rows"
             | "grid-auto-flow"
@@ -2333,6 +2556,17 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "outline-color"
             | "outline-offset"
             | "clip-path"
+            | "container-type"
+            | "container-name"
+            | "container"
+            | "fill"
+            | "stroke"
+            | "stroke-width"
+            | "fill-opacity"
+            | "stroke-opacity"
+            | "empty-cells"
+            | "line-clamp"
+            | "-webkit-line-clamp"
     )
 }
 

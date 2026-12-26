@@ -275,12 +275,15 @@ pub struct StyleTree {
     page_base_style: ComputedStyle,
     page_custom_vars: Option<Arc<HashMap<String, String>>>,
     styles: Vec<ComputedStyle>,
+    custom_vars: Vec<Option<Arc<HashMap<String, String>>>>,
     before_styles: HashMap<NodeId, ComputedStyle>,
     after_styles: HashMap<NodeId, ComputedStyle>,
     footnote_call_styles: HashMap<NodeId, ComputedStyle>,
     footnote_marker_styles: HashMap<NodeId, ComputedStyle>,
     first_letter_styles: HashMap<NodeId, ComputedStyle>,
     first_line_styles: HashMap<NodeId, ComputedStyle>,
+    /// Retained author stylesheet ONLY when `@container` rules are present (zero overhead otherwise).
+    container_sheet: Option<Arc<Stylesheet>>,
 }
 
 impl StyleTree {
@@ -288,6 +291,22 @@ impl StyleTree {
     #[must_use]
     pub fn get(&self, node_id: NodeId) -> &ComputedStyle {
         &self.styles[node_id.index()]
+    }
+
+    /// Substitutes CSS `var(--*)` custom properties inside `raw` using the custom property
+    /// scope active at `node_id` (used for inline `<svg>` attributes and `<style>` blocks).
+    #[must_use]
+    pub fn substitute_vars_for(&self, node_id: NodeId, raw: &str) -> String {
+        static EMPTY: OnceLock<HashMap<String, String>> = OnceLock::new();
+        if !crate::vars::slice_might_contain_var(raw) {
+            return raw.to_string();
+        }
+        let vars = self
+            .custom_vars
+            .get(node_id.index())
+            .and_then(|opt| opt.as_deref())
+            .unwrap_or_else(|| EMPTY.get_or_init(HashMap::new));
+        substitute_vars(raw, vars).unwrap_or_else(|| raw.to_string())
     }
 
     /// Returns the resolved `::before` pseudo-element style for `node_id`, if generated
@@ -352,6 +371,38 @@ impl StyleTree {
         self.styles.is_empty()
     }
 
+    /// Returns `true` if the document stylesheet contained any `@container` rules.
+    #[must_use]
+    pub fn has_container_queries(&self) -> bool {
+        self.container_sheet.is_some()
+    }
+
+    /// Re-resolves the document's styles with measured container content-box `(width, height)`
+    /// dimensions active for `@container` query evaluation.
+    #[must_use]
+    pub fn resolve_with_container_sizes(
+        &self,
+        doc: &Document,
+        container_sizes: &HashMap<NodeId, (Pt, Pt)>,
+    ) -> Self {
+        let Some(sheet) = &self.container_sheet else {
+            return self.clone();
+        };
+        let initial_page =
+            resolve_base_page_geometry(&sheet.page_rules, &self.layer_ranks, self.default_page);
+        let eval_ctx = ContainerEvalContext {
+            styles: &self.styles,
+            sizes: container_sizes,
+            rem: self.root_font_size,
+            rlh: self.root_line_height,
+            vw_100: initial_page.content_width(),
+            vh_100: initial_page.content_height(),
+        };
+        let mut resolved = resolve_styles_inner(doc, sheet, self.default_page, Some(&eval_ctx));
+        resolved.container_sheet = Some(Arc::clone(sheet));
+        resolved
+    }
+
     /// Resolves `@page` geometry, page-context styling, pre-press `bleed`/`marks`,
     /// `counter-reset: page`, and all generated margin boxes for a physical page
     /// `(page_number, page_name, is_blank)`.
@@ -381,13 +432,85 @@ impl StyleTree {
 #[cfg(feature = "parallel")]
 const PARALLEL_CASCADE_THRESHOLD: usize = 256;
 
+/// Context for evaluating `@container` rules against measured ancestor container boxes.
+struct ContainerEvalContext<'a> {
+    styles: &'a [ComputedStyle],
+    sizes: &'a HashMap<NodeId, (Pt, Pt)>,
+    rem: Pt,
+    rlh: Pt,
+    vw_100: Pt,
+    vh_100: Pt,
+}
+
+impl ContainerEvalContext<'_> {
+    fn matches_clause(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        clause: &crate::ContainerQueryClause,
+    ) -> bool {
+        let needs_block = clause.condition.requires_block_size();
+        let mut cursor = doc.get(node_id).parent;
+        while let Some(anc) = cursor {
+            let st = &self.styles[anc.index()];
+            let type_ok = match st.container_type {
+                crate::ContainerType::Normal => false,
+                crate::ContainerType::InlineSize => !needs_block,
+                crate::ContainerType::Size => true,
+            };
+            let name_ok = clause
+                .name
+                .as_deref()
+                .is_none_or(|req| st.container_name.iter().any(|n| n == req));
+            if type_ok && name_ok {
+                let Some(&(w, h)) = self.sizes.get(&anc) else {
+                    return false;
+                };
+                let em = st.font_size;
+                let lh = Pt(st.font_size.raw() * st.line_height);
+                let units = UnitContext {
+                    em,
+                    rem: self.rem,
+                    lh,
+                    rlh: self.rlh,
+                    vw_100: self.vw_100,
+                    vh_100: self.vh_100,
+                };
+                return clause.condition.evaluate(w, h, units);
+            }
+            cursor = doc.get(anc).parent;
+        }
+        false
+    }
+
+    fn matches_all(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        clauses: &[crate::ContainerQueryClause],
+    ) -> bool {
+        clauses
+            .iter()
+            .all(|clause| self.matches_clause(doc, node_id, clause))
+    }
+}
+
 /// Resolves `@page` styles and cascaded [`ComputedStyle`]s for every node in `doc`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn resolve_styles(
     doc: &Document,
     author_sheet: &Stylesheet,
     default_page: PageStyle,
+) -> StyleTree {
+    resolve_styles_inner(doc, author_sheet, default_page, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_styles_inner(
+    doc: &Document,
+    author_sheet: &Stylesheet,
+    default_page: PageStyle,
+    container_ctx: Option<&ContainerEvalContext<'_>>,
 ) -> StyleTree {
     let ua = ua_stylesheet();
     let author_index = RuleIndex::build(author_sheet);
@@ -408,6 +531,7 @@ pub fn resolve_styles(
                 &author_index,
                 &layer_ranks,
                 &dom_index,
+                container_ctx,
             )),
             _ => None,
         }
@@ -531,6 +655,7 @@ pub fn resolve_styles(
                 &empty_layers,
                 &dom_index,
                 true,
+                None,
                 &mut decls,
             );
             collect_sheet(
@@ -542,6 +667,7 @@ pub fn resolve_styles(
                 &layer_ranks,
                 &dom_index,
                 false,
+                container_ctx,
                 &mut decls,
             );
             if !decls.is_empty() {
@@ -569,6 +695,7 @@ pub fn resolve_styles(
                 &empty_layers,
                 &dom_index,
                 true,
+                None,
                 &mut decls,
             );
             collect_sheet(
@@ -580,6 +707,7 @@ pub fn resolve_styles(
                 &layer_ranks,
                 &dom_index,
                 false,
+                container_ctx,
                 &mut decls,
             );
             if !decls.is_empty() {
@@ -607,6 +735,7 @@ pub fn resolve_styles(
                 &empty_layers,
                 &dom_index,
                 true,
+                None,
                 &mut decls,
             );
             collect_sheet(
@@ -618,6 +747,7 @@ pub fn resolve_styles(
                 &layer_ranks,
                 &dom_index,
                 false,
+                container_ctx,
                 &mut decls,
             );
             if !decls.is_empty() {
@@ -640,6 +770,7 @@ pub fn resolve_styles(
                 &empty_layers,
                 &dom_index,
                 true,
+                None,
                 &mut decls,
             );
             collect_sheet(
@@ -651,6 +782,7 @@ pub fn resolve_styles(
                 &layer_ranks,
                 &dom_index,
                 false,
+                container_ctx,
                 &mut decls,
             );
             if !decls.is_empty() {
@@ -678,6 +810,7 @@ pub fn resolve_styles(
                 &empty_layers,
                 &dom_index,
                 true,
+                None,
                 &mut call_decls,
             );
             collect_sheet(
@@ -689,6 +822,7 @@ pub fn resolve_styles(
                 &layer_ranks,
                 &dom_index,
                 false,
+                container_ctx,
                 &mut call_decls,
             );
             if !call_decls.is_empty() {
@@ -720,6 +854,7 @@ pub fn resolve_styles(
                 &empty_layers,
                 &dom_index,
                 true,
+                None,
                 &mut marker_decls,
             );
             collect_sheet(
@@ -731,6 +866,7 @@ pub fn resolve_styles(
                 &layer_ranks,
                 &dom_index,
                 false,
+                container_ctx,
                 &mut marker_decls,
             );
             if !marker_decls.is_empty() {
@@ -764,6 +900,17 @@ pub fn resolve_styles(
         root_line_height,
     );
 
+    let container_sheet = if container_ctx.is_none()
+        && author_sheet
+            .rules
+            .iter()
+            .any(|r| !r.container_conditions.is_empty())
+    {
+        Some(Arc::new(author_sheet.clone()))
+    } else {
+        None
+    };
+
     StyleTree {
         page,
         first_page,
@@ -780,12 +927,14 @@ pub fn resolve_styles(
         page_base_style,
         page_custom_vars,
         styles,
+        custom_vars,
         before_styles,
         after_styles,
         footnote_call_styles,
         footnote_marker_styles,
         first_letter_styles,
         first_line_styles,
+        container_sheet,
     }
 }
 
@@ -1338,9 +1487,15 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
         caption_side: parent.caption_side,
+        empty_cells: parent.empty_cells,
         page: parent.page.clone(),
         orphans: parent.orphans,
         widows: parent.widows,
+        svg_fill: parent.svg_fill.clone(),
+        svg_stroke: parent.svg_stroke.clone(),
+        svg_stroke_width: parent.svg_stroke_width,
+        svg_fill_opacity: parent.svg_fill_opacity,
+        svg_stroke_opacity: parent.svg_stroke_opacity,
         ..ComputedStyle::default()
     }
 }
@@ -1415,6 +1570,7 @@ fn collect_matched_declarations<'a>(
     author_index: &RuleIndex,
     layer_ranks: &HashMap<String, usize>,
     dom_index: &DomIndex,
+    container_ctx: Option<&ContainerEvalContext<'_>>,
 ) -> Vec<OrderedDecl<'a>> {
     let mut matched: Vec<OrderedDecl<'a>> = Vec::new();
     let empty_layers: HashMap<String, usize> = HashMap::new();
@@ -1428,6 +1584,7 @@ fn collect_matched_declarations<'a>(
         &empty_layers,
         dom_index,
         true,
+        None,
         &mut matched,
     );
     collect_sheet(
@@ -1439,6 +1596,7 @@ fn collect_matched_declarations<'a>(
         layer_ranks,
         dom_index,
         false,
+        container_ctx,
         &mut matched,
     );
 
@@ -1477,6 +1635,7 @@ fn collect_sheet<'a>(
     layer_ranks: &HashMap<String, usize>,
     dom_index: &DomIndex,
     is_ua: bool,
+    container_ctx: Option<&ContainerEvalContext<'_>>,
     out: &mut Vec<OrderedDecl<'a>>,
 ) {
     let tag_candidates = if tag.bytes().all(|b| !b.is_ascii_uppercase()) {
@@ -1489,7 +1648,16 @@ fn collect_sheet<'a>(
 
     let mut test_bucket = |bucket: &[(usize, usize)]| {
         for &(rule_order, sel_idx) in bucket {
-            let selector = &sheet.rules[rule_order].selectors[sel_idx];
+            let rule = &sheet.rules[rule_order];
+            if !rule.container_conditions.is_empty() {
+                let Some(ctx) = container_ctx else {
+                    continue;
+                };
+                if !ctx.matches_all(doc, node_id, &rule.container_conditions) {
+                    continue;
+                }
+            }
+            let selector = &rule.selectors[sel_idx];
             if selector.matches_indexed(doc, node_id, dom_index) {
                 if let Some(existing) = matched_rules.iter_mut().find(|(ro, _)| *ro == rule_order) {
                     if selector.specificity > existing.1 {
@@ -1781,14 +1949,17 @@ fn apply_declarations(
                 FontSizeValue::Smaller => Pt(units.parent_em.raw() / 1.2),
                 FontSizeValue::Larger => Pt(units.parent_em.raw() * 1.2),
             };
+            computed.svg_direct_props |= crate::SVG_PROP_FONT_SIZE;
         }
         Property::Color(ColorValue::Color(c)) => {
             computed.color = *c;
             computed.cmyk_color = None;
+            computed.svg_direct_props |= crate::SVG_PROP_COLOR;
         }
         Property::Color(ColorValue::Cmyk(cmyk)) => {
             computed.color = cmyk.to_srgb();
             computed.cmyk_color = Some(*cmyk);
+            computed.svg_direct_props |= crate::SVG_PROP_COLOR;
         }
         Property::Direction(d) => {
             computed.direction = *d;
@@ -2164,9 +2335,13 @@ fn apply_declarations(
             pending_borders.set_side(BorderSideSlot::Bottom, sh);
             pending_borders.set_side(BorderSideSlot::Left, sh);
         }
-        Property::BorderTop(sh) => pending_borders.set_side(BorderSideSlot::Top, sh),
+        Property::BorderTop(sh) | Property::BorderBlockStart(sh) => {
+            pending_borders.set_side(BorderSideSlot::Top, sh);
+        }
         Property::BorderRight(sh) => pending_borders.set_side(BorderSideSlot::Right, sh),
-        Property::BorderBottom(sh) => pending_borders.set_side(BorderSideSlot::Bottom, sh),
+        Property::BorderBottom(sh) | Property::BorderBlockEnd(sh) => {
+            pending_borders.set_side(BorderSideSlot::Bottom, sh);
+        }
         Property::BorderLeft(sh) => pending_borders.set_side(BorderSideSlot::Left, sh),
         Property::BorderInlineStart(sh) => pending_borders.set_side(
             if is_rtl {
@@ -2190,9 +2365,13 @@ fn apply_declarations(
             pending_borders.bottom_width = Some(b.bottom.clone());
             pending_borders.left_width = Some(b.left.clone());
         }
-        Property::BorderTopWidth(l) => pending_borders.top_width = Some(l.clone()),
+        Property::BorderTopWidth(l) | Property::BorderBlockStartWidth(l) => {
+            pending_borders.top_width = Some(l.clone());
+        }
         Property::BorderRightWidth(l) => pending_borders.right_width = Some(l.clone()),
-        Property::BorderBottomWidth(l) => pending_borders.bottom_width = Some(l.clone()),
+        Property::BorderBottomWidth(l) | Property::BorderBlockEndWidth(l) => {
+            pending_borders.bottom_width = Some(l.clone());
+        }
         Property::BorderLeftWidth(l) => pending_borders.left_width = Some(l.clone()),
         Property::BorderStyle(s) => {
             pending_borders.top_style = Some(*s);
@@ -2200,9 +2379,13 @@ fn apply_declarations(
             pending_borders.bottom_style = Some(*s);
             pending_borders.left_style = Some(*s);
         }
-        Property::BorderTopStyle(s) => pending_borders.top_style = Some(*s),
+        Property::BorderTopStyle(s) | Property::BorderBlockStartStyle(s) => {
+            pending_borders.top_style = Some(*s);
+        }
         Property::BorderRightStyle(s) => pending_borders.right_style = Some(*s),
-        Property::BorderBottomStyle(s) => pending_borders.bottom_style = Some(*s),
+        Property::BorderBottomStyle(s) | Property::BorderBlockEndStyle(s) => {
+            pending_borders.bottom_style = Some(*s);
+        }
         Property::BorderLeftStyle(s) => pending_borders.left_style = Some(*s),
         Property::BorderColor(c) => {
             pending_borders.top_color = Some(*c);
@@ -2210,9 +2393,13 @@ fn apply_declarations(
             pending_borders.bottom_color = Some(*c);
             pending_borders.left_color = Some(*c);
         }
-        Property::BorderTopColor(c) => pending_borders.top_color = Some(*c),
+        Property::BorderTopColor(c) | Property::BorderBlockStartColor(c) => {
+            pending_borders.top_color = Some(*c);
+        }
         Property::BorderRightColor(c) => pending_borders.right_color = Some(*c),
-        Property::BorderBottomColor(c) => pending_borders.bottom_color = Some(*c),
+        Property::BorderBottomColor(c) | Property::BorderBlockEndColor(c) => {
+            pending_borders.bottom_color = Some(*c);
+        }
         Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
         Property::BorderRadius(r) => {
             computed.border_radius = CornerRadii {
@@ -2329,9 +2516,13 @@ fn apply_declarations(
         }
         Property::Page(name) => computed.page.clone_from(name),
         Property::Position(pos) => computed.position = pos.clone(),
-        Property::Top(sz) => computed.top = resolve_inset_len(sz, ctx),
+        Property::Top(sz) | Property::InsetBlockStart(sz) => {
+            computed.top = resolve_inset_len(sz, ctx);
+        }
         Property::Right(sz) => computed.right = resolve_inset_len(sz, ctx),
-        Property::Bottom(sz) => computed.bottom = resolve_inset_len(sz, ctx),
+        Property::Bottom(sz) | Property::InsetBlockEnd(sz) => {
+            computed.bottom = resolve_inset_len(sz, ctx);
+        }
         Property::Left(sz) => computed.left = resolve_inset_len(sz, ctx),
         Property::Inset(b) => {
             computed.top = resolve_margin_as_inset(&b.top, ctx);
@@ -2400,6 +2591,269 @@ fn apply_declarations(
                 .collect();
         }
         Property::FontVariationSettings(list) => computed.font_variation_settings.clone_from(list),
+        Property::ContainerType(ct) => computed.container_type = *ct,
+        Property::ContainerName(names) => computed.container_name.clone_from(names),
+        Property::Container(names, ct) => {
+            computed.container_name.clone_from(names);
+            computed.container_type = *ct;
+        }
+        Property::GridTemplateAreas(areas) => computed.grid_template_areas = areas.clone(),
+        Property::GridArea(val) => match val {
+            crate::GridAreaValue::Named(name) => {
+                computed.grid_area = Some(name.clone());
+                computed.grid_row_start = crate::GridLinePlacement::Auto;
+                computed.grid_row_end = crate::GridLinePlacement::Auto;
+                computed.grid_column_start = crate::GridLinePlacement::Auto;
+                computed.grid_column_end = crate::GridLinePlacement::Auto;
+            }
+            crate::GridAreaValue::Lines {
+                row_start,
+                column_start,
+                row_end,
+                column_end,
+            } => {
+                computed.grid_area = None;
+                computed.grid_row_start = *row_start;
+                computed.grid_column_start = *column_start;
+                computed.grid_row_end = *row_end;
+                computed.grid_column_end = *column_end;
+            }
+        },
+        Property::MarginInline(start, end) => {
+            let (s_edge, s_auto, e_edge, e_auto) = if is_rtl {
+                (
+                    &mut computed.margin.right,
+                    &mut computed.margin_right_auto,
+                    &mut computed.margin.left,
+                    &mut computed.margin_left_auto,
+                )
+            } else {
+                (
+                    &mut computed.margin.left,
+                    &mut computed.margin_left_auto,
+                    &mut computed.margin.right,
+                    &mut computed.margin_right_auto,
+                )
+            };
+            match start {
+                MarginLength::Auto => {
+                    *s_edge = Pt::ZERO;
+                    *s_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    *s_edge = len.resolve_with_context(ctx, ctx.em);
+                    *s_auto = false;
+                }
+            }
+            match end {
+                MarginLength::Auto => {
+                    *e_edge = Pt::ZERO;
+                    *e_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    *e_edge = len.resolve_with_context(ctx, ctx.em);
+                    *e_auto = false;
+                }
+            }
+        }
+        Property::MarginBlock(start, end) => {
+            match start {
+                MarginLength::Auto => {
+                    computed.margin.top = Pt::ZERO;
+                    computed.margin_top_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.top = len.resolve_with_context(ctx, ctx.em);
+                    computed.margin_top_auto = false;
+                }
+            }
+            match end {
+                MarginLength::Auto => {
+                    computed.margin.bottom = Pt::ZERO;
+                    computed.margin_bottom_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.bottom = len.resolve_with_context(ctx, ctx.em);
+                    computed.margin_bottom_auto = false;
+                }
+            }
+        }
+        Property::PaddingInline(start, end) => {
+            let s = start.resolve_with_context(ctx, ctx.em);
+            let e = end.resolve_with_context(ctx, ctx.em);
+            if is_rtl {
+                computed.padding.right = s;
+                computed.padding.left = e;
+            } else {
+                computed.padding.left = s;
+                computed.padding.right = e;
+            }
+        }
+        Property::PaddingBlock(start, end) => {
+            computed.padding.top = start.resolve_with_context(ctx, ctx.em);
+            computed.padding.bottom = end.resolve_with_context(ctx, ctx.em);
+        }
+        Property::InsetInline(start, end) => {
+            let s = resolve_inset_len(start, ctx);
+            let e = resolve_inset_len(end, ctx);
+            if is_rtl {
+                computed.right = s;
+                computed.left = e;
+            } else {
+                computed.left = s;
+                computed.right = e;
+            }
+        }
+        Property::InsetInlineStart(v) => {
+            let val = resolve_inset_len(v, ctx);
+            if is_rtl {
+                computed.right = val;
+            } else {
+                computed.left = val;
+            }
+        }
+        Property::InsetInlineEnd(v) => {
+            let val = resolve_inset_len(v, ctx);
+            if is_rtl {
+                computed.left = val;
+            } else {
+                computed.right = val;
+            }
+        }
+        Property::InsetBlock(start, end) => {
+            computed.top = resolve_inset_len(start, ctx);
+            computed.bottom = resolve_inset_len(end, ctx);
+        }
+        Property::BorderInline(sh) => {
+            pending_borders.set_side(BorderSideSlot::Left, sh);
+            pending_borders.set_side(BorderSideSlot::Right, sh);
+        }
+        Property::BorderBlock(sh) => {
+            pending_borders.set_side(BorderSideSlot::Top, sh);
+            pending_borders.set_side(BorderSideSlot::Bottom, sh);
+        }
+        Property::BorderInlineWidth(l) => {
+            pending_borders.left_width = Some(l.clone());
+            pending_borders.right_width = Some(l.clone());
+        }
+        Property::BorderBlockWidth(l) => {
+            pending_borders.top_width = Some(l.clone());
+            pending_borders.bottom_width = Some(l.clone());
+        }
+        Property::BorderInlineStartWidth(l) => {
+            if is_rtl {
+                pending_borders.right_width = Some(l.clone());
+            } else {
+                pending_borders.left_width = Some(l.clone());
+            }
+        }
+        Property::BorderInlineEndWidth(l) => {
+            if is_rtl {
+                pending_borders.left_width = Some(l.clone());
+            } else {
+                pending_borders.right_width = Some(l.clone());
+            }
+        }
+        Property::BorderInlineStyle(s) => {
+            pending_borders.left_style = Some(*s);
+            pending_borders.right_style = Some(*s);
+        }
+        Property::BorderBlockStyle(s) => {
+            pending_borders.top_style = Some(*s);
+            pending_borders.bottom_style = Some(*s);
+        }
+        Property::BorderInlineStartStyle(s) => {
+            if is_rtl {
+                pending_borders.right_style = Some(*s);
+            } else {
+                pending_borders.left_style = Some(*s);
+            }
+        }
+        Property::BorderInlineEndStyle(s) => {
+            if is_rtl {
+                pending_borders.left_style = Some(*s);
+            } else {
+                pending_borders.right_style = Some(*s);
+            }
+        }
+        Property::BorderInlineColor(c) => {
+            pending_borders.left_color = Some(*c);
+            pending_borders.right_color = Some(*c);
+        }
+        Property::BorderBlockColor(c) => {
+            pending_borders.top_color = Some(*c);
+            pending_borders.bottom_color = Some(*c);
+        }
+        Property::BorderInlineStartColor(c) => {
+            if is_rtl {
+                pending_borders.right_color = Some(*c);
+            } else {
+                pending_borders.left_color = Some(*c);
+            }
+        }
+        Property::BorderInlineEndColor(c) => {
+            if is_rtl {
+                pending_borders.left_color = Some(*c);
+            } else {
+                pending_borders.right_color = Some(*c);
+            }
+        }
+        Property::BorderStartStartRadius(l) => {
+            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            if is_rtl {
+                computed.border_radius.top_right = r;
+            } else {
+                computed.border_radius.top_left = r;
+            }
+        }
+        Property::BorderStartEndRadius(l) => {
+            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            if is_rtl {
+                computed.border_radius.top_left = r;
+            } else {
+                computed.border_radius.top_right = r;
+            }
+        }
+        Property::BorderEndStartRadius(l) => {
+            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            if is_rtl {
+                computed.border_radius.bottom_right = r;
+            } else {
+                computed.border_radius.bottom_left = r;
+            }
+        }
+        Property::BorderEndEndRadius(l) => {
+            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            if is_rtl {
+                computed.border_radius.bottom_left = r;
+            } else {
+                computed.border_radius.bottom_right = r;
+            }
+        }
+        Property::SvgFill(paint) => {
+            computed.svg_fill = Some(resolve_svg_paint(paint));
+            computed.svg_direct_props |= crate::SVG_PROP_FILL;
+        }
+        Property::SvgStroke(paint) => {
+            computed.svg_stroke = Some(resolve_svg_paint(paint));
+            computed.svg_direct_props |= crate::SVG_PROP_STROKE;
+        }
+        Property::SvgStrokeWidth(len) => {
+            computed.svg_stroke_width =
+                Some(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)));
+            computed.svg_direct_props |= crate::SVG_PROP_STROKE_WIDTH;
+        }
+        Property::SvgFillOpacity(v) => {
+            computed.svg_fill_opacity = Some(v.clamp(0.0, 1.0));
+            computed.svg_direct_props |= crate::SVG_PROP_FILL_OPACITY;
+        }
+        Property::SvgStrokeOpacity(v) => {
+            computed.svg_stroke_opacity = Some(v.clamp(0.0, 1.0));
+            computed.svg_direct_props |= crate::SVG_PROP_STROKE_OPACITY;
+        }
+        Property::EmptyCells(ec) => computed.empty_cells = *ec,
+        Property::LineClamp(lc) => computed.line_clamp = *lc,
+        Property::BackgroundOrigin(bo) => computed.background_origin = *bo,
     });
 
     let (borders, cmyk_borders) = pending_borders.resolve(current_color, current_cmyk, ctx);
@@ -2416,6 +2870,20 @@ fn apply_declarations(
 
 fn resolve_color_val(c: ColorValue, current_color: Color) -> Color {
     c.to_srgb(current_color)
+}
+
+fn resolve_svg_paint(raw: &crate::values::RawSvgPaint) -> crate::SvgPaint {
+    match raw {
+        crate::values::RawSvgPaint::None => crate::SvgPaint::None,
+        crate::values::RawSvgPaint::Url(u) => crate::SvgPaint::Url(u.clone()),
+        crate::values::RawSvgPaint::Color(ColorValue::CurrentColor) => {
+            crate::SvgPaint::CurrentColor
+        }
+        crate::values::RawSvgPaint::Color(ColorValue::Color(c)) => crate::SvgPaint::Color(*c),
+        crate::values::RawSvgPaint::Color(ColorValue::Cmyk(cmyk)) => {
+            crate::SvgPaint::Color(cmyk.to_srgb())
+        }
+    }
 }
 
 fn resolve_column_width(w: &RawColumnWidth, ctx: UnitContext) -> ColumnWidth {

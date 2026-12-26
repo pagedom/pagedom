@@ -434,6 +434,7 @@ pub(crate) struct PreparedInline {
     block_text_align_last: TextAlignLast,
     block_direction: Direction,
     block_text_overflow: TextOverflow,
+    block_line_clamp: Option<u32>,
     block_overflow_clips: bool,
     block_wraps: bool,
     block_font_size: Pt,
@@ -505,6 +506,7 @@ impl PreparedInline {
                 block_text_align_last: block_style.text_align_last,
                 block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
+                block_line_clamp: block_style.line_clamp,
                 block_overflow_clips,
                 block_wraps,
                 block_font_size: block_style.font_size,
@@ -1008,6 +1010,7 @@ impl PreparedInline {
                 block_text_align_last: block_style.text_align_last,
                 block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
+                block_line_clamp: block_style.line_clamp,
                 block_overflow_clips,
                 block_wraps,
                 block_font_size: block_style.font_size,
@@ -1036,8 +1039,9 @@ impl PreparedInline {
             None
         };
 
-        let needs_ellipsis =
-            block_style.text_overflow == TextOverflow::Ellipsis && block_overflow_clips;
+        let needs_ellipsis = (block_style.text_overflow == TextOverflow::Ellipsis
+            && block_overflow_clips)
+            || block_style.line_clamp.is_some();
         let ellipsis_glyph = if needs_ellipsis {
             resolve_ellipsis_glyph(block_style, font_cx, layout_cx)
         } else {
@@ -1058,6 +1062,7 @@ impl PreparedInline {
             block_text_align_last: block_style.text_align_last,
             block_direction: block_style.direction,
             block_text_overflow: block_style.text_overflow,
+            block_line_clamp: block_style.line_clamp,
             block_overflow_clips,
             block_wraps,
             block_font_size: block_style.font_size,
@@ -1141,6 +1146,18 @@ impl PreparedInline {
         if ellipsis_active {
             if let Some(ellipsis_glyph) = &self.ellipsis_glyph {
                 apply_ellipsis_to_lines(&mut entries, wrap_width, ellipsis_glyph);
+            }
+        }
+
+        if let Some(max_lines) = self.block_line_clamp {
+            let max_n = max_lines as usize;
+            if entries.len() > max_n {
+                entries.truncate(max_n);
+                if let (Some(last), Some(ellipsis_glyph)) =
+                    (entries.last_mut(), self.ellipsis_glyph.as_ref())
+                {
+                    append_ellipsis_to_clamped_line(last, wrap_width, ellipsis_glyph);
+                }
             }
         }
 
@@ -2982,6 +2999,91 @@ fn apply_ellipsis_to_lines(
         ));
         entry.line.runs = new_runs;
     }
+}
+
+/// Appends a trailing ellipsis (`…` / `...`) to the final kept line of a `line-clamp` block,
+/// trimming trailing whitespace and (if needed) trailing glyphs so the ellipsis stays within
+/// `wrap_width`.
+fn append_ellipsis_to_clamped_line(
+    entry: &mut ShapedLineEntry,
+    wrap_width: f32,
+    ellipsis: &SpecialGlyph,
+) {
+    // Trim trailing whitespace glyphs from the final run(s) so the ellipsis sits snugly after text.
+    while let Some(last_run) = entry.line.runs.last_mut() {
+        while let Some(last_g) = last_run.glyphs.last() {
+            let slice = last_run
+                .text
+                .get(last_g.text_range.start..last_g.text_range.end)
+                .unwrap_or("");
+            if slice.is_empty() || slice.chars().all(char::is_whitespace) {
+                let removed = last_run.glyphs.pop();
+                if let Some(rg) = removed {
+                    last_run.advance = Pt((last_run.advance.raw() - rg.x_advance).max(0.0));
+                    let new_end = floor_char_boundary(&last_run.text, rg.text_range.start);
+                    last_run.text.truncate(new_end);
+                }
+            } else {
+                break;
+            }
+        }
+        if last_run.glyphs.is_empty() {
+            entry.line.runs.pop();
+        } else {
+            break;
+        }
+    }
+
+    let budget = (wrap_width - ellipsis.advance).max(0.0);
+    let mut new_runs: Vec<ShapedGlyphRun> = Vec::new();
+    let mut used_x = 0.0_f32;
+    let mut last_template: Option<ShapedGlyphRun> = None;
+
+    for run in &entry.line.runs {
+        let run_start = run.x_offset.raw();
+        if run_start >= budget {
+            last_template = last_template.or_else(|| Some(run.clone()));
+            break;
+        }
+        if run_start + run.advance.raw() <= budget {
+            used_x = run_start + run.advance.raw();
+            last_template = Some(run.clone());
+            new_runs.push(run.clone());
+            continue;
+        }
+        let mut local_x = run_start;
+        let mut kept_glyphs = Vec::new();
+        let mut max_byte = 0usize;
+        for g in &run.glyphs {
+            if local_x + g.x_advance > budget {
+                break;
+            }
+            local_x += g.x_advance;
+            max_byte = max_byte.max(g.text_range.end);
+            kept_glyphs.push(g.clone());
+        }
+        if kept_glyphs.is_empty() {
+            last_template = last_template.or_else(|| Some(run.clone()));
+        } else {
+            let text_end = floor_char_boundary(&run.text, max_byte);
+            let mut truncated = run.clone();
+            run.text[..text_end].clone_into(&mut truncated.text);
+            truncated.glyphs = kept_glyphs;
+            truncated.advance = Pt(local_x - run_start);
+            used_x = local_x;
+            last_template = Some(truncated.clone());
+            new_runs.push(truncated);
+        }
+        break;
+    }
+
+    new_runs.push(make_run_from_special(
+        ellipsis,
+        used_x,
+        last_template.as_ref(),
+        entry.line.baseline,
+    ));
+    entry.line.runs = new_runs;
 }
 
 // ---------------------------------------------------------------------------

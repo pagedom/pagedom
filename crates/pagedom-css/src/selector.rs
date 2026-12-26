@@ -68,6 +68,15 @@ pub enum PseudoClass {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+    Has(Vec<RelativeSelector>),
+}
+
+/// A relative selector inside `:has(...)`, anchored by a leading combinator
+/// (implicit `Descendant` or explicit `>`, `+`, `~`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelativeSelector {
+    pub leading_combinator: Combinator,
+    pub selector: Selector,
 }
 
 impl PseudoClass {
@@ -79,6 +88,11 @@ impl PseudoClass {
             Self::Is(list) | Self::Not(list) => list
                 .iter()
                 .map(|sel| sel.specificity)
+                .max()
+                .unwrap_or_default(),
+            Self::Has(list) => list
+                .iter()
+                .map(|rel| rel.selector.specificity)
                 .max()
                 .unwrap_or_default(),
             Self::Root
@@ -97,11 +111,131 @@ impl PseudoClass {
     }
 }
 
-/// Simple attribute selector (`[attr]` or `[attr="value"]`).
+/// Attribute selector matching operator (Selectors Level 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttrOperator {
+    /// `[attr]` (attribute presence only).
+    #[default]
+    Presence,
+    /// `[attr=value]` (exact equality).
+    Exact,
+    /// `[attr~=value]` (whitespace-separated word match).
+    Includes,
+    /// `[attr|=value]` (exact or hyphen-prefixed match, e.g. `en` or `en-US`).
+    DashMatch,
+    /// `[attr^=value]` (prefix match).
+    Prefix,
+    /// `[attr$=value]` (suffix match).
+    Suffix,
+    /// `[attr*=value]` (substring match).
+    Substring,
+}
+
+/// Attribute value matching case sensitivity (`i` vs `s` flag).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AttrCaseSensitivity {
+    /// Case-sensitive matching (default or `s` flag).
+    #[default]
+    CaseSensitive,
+    /// ASCII case-insensitive matching (`i` flag).
+    AsciiCaseInsensitive,
+}
+
+/// CSS attribute selector (`[attr]`, `[attr=val]`, `[attr~=val]`, `[attr|=val]`,
+/// `[attr^=val]`, `[attr$=val]`, `[attr*=val]`, with optional `i`/`s` flag).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttrSelector {
     pub name: String,
+    pub operator: AttrOperator,
     pub value: Option<String>,
+    pub case_sensitivity: AttrCaseSensitivity,
+}
+
+impl AttrSelector {
+    fn matches_element(&self, el: &ElementData) -> bool {
+        let Some(actual) = el.attr(&self.name) else {
+            return false;
+        };
+        if self.operator == AttrOperator::Presence {
+            return true;
+        }
+        let Some(expected) = self.value.as_deref() else {
+            return false;
+        };
+        let ci = self.case_sensitivity == AttrCaseSensitivity::AsciiCaseInsensitive;
+        match self.operator {
+            AttrOperator::Presence => true,
+            AttrOperator::Exact => {
+                if ci {
+                    actual.eq_ignore_ascii_case(expected)
+                } else {
+                    actual == expected
+                }
+            }
+            AttrOperator::Includes => {
+                if expected.is_empty() || expected.chars().any(char::is_whitespace) {
+                    return false;
+                }
+                actual.split_whitespace().any(|word| {
+                    if ci {
+                        word.eq_ignore_ascii_case(expected)
+                    } else {
+                        word == expected
+                    }
+                })
+            }
+            AttrOperator::DashMatch => {
+                if ci {
+                    actual.eq_ignore_ascii_case(expected)
+                        || (actual.len() > expected.len()
+                            && actual.is_char_boundary(expected.len())
+                            && actual[..expected.len()].eq_ignore_ascii_case(expected)
+                            && actual[expected.len()..].starts_with('-'))
+                } else {
+                    actual == expected
+                        || actual
+                            .strip_prefix(expected)
+                            .is_some_and(|rest| rest.starts_with('-'))
+                }
+            }
+            AttrOperator::Prefix => {
+                if expected.is_empty() {
+                    return false;
+                }
+                if ci {
+                    actual.len() >= expected.len()
+                        && actual.is_char_boundary(expected.len())
+                        && actual[..expected.len()].eq_ignore_ascii_case(expected)
+                } else {
+                    actual.starts_with(expected)
+                }
+            }
+            AttrOperator::Suffix => {
+                if expected.is_empty() {
+                    return false;
+                }
+                if ci {
+                    actual.len() >= expected.len()
+                        && actual.is_char_boundary(actual.len() - expected.len())
+                        && actual[actual.len() - expected.len()..].eq_ignore_ascii_case(expected)
+                } else {
+                    actual.ends_with(expected)
+                }
+            }
+            AttrOperator::Substring => {
+                if expected.is_empty() {
+                    return false;
+                }
+                if ci {
+                    actual
+                        .to_ascii_lowercase()
+                        .contains(&expected.to_ascii_lowercase())
+                } else {
+                    actual.contains(expected)
+                }
+            }
+        }
+    }
 }
 
 /// Precomputed O(1) element sibling links and 1-based child/type indices for fast
@@ -255,10 +389,8 @@ impl CompoundSelector {
             return false;
         }
         for attr in &self.attrs {
-            match (el.attr(&attr.name), &attr.value) {
-                (Some(actual), Some(expected)) if actual == expected => {}
-                (Some(_), None) => {}
-                _ => return false,
+            if !attr.matches_element(el) {
+                return false;
             }
         }
         for pseudo in &self.pseudos {
@@ -379,6 +511,14 @@ impl CompoundSelector {
                     if !list
                         .iter()
                         .any(|sel| sel.matches_opt_index(doc, node_id, dom_index))
+                    {
+                        return false;
+                    }
+                }
+                PseudoClass::Has(list) => {
+                    if !list
+                        .iter()
+                        .any(|rel| matches_relative_selector(rel, doc, node_id, dom_index))
                     {
                         return false;
                     }
@@ -544,6 +684,112 @@ impl Selector {
     }
 }
 
+fn matches_relative_selector(
+    rel: &RelativeSelector,
+    doc: &Document,
+    anchor: NodeId,
+    dom_index: Option<&DomIndex>,
+) -> bool {
+    // Build flat forward step list: (combinator, compound) starting from `anchor`.
+    let mut steps: Vec<(Combinator, &CompoundSelector)> =
+        Vec::with_capacity(1 + rel.selector.rest.len());
+    steps.push((rel.leading_combinator, &rel.selector.first));
+    for (comb, comp) in &rel.selector.rest {
+        steps.push((*comb, comp));
+    }
+
+    // Track visited `(node_idx, step_idx)` only when there are multiple steps to avoid
+    // exponential blowup on deeply nested descendant/subsequent-sibling chains.
+    let mut visited: Option<std::collections::HashSet<(usize, usize)>> =
+        (steps.len() > 1).then(std::collections::HashSet::new);
+
+    match_relative_step(&steps, 0, doc, anchor, dom_index, &mut visited)
+}
+
+fn match_relative_step(
+    steps: &[(Combinator, &CompoundSelector)],
+    step_idx: usize,
+    doc: &Document,
+    current: NodeId,
+    dom_index: Option<&DomIndex>,
+    visited: &mut Option<std::collections::HashSet<(usize, usize)>>,
+) -> bool {
+    let (combinator, target_compound) = steps[step_idx];
+    let is_last = step_idx + 1 == steps.len();
+
+    let mut try_candidate = |candidate: NodeId| -> bool {
+        if let Some(seen) = visited.as_mut()
+            && !seen.insert((candidate.index(), step_idx))
+        {
+            return false;
+        }
+        let Some(el) = doc.element(candidate) else {
+            return false;
+        };
+        let ok = match dom_index {
+            Some(idx) => target_compound.matches_indexed(doc, candidate, el, idx),
+            None => target_compound.matches(doc, candidate, el),
+        };
+        if !ok {
+            return false;
+        }
+        if is_last {
+            true
+        } else {
+            match_relative_step(steps, step_idx + 1, doc, candidate, dom_index, visited)
+        }
+    };
+
+    let next_sib = |id: NodeId| -> Option<NodeId> {
+        dom_index.map_or_else(
+            || next_element_sibling(doc, id),
+            |idx| idx.next_elem_sibling[id.index()],
+        )
+    };
+
+    match combinator {
+        Combinator::Child => {
+            for child in doc.children(current) {
+                if try_candidate(child) {
+                    return true;
+                }
+            }
+            false
+        }
+        Combinator::Descendant => {
+            // Iterative DFS over element descendants to avoid deep recursion stack frames.
+            let mut stack: Vec<NodeId> = Vec::new();
+            for child in doc.children(current) {
+                if doc.element(child).is_some() {
+                    stack.push(child);
+                }
+            }
+            while let Some(desc) = stack.pop() {
+                if try_candidate(desc) {
+                    return true;
+                }
+                for child in doc.children(desc) {
+                    if doc.element(child).is_some() {
+                        stack.push(child);
+                    }
+                }
+            }
+            false
+        }
+        Combinator::NextSibling => next_sib(current).is_some_and(try_candidate),
+        Combinator::SubsequentSibling => {
+            let mut cursor = next_sib(current);
+            while let Some(sib) = cursor {
+                if try_candidate(sib) {
+                    return true;
+                }
+                cursor = next_sib(sib);
+            }
+            false
+        }
+    }
+}
+
 fn has_prev_elem_sibling(doc: &Document, node_id: NodeId, dom_index: Option<&DomIndex>) -> bool {
     dom_index.map_or_else(
         || prev_element_sibling(doc, node_id).is_some(),
@@ -651,19 +897,20 @@ fn matches_an_plus_b(a: i32, b: i32, index: i32) -> bool {
 /// # Errors
 /// Returns [`CssParseError`] if the selector list is empty or contains unsupported/malformed syntax.
 pub fn parse_selector_list(input: &mut Parser<'_, '_>) -> Result<Vec<Selector>, CssParseError> {
-    parse_selector_list_depth(input, 0)
+    parse_selector_list_depth(input, 0, false)
 }
 
 fn parse_selector_list_depth(
     input: &mut Parser<'_, '_>,
     depth: usize,
+    in_has: bool,
 ) -> Result<Vec<Selector>, CssParseError> {
     if depth >= MAX_SELECTOR_DEPTH {
         return Err(CssParseError);
     }
     let mut selectors = Vec::new();
     loop {
-        let selector = parse_complex_selector(input, depth)?;
+        let selector = parse_complex_selector(input, depth, in_has)?;
         selectors.push(selector);
 
         input.skip_whitespace();
@@ -681,11 +928,67 @@ fn parse_selector_list_depth(
     Ok(selectors)
 }
 
+/// Parses an unforgiving relative selector list for `:has(...)` (Selectors Level 4 §4.4).
+fn parse_relative_selector_list(
+    input: &mut Parser<'_, '_>,
+    depth: usize,
+) -> Result<Vec<RelativeSelector>, CssParseError> {
+    if depth >= MAX_SELECTOR_DEPTH {
+        return Err(CssParseError);
+    }
+    let mut list = Vec::new();
+    loop {
+        input.skip_whitespace();
+        let state = input.state();
+        let leading_combinator = match input.next_including_whitespace() {
+            Ok(Token::Delim('>')) => {
+                input.skip_whitespace();
+                Combinator::Child
+            }
+            Ok(Token::Delim('+')) => {
+                input.skip_whitespace();
+                Combinator::NextSibling
+            }
+            Ok(Token::Delim('~')) => {
+                input.skip_whitespace();
+                Combinator::SubsequentSibling
+            }
+            Ok(_) => {
+                input.reset(&state);
+                Combinator::Descendant
+            }
+            Err(_) => return Err(CssParseError),
+        };
+        let selector = parse_complex_selector(input, depth, true)?;
+        if selector.pseudo_element.is_some() {
+            return Err(CssParseError);
+        }
+        list.push(RelativeSelector {
+            leading_combinator,
+            selector,
+        });
+
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+        if input.expect_comma().is_err() {
+            return Err(CssParseError);
+        }
+    }
+
+    if list.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(list)
+}
+
 /// Parses a forgiving selector list for `:is()` and `:where()`, skipping invalid
 /// or pseudo-element-bearing entries while rejecting nesting beyond `MAX_SELECTOR_DEPTH`.
 fn parse_forgiving_selector_list(
     input: &mut Parser<'_, '_>,
     depth: usize,
+    in_has: bool,
 ) -> Result<Vec<Selector>, CssParseError> {
     if depth >= MAX_SELECTOR_DEPTH {
         return Err(CssParseError);
@@ -709,7 +1012,7 @@ fn parse_forgiving_selector_list(
         if !trimmed.is_empty() {
             let mut item_input = cssparser::ParserInput::new(trimmed);
             let mut item_parser = Parser::new(&mut item_input);
-            if let Ok(sel) = parse_complex_selector(&mut item_parser, depth) {
+            if let Ok(sel) = parse_complex_selector(&mut item_parser, depth, in_has) {
                 item_parser.skip_whitespace();
                 if item_parser.is_exhausted() && sel.pseudo_element.is_none() {
                     valid.push(sel);
@@ -723,12 +1026,13 @@ fn parse_forgiving_selector_list(
 fn parse_complex_selector(
     input: &mut Parser<'_, '_>,
     depth: usize,
+    in_has: bool,
 ) -> Result<Selector, CssParseError> {
     if depth >= MAX_SELECTOR_DEPTH {
         return Err(CssParseError);
     }
     input.skip_whitespace();
-    let (first, mut trailing_pseudo) = parse_compound_selector(input, depth)?;
+    let (first, mut trailing_pseudo) = parse_compound_selector(input, depth, in_has)?;
     let mut rest = Vec::new();
 
     loop {
@@ -775,7 +1079,7 @@ fn parse_complex_selector(
             return Err(CssParseError);
         }
 
-        let (next_compound, next_pseudo) = parse_compound_selector(input, depth)?;
+        let (next_compound, next_pseudo) = parse_compound_selector(input, depth, in_has)?;
         trailing_pseudo = next_pseudo;
         rest.push((combinator, next_compound));
     }
@@ -825,6 +1129,7 @@ fn parse_simple_pseudo_class(name: &str) -> Option<PseudoClass> {
 fn parse_compound_selector(
     input: &mut Parser<'_, '_>,
     depth: usize,
+    in_has: bool,
 ) -> Result<(CompoundSelector, Option<PseudoElement>), CssParseError> {
     let mut compound = CompoundSelector::default();
     let mut saw_universal = false;
@@ -879,21 +1184,50 @@ fn parse_compound_selector(
                         let name = nested.expect_ident()?.to_ascii_lowercase();
                         nested.skip_whitespace();
                         if nested.is_exhausted() {
-                            return Ok(AttrSelector { name, value: None });
+                            return Ok(AttrSelector {
+                                name,
+                                operator: AttrOperator::Presence,
+                                value: None,
+                                case_sensitivity: AttrCaseSensitivity::CaseSensitive,
+                            });
                         }
-                        nested.expect_delim('=')?;
+                        let operator = match nested.next()? {
+                            Token::Delim('=') => AttrOperator::Exact,
+                            Token::IncludeMatch => AttrOperator::Includes,
+                            Token::DashMatch => AttrOperator::DashMatch,
+                            Token::PrefixMatch => AttrOperator::Prefix,
+                            Token::SuffixMatch => AttrOperator::Suffix,
+                            Token::SubstringMatch => AttrOperator::Substring,
+                            _ => return Err(nested.new_custom_error(())),
+                        };
                         nested.skip_whitespace();
                         let value = match nested.next()? {
                             Token::QuotedString(s) | Token::Ident(s) => s.to_string(),
                             _ => return Err(nested.new_custom_error(())),
                         };
                         nested.skip_whitespace();
-                        if !nested.is_exhausted() {
-                            return Err(nested.new_custom_error(()));
-                        }
+                        let case_sensitivity = if nested.is_exhausted() {
+                            AttrCaseSensitivity::CaseSensitive
+                        } else {
+                            let flag = nested.expect_ident()?;
+                            let cs = if flag.eq_ignore_ascii_case("i") {
+                                AttrCaseSensitivity::AsciiCaseInsensitive
+                            } else if flag.eq_ignore_ascii_case("s") {
+                                AttrCaseSensitivity::CaseSensitive
+                            } else {
+                                return Err(nested.new_custom_error(()));
+                            };
+                            nested.skip_whitespace();
+                            if !nested.is_exhausted() {
+                                return Err(nested.new_custom_error(()));
+                            }
+                            cs
+                        };
                         Ok(AttrSelector {
                             name,
+                            operator,
                             value: Some(value),
+                            case_sensitivity,
                         })
                     })
                     .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
@@ -941,7 +1275,7 @@ fn parse_compound_selector(
                         "not" => {
                             let list = input
                                 .parse_nested_block(|nested| {
-                                    let sels = parse_selector_list_depth(nested, depth + 1)
+                                    let sels = parse_selector_list_depth(nested, depth + 1, in_has)
                                         .map_err(|_| nested.new_custom_error(()))?;
                                     if sels.iter().any(|s| s.pseudo_element.is_some()) {
                                         return Err(nested.new_custom_error(()));
@@ -954,7 +1288,7 @@ fn parse_compound_selector(
                         "is" | "where" => {
                             let list = input
                                 .parse_nested_block(|nested| {
-                                    parse_forgiving_selector_list(nested, depth + 1)
+                                    parse_forgiving_selector_list(nested, depth + 1, in_has)
                                         .map_err(|_| nested.new_custom_error(()))
                                 })
                                 .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
@@ -964,6 +1298,18 @@ fn parse_compound_selector(
                                 PseudoClass::Where(list)
                             };
                             compound.pseudos.push(pc);
+                        }
+                        "has" => {
+                            if in_has {
+                                return Err(CssParseError);
+                            }
+                            let list = input
+                                .parse_nested_block(|nested| {
+                                    parse_relative_selector_list(nested, depth + 1)
+                                        .map_err(|_| nested.new_custom_error(()))
+                                })
+                                .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+                            compound.pseudos.push(PseudoClass::Has(list));
                         }
                         _ => return Err(CssParseError),
                     }
@@ -1189,5 +1535,106 @@ mod tests {
         assert!(!matches_an_plus_b(2, i32::MIN, 1));
         assert!(matches_an_plus_b(i32::MIN, 1, 1));
         assert!(!matches_an_plus_b(1, i32::MAX, 1));
+    }
+
+    #[test]
+    fn matches_has_relational_pseudo_class_and_specificity() {
+        let html = r#"
+            <section id="sec">
+              <div id="c1" class="card"><header class="head">H</header><p class="body"><img src="a.png"></p></div>
+              <div id="c2" class="card"><p class="body">Text only</p></div>
+              <h2 id="h2a">Title A</h2>
+              <p id="pa" class="lead">Lead</p>
+              <span id="note" class="note">Note</span>
+              <h2 id="h2b">Title B</h2>
+              <div id="other">Other</div>
+            </section>
+        "#;
+        let doc = Document::parse_html(html).unwrap();
+        let idx = DomIndex::build(&doc);
+        let by_id = |id: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        };
+        let check = |sel_str: &str, node: NodeId, expected: bool| {
+            let sel = &parse(sel_str)[0];
+            assert_eq!(sel.matches(&doc, node), expected, "unindexed {sel_str}");
+            assert_eq!(
+                sel.matches_indexed(&doc, node, &idx),
+                expected,
+                "indexed {sel_str}"
+            );
+        };
+
+        // Descendant :has()
+        check(".card:has(img)", by_id("c1"), true);
+        check(".card:has(img)", by_id("c2"), false);
+        // Direct child :has(> ...)
+        check(".card:has(> .head)", by_id("c1"), true);
+        check(".card:has(> img)", by_id("c1"), false);
+        // Chained child + next-sibling inside :has()
+        check(".card:has(> .head + .body)", by_id("c1"), true);
+        check(".card:has(> .head + .body)", by_id("c2"), false);
+        // Next-sibling and subsequent-sibling :has(+ ...) / :has(~ ...)
+        check("h2:has(+ p.lead)", by_id("h2a"), true);
+        check("h2:has(+ p.lead)", by_id("h2b"), false);
+        check("h2:has(~ .note)", by_id("h2a"), true);
+        check("h2:has(~ .note)", by_id("h2b"), false);
+        // :not(:has(...))
+        check(".card:not(:has(img))", by_id("c1"), false);
+        check(".card:not(:has(img))", by_id("c2"), true);
+        // Specificity equals max of relative selector list
+        assert_eq!(
+            parse(".card:has(img, #hero)")[0].specificity,
+            Specificity(1, 1, 0)
+        );
+        // Nested :has() is rejected per Selectors Level 4
+        let mut nested_has = ParserInput::new("div:has(:has(p))");
+        assert!(parse_selector_list(&mut Parser::new(&mut nested_has)).is_err());
+        // Pseudo-elements inside :has() are rejected
+        let mut pe_has = ParserInput::new("div:has(::before)");
+        assert!(parse_selector_list(&mut Parser::new(&mut pe_has)).is_err());
+    }
+
+    #[test]
+    fn matches_all_attribute_selector_operators_and_case_flags() {
+        let html = r#"
+            <div>
+              <a id="a1" href="https://example.org/Report.PDF" lang="en-US" data-tags="alpha beta gamma" class="col-md-6 primary">A</a>
+              <a id="a2" href="http://local/doc.html" lang="en" data-tags="alpha-beta" class="row">B</a>
+            </div>
+        "#;
+        let doc = Document::parse_html(html).unwrap();
+        let by_id = |id: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        };
+        let a1 = by_id("a1");
+        let a2 = by_id("a2");
+
+        // Prefix ^=
+        assert!(parse(r#"a[href^="https://"]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[href^="https://"]"#)[0].matches(&doc, a2));
+        // Suffix $= with case-sensitive vs `i` flag
+        assert!(!parse(r#"a[href$=".pdf"]"#)[0].matches(&doc, a1));
+        assert!(parse(r#"a[href$=".pdf" i]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[href$=".pdf" s]"#)[0].matches(&doc, a1));
+        // Substring *=
+        assert!(parse(r#"a[class*="col-"]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[class*="col-"]"#)[0].matches(&doc, a2));
+        // Word list ~=
+        assert!(parse(r#"a[data-tags~="beta"]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[data-tags~="beta"]"#)[0].matches(&doc, a2));
+        // Dash match |=
+        assert!(parse(r#"a[lang|="en"]"#)[0].matches(&doc, a1));
+        assert!(parse(r#"a[lang|="en"]"#)[0].matches(&doc, a2));
+        assert!(parse(r#"a[lang|="EN" i]"#)[0].matches(&doc, a1));
+        // Empty substring/prefix/suffix/includes never match
+        assert!(!parse(r#"a[href^=""]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[href$=""]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[href*=""]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[data-tags~=""]"#)[0].matches(&doc, a1));
     }
 }

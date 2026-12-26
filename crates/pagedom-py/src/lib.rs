@@ -33,7 +33,7 @@ fn parse_pdf_standard(raw: Option<&str>) -> PyResult<PdfStandard> {
         None => Ok(PdfStandard::Standard),
         Some(s) => PdfStandard::parse(s).ok_or_else(|| {
             PyValueError::new_err(format!(
-                "unsupported pdf_standard {s:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', 'pdf/a-2a', 'pdf/a-3b', 'pdf/a-3a', 'pdf/a-4', 'pdf/a-4f', or 'pdf/a-4e'"
+                "unsupported pdf_standard {s:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', 'pdf/a-2a', 'pdf/a-3b', 'pdf/a-3a', 'pdf/a-2a+ua-1', 'pdf/a-3a+ua-1', 'pdf/a-4', 'pdf/a-4f', or 'pdf/a-4e'"
             ))
         }),
     }

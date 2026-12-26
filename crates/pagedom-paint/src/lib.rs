@@ -4,10 +4,11 @@
 //! commands, making page rendering trivially parallelizable in later phases.
 
 use pagedom_css::{
-    BackgroundClip, BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors,
-    BorderSide, BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii,
-    CounterStyle, Edges, GradientDirection, GradientStop, HorizontalSide, MixBlendMode, PageMarks,
-    PageSize, Pt, RadialShape, RadialSize, TextDecorationStyle, VerticalSide,
+    BackgroundClip, BackgroundOrigin, BackgroundPosition, BackgroundRepeat, BackgroundSize,
+    BorderCmykColors, BorderSide, BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color,
+    CornerRadii, CounterStyle, Edges, GradientDirection, GradientStop, HorizontalSide,
+    MixBlendMode, PageMarks, PageSize, Pt, RadialShape, RadialSize, TextDecorationStyle,
+    VerticalSide,
 };
 use pagedom_layout::{
     ArtifactKind, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
@@ -184,6 +185,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
     let mut commands = Vec::with_capacity(page.fragments.len());
     let mut cmyk_stack: Vec<(Option<CmykColor>, BorderCmykColors)> = Vec::new();
     let mut bg_clip_stack: Vec<(BackgroundClip, Edges)> = Vec::new();
+    let mut bg_origin_stack: Vec<(BackgroundOrigin, Edges)> = Vec::new();
 
     let prepress = page.prepress;
     let has_prepress = !prepress.is_empty();
@@ -287,9 +289,16 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                     }
 
                     // 3. `background-image` layers (CSS paints last-listed layer at the bottom).
+                    let bg_origin_rect = bg_origin_stack.last().copied().map_or(
+                        fragment.rect,
+                        |(origin, padding)| {
+                            compute_background_origin_rect(fragment.rect, *borders, padding, origin)
+                        },
+                    );
                     for layer in background_layers.iter().rev() {
                         emit_background_layer(
                             fragment.rect,
+                            bg_origin_rect,
                             *border_radius,
                             layer,
                             fragment.tag,
@@ -429,6 +438,12 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             FragmentKind::PopBgClip => {
                 bg_clip_stack.pop();
             }
+            FragmentKind::PushBgOrigin { origin, padding } => {
+                bg_origin_stack.push((*origin, *padding));
+            }
+            FragmentKind::PopBgOrigin => {
+                bg_origin_stack.pop();
+            }
             FragmentKind::PushOpacity(o) => commands.push(DrawCommand::PushOpacity(*o)),
             FragmentKind::PopOpacity => commands.push(DrawCommand::PopOpacity),
             FragmentKind::PushBlendMode(mode) => commands.push(DrawCommand::PushBlendMode(*mode)),
@@ -457,6 +472,34 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         bleed_box,
         commands,
         links,
+    }
+}
+
+/// Computes the positioning area rect for `background-origin: border-box | padding-box | content-box`.
+fn compute_background_origin_rect(
+    rect: Rect,
+    borders: Borders,
+    padding: Edges,
+    origin: BackgroundOrigin,
+) -> Rect {
+    let bw = borders.widths();
+    let (top, right, bottom, left) = match origin {
+        BackgroundOrigin::BorderBox => return rect,
+        BackgroundOrigin::PaddingBox => {
+            (bw.top.raw(), bw.right.raw(), bw.bottom.raw(), bw.left.raw())
+        }
+        BackgroundOrigin::ContentBox => (
+            bw.top.raw() + padding.top.raw(),
+            bw.right.raw() + padding.right.raw(),
+            bw.bottom.raw() + padding.bottom.raw(),
+            bw.left.raw() + padding.left.raw(),
+        ),
+    };
+    Rect {
+        x: Pt(rect.x.raw() + left),
+        y: Pt(rect.y.raw() + top),
+        width: Pt((rect.width.raw() - left - right).max(0.0)),
+        height: Pt((rect.height.raw() - top - bottom).max(0.0)),
     }
 }
 
@@ -1110,15 +1153,16 @@ fn emit_inset_shadows(
 
 #[allow(clippy::too_many_lines)]
 fn emit_background_layer(
-    rect: Rect,
+    paint_rect: Rect,
+    origin_rect: Rect,
     radii: CornerRadii,
     layer: &ResolvedBackgroundLayer,
     tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
-    let w = rect.width.raw();
-    let h = rect.height.raw();
-    if w <= 0.0 || h <= 0.0 {
+    let w = origin_rect.width.raw();
+    let h = origin_rect.height.raw();
+    if paint_rect.width.raw() <= 0.0 || paint_rect.height.raw() <= 0.0 || w <= 0.0 || h <= 0.0 {
         return;
     }
 
@@ -1148,8 +1192,8 @@ fn emit_background_layer(
             let ux = angle_rad.sin();
             let uy = -angle_rad.cos();
             let grad_len = (w * ux.abs() + h * uy.abs()).max(1e-3);
-            let cx = rect.x.raw() + w * 0.5;
-            let cy = rect.y.raw() + h * 0.5;
+            let cx = origin_rect.x.raw() + w * 0.5;
+            let cy = origin_rect.y.raw() + h * 0.5;
             let half = grad_len * 0.5;
             let x1 = cx - ux * half;
             let y1 = cy - uy * half;
@@ -1160,7 +1204,7 @@ fn emit_background_layer(
                 normalize_linear_stops(stops, grad_len, x1, y1, x2, y2, *repeating);
             if norm_stops.len() >= 2 {
                 out.push(DrawCommand::FillLinearGradient {
-                    rect,
+                    rect: paint_rect,
                     radii,
                     x1: Pt(gx1),
                     y1: Pt(gy1),
@@ -1179,14 +1223,14 @@ fn emit_background_layer(
             stops,
             repeating,
         } => {
-            let cx = rect.x.raw() + position.x.resolve(rect.width).raw();
-            let cy = rect.y.raw() + position.y.resolve(rect.height).raw();
-            let (rx, ry) = resolve_radial_radii(rect, cx, cy, *shape, *size);
+            let cx = origin_rect.x.raw() + position.x.resolve(origin_rect.width).raw();
+            let cy = origin_rect.y.raw() + position.y.resolve(origin_rect.height).raw();
+            let (rx, ry) = resolve_radial_radii(origin_rect, cx, cy, *shape, *size);
             let ref_len = rx.max(ry).max(1e-3);
             let norm_stops = normalize_stops(stops, ref_len);
             if norm_stops.len() >= 2 && rx > 0.0 && ry > 0.0 {
                 out.push(DrawCommand::FillRadialGradient {
-                    rect,
+                    rect: paint_rect,
                     radii,
                     cx: Pt(cx),
                     cy: Pt(cy),
@@ -1204,12 +1248,12 @@ fn emit_background_layer(
             stops,
             repeating,
         } => {
-            let cx = rect.x.raw() + position.x.resolve(rect.width).raw();
-            let cy = rect.y.raw() + position.y.resolve(rect.height).raw();
+            let cx = origin_rect.x.raw() + position.x.resolve(origin_rect.width).raw();
+            let cy = origin_rect.y.raw() + position.y.resolve(origin_rect.height).raw();
             let norm_stops = normalize_stops(stops, 100.0);
             if norm_stops.len() >= 2 {
                 out.push(DrawCommand::FillConicGradient {
-                    rect,
+                    rect: paint_rect,
                     radii,
                     cx: Pt(cx),
                     cy: Pt(cy),
@@ -1229,7 +1273,8 @@ fn emit_background_layer(
             repeat,
         } => {
             emit_background_image(
-                rect,
+                paint_rect,
+                origin_rect,
                 radii,
                 source,
                 *natural_width,
@@ -1425,7 +1470,8 @@ fn resolve_radial_radii(
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit_background_image(
-    rect: Rect,
+    paint_rect: Rect,
+    origin_rect: Rect,
     radii: CornerRadii,
     source: &ImageSource,
     natural_w: Pt,
@@ -1436,8 +1482,10 @@ fn emit_background_image(
     tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
-    let bw = rect.width.raw();
-    let bh = rect.height.raw();
+    let ow = origin_rect.width.raw();
+    let oh = origin_rect.height.raw();
+    let pw = paint_rect.width.raw();
+    let ph = paint_rect.height.raw();
     let nw = natural_w.raw().max(1.0);
     let nh = natural_h.raw().max(1.0);
     let ratio = nw / nh;
@@ -1445,24 +1493,24 @@ fn emit_background_image(
     let (tile_w, tile_h) = match size {
         BackgroundSize::Auto => (nw, nh),
         BackgroundSize::Cover => {
-            let s = (bw / nw).max(bh / nh);
+            let s = (ow / nw).max(oh / nh);
             (nw * s, nh * s)
         }
         BackgroundSize::Contain => {
-            let s = (bw / nw).min(bh / nh);
+            let s = (ow / nw).min(oh / nh);
             (nw * s, nh * s)
         }
         BackgroundSize::Explicit(w_opt, h_opt) => match (w_opt, h_opt) {
             (Some(w_lp), Some(h_lp)) => (
-                w_lp.resolve(rect.width).raw().max(1.0),
-                h_lp.resolve(rect.height).raw().max(1.0),
+                w_lp.resolve(origin_rect.width).raw().max(1.0),
+                h_lp.resolve(origin_rect.height).raw().max(1.0),
             ),
             (Some(w_lp), None) => {
-                let tw = w_lp.resolve(rect.width).raw().max(1.0);
+                let tw = w_lp.resolve(origin_rect.width).raw().max(1.0);
                 (tw, (tw / ratio).max(1.0))
             }
             (None, Some(h_lp)) => {
-                let th = h_lp.resolve(rect.height).raw().max(1.0);
+                let th = h_lp.resolve(origin_rect.height).raw().max(1.0);
                 ((th * ratio).max(1.0), th)
             }
             (None, None) => (nw, nh),
@@ -1473,15 +1521,15 @@ fn emit_background_image(
         return;
     }
 
-    // CSS `background-position` percentage aligns `p%` of image to `p%` of container.
-    let anchor_x = rect.x.raw()
+    // CSS `background-position` percentage aligns `p%` of image to `p%` of the origin box.
+    let anchor_x = origin_rect.x.raw()
         + match position.x {
-            pagedom_css::LengthOrPercent::Percent(p) => (bw - tile_w) * (p / 100.0),
+            pagedom_css::LengthOrPercent::Percent(p) => (ow - tile_w) * (p / 100.0),
             pagedom_css::LengthOrPercent::Length(pt) => pt.raw(),
         };
-    let anchor_y = rect.y.raw()
+    let anchor_y = origin_rect.y.raw()
         + match position.y {
-            pagedom_css::LengthOrPercent::Percent(p) => (bh - tile_h) * (p / 100.0),
+            pagedom_css::LengthOrPercent::Percent(p) => (oh - tile_h) * (p / 100.0),
             pagedom_css::LengthOrPercent::Length(pt) => pt.raw(),
         };
 
@@ -1490,7 +1538,7 @@ fn emit_background_image(
 
     let start_x = if repeat_x {
         let mut x = anchor_x;
-        while x > rect.x.raw() {
+        while x > paint_rect.x.raw() {
             x -= tile_w;
         }
         x
@@ -1499,7 +1547,7 @@ fn emit_background_image(
     };
     let start_y = if repeat_y {
         let mut y = anchor_y;
-        while y > rect.y.raw() {
+        while y > paint_rect.y.raw() {
             y -= tile_h;
         }
         y
@@ -1507,10 +1555,13 @@ fn emit_background_image(
         anchor_y
     };
 
-    let end_x = rect.x.raw() + bw;
-    let end_y = rect.y.raw() + bh;
+    let end_x = paint_rect.x.raw() + pw;
+    let end_y = paint_rect.y.raw() + ph;
 
-    out.push(DrawCommand::PushClip { rect, radii });
+    out.push(DrawCommand::PushClip {
+        rect: paint_rect,
+        radii,
+    });
 
     let mut y = start_y;
     let mut rows = 0_usize;

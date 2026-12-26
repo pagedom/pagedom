@@ -5,6 +5,30 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Selectors Level 4 (`:has()`, Full Attribute Operators & `@supports selector()`) (`pagedom-css`):**
+  - Implemented `:has(<relative-selector-list>)` supporting implicit descendant, child (`>`), next-sibling (`+`), subsequent-sibling (`~`), and chained relative selectors with exact W3C specificity, `DomIndex`-accelerated traversal, visited-state cycle guards, and nested-`:has()` / pseudo-element rejection.
+  - Added all Selectors Level 4 attribute operators (`=`, `~=`, `|=`, `^=`, `$=`, `*=`) with `i` / `s` case-sensitivity modifiers and `@supports selector(<selector>)` evaluation.
+- **CSS Container Queries (`@container`, `container-type`, `container-name`, `container`) (`pagedom-css`, `pagedom-layout`):**
+  - Added `container-type: normal | inline-size | size`, `container-name`, `container` shorthand, and `@container [<name>] (<condition>)` (top-level and nested inside selectors/layers) supporting `width`, `inline-size`, `height`, `block-size`, `min-*`/`max-*`, `aspect-ratio`, `orientation`, range syntax (`>=`, `<=`, `>`, `<`, `=`, double-bounded `200pt <= width <= 400pt`), and `and`/`or`/`not`.
+  - Wired zero-overhead-when-unused layout-integrated container measurement into `pagedom-layout` (resolving containers inside CSS Grid, Flexbox, tables, and blocks with up to 4 fixed-point convergence passes for nested containers).
+- **CSS Grid `grid-template-areas` / `grid-area` & Full Logical Properties Level 1 (`pagedom-css`, `pagedom-layout`):**
+  - Added `grid-template-areas` (including `.`/`...` null cells and CSS Grid L1 §7.3 rectangular validation) and `grid-area` (named areas and 1–4 `/`-separated line shorthands) wired into `taffy` grid placement.
+  - Added direction-aware logical dimensions (`inline-size`, `block-size`, `min/max-inline-size`, `min/max-block-size`), `margin-inline`/`margin-block`, `padding-inline`/`padding-block`, `inset-inline`/`inset-block` (and `-start`/`-end`), `border-inline`/`border-block` (shorthands + `-width`/`-style`/`-color` longhands), and logical corner radii (`border-start-start-radius`..`border-end-end-radius`).
+- **Inline `<svg>` CSS Integration & Offline Asset Loading (`pagedom-css`, `pagedom-layout`):**
+  - Propagated computed CSS `color` (`currentColor`), `font-size`, `font-family`, and `var(--*)` custom properties into inline `<svg>` attributes, inline `style="..."`, and embedded `<style>` blocks, and added CSS `fill`, `stroke`, `stroke-width`, `fill-opacity`, and `stroke-opacity` cascading onto SVG elements.
+  - Resolved inline `<svg><image href="...">` / `xlink:href="..."` assets through `ResourceLoader` / `base_dir` into safe embedded `data:` URIs while blocking remote URLs with `BlockedRemoteResource` diagnostics.
+- **Visual & Table Polish (`empty-cells`, `line-clamp`, `background-origin`) (`pagedom-css`, `pagedom-layout`, `pagedom-paint`):**
+  - Added inherited `empty-cells: show | hide` for `border-collapse: separate` tables, `line-clamp` / `-webkit-line-clamp` (plus `display: -webkit-box` block fallback) with automatic trailing ellipsis, and `background-origin: border-box | padding-box | content-box` positioning gradients and background images independently of `background-clip`.
+- **End-to-End Integration & Determinism Suite (`crates/pagedom/tests/v07_features.rs`):**
+  - Added 6 end-to-end tests covering `:has()` / attribute operators / `@supports selector()`, Grid + nested `@container` queries, `grid-template-areas` + LTR/RTL logical properties, inline `<svg>` CSS & virtual `<image>` loading, `empty-cells: hide` / `-webkit-line-clamp: 2` / `background-origin: content-box`, and a combined Tailwind-style dashboard rendered deterministically under `PDF/UA-1` and `PDF/A-3a+UA-1`.
+
+### Fixed
+- **Flex/Grid Nested Bookmarks & Anchors (`pagedom-layout`):** Recorded `<h1>`–`<h6>` PDF `/Outlines` bookmarks and `#id` anchors inside unsplit Flex/Grid containers and bands so Grid/Flex headers satisfy strict `PDF/UA-1` outline validation.
+- **Python `pdf_standard` Error Message (`pagedom-py`):** Listed `pdf/a-2a+ua-1` and `pdf/a-3a+ua-1` in `parse_pdf_standard`'s invalid-value error message.
+
 ## [0.6.0] - 2026-12-26
 
 ### Added

@@ -7,6 +7,7 @@
 pub mod calc;
 pub mod cascade;
 mod color4;
+pub mod container;
 pub mod counter_style;
 pub mod modern;
 pub mod parser;
@@ -24,6 +25,10 @@ fn default_font_family() -> Arc<[String]> {
 
 pub use calc::CalcExpr;
 pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
+pub use container::{
+    ContainerAxis, ContainerCondition, ContainerFeature, ContainerOrientation,
+    ContainerQueryClause, ContainerType,
+};
 pub use counter_style::{
     CounterNegative, CounterPad, CounterRange, CounterStyleRegistry, CounterStyleRule,
     CounterSystem, format_predefined, is_predefined_counter_style,
@@ -49,10 +54,10 @@ pub use values::{
     RawGridTrackSize, SizeLength,
 };
 pub use visual::{
-    BackgroundClip, BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize,
-    BoxShadow, GradientDirection, GradientStop, HorizontalSide, LengthOrPercent, ListStyleImage,
-    ListStylePosition, ListStyleShorthand, ListStyleType, Overflow, OverflowWrap, RadialShape,
-    RadialSize, RawBackgroundImage, RawBackgroundPosition, RawBackgroundShorthand,
+    BackgroundClip, BackgroundImage, BackgroundOrigin, BackgroundPosition, BackgroundRepeat,
+    BackgroundSize, BoxShadow, GradientDirection, GradientStop, HorizontalSide, LengthOrPercent,
+    ListStyleImage, ListStylePosition, ListStyleShorthand, ListStyleType, Overflow, OverflowWrap,
+    RadialShape, RadialSize, RawBackgroundImage, RawBackgroundPosition, RawBackgroundShorthand,
     RawBackgroundSize, RawBoxShadow, RawGradientStop, RawRadialSize, RawTextDecoration,
     RawTextDecorationThickness, RawTransformOp, RawTransformOrigin, TextDecoration,
     TextDecorationLine, TextDecorationStyle, TextDecorationThickness, TextIndent, TransformOp,
@@ -356,6 +361,59 @@ pub enum GridLinePlacement {
     Span(u16),
 }
 
+/// One named rectangular area parsed from `grid-template-areas` (1-based grid line indices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridTemplateArea {
+    pub name: String,
+    pub row_start: u16,
+    pub row_end: u16,
+    pub column_start: u16,
+    pub column_end: u16,
+}
+
+/// Parsed CSS `grid-template-areas` matrix with explicit row/column dimensions and named areas.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GridTemplateAreas {
+    pub num_rows: u16,
+    pub num_columns: u16,
+    pub areas: Vec<GridTemplateArea>,
+}
+
+/// Resolved SVG `fill` or `stroke` paint value from CSS stylesheets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SvgPaint {
+    /// `none`
+    None,
+    /// `currentColor`
+    CurrentColor,
+    /// Solid sRGB color
+    Color(Color),
+    /// Paint server reference (`url(#grad)`)
+    Url(String),
+}
+
+/// Bitmask flags indicating which SVG-relevant properties were declared directly on this element
+/// (as opposed to inherited from an ancestor).
+pub const SVG_PROP_COLOR: u8 = 1 << 0;
+pub const SVG_PROP_FILL: u8 = 1 << 1;
+pub const SVG_PROP_STROKE: u8 = 1 << 2;
+pub const SVG_PROP_STROKE_WIDTH: u8 = 1 << 3;
+pub const SVG_PROP_FILL_OPACITY: u8 = 1 << 4;
+pub const SVG_PROP_STROKE_OPACITY: u8 = 1 << 5;
+pub const SVG_PROP_FONT_SIZE: u8 = 1 << 6;
+
+/// CSS `grid-area` value: either a named area identifier or explicit line placements.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GridAreaValue {
+    Named(String),
+    Lines {
+        row_start: GridLinePlacement,
+        column_start: GridLinePlacement,
+        row_end: GridLinePlacement,
+        column_end: GridLinePlacement,
+    },
+}
+
 /// CSS `object-fit` property for replaced elements (`<img>`, `<svg>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ObjectFit {
@@ -401,6 +459,14 @@ pub enum CaptionSide {
     #[default]
     Top,
     Bottom,
+}
+
+/// CSS `empty-cells` property for `border-collapse: separate` table cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmptyCells {
+    #[default]
+    Show,
+    Hide,
 }
 
 /// CSS `text-transform` keyword.
@@ -1276,6 +1342,20 @@ pub struct ComputedStyle {
     pub text_align_last: TextAlignLast,
     pub text_underline_offset: TextUnderlineOffset,
     pub tab_size: TabSize,
+    // v0.7.0 container query, grid area & SVG styling fields:
+    pub container_type: ContainerType,
+    pub container_name: Vec<String>,
+    pub grid_template_areas: GridTemplateAreas,
+    pub grid_area: Option<String>,
+    pub svg_fill: Option<SvgPaint>,
+    pub svg_stroke: Option<SvgPaint>,
+    pub svg_stroke_width: Option<Pt>,
+    pub svg_fill_opacity: Option<f32>,
+    pub svg_stroke_opacity: Option<f32>,
+    pub svg_direct_props: u8,
+    pub empty_cells: EmptyCells,
+    pub line_clamp: Option<u32>,
+    pub background_origin: BackgroundOrigin,
 }
 
 impl Default for ComputedStyle {
@@ -1409,6 +1489,19 @@ impl Default for ComputedStyle {
             text_align_last: TextAlignLast::Auto,
             text_underline_offset: TextUnderlineOffset::Auto,
             tab_size: TabSize::default(),
+            container_type: ContainerType::Normal,
+            container_name: Vec::new(),
+            grid_template_areas: GridTemplateAreas::default(),
+            grid_area: None,
+            svg_fill: None,
+            svg_stroke: None,
+            svg_stroke_width: None,
+            svg_fill_opacity: None,
+            svg_stroke_opacity: None,
+            svg_direct_props: 0,
+            empty_cells: EmptyCells::Show,
+            line_clamp: None,
+            background_origin: BackgroundOrigin::PaddingBox,
         }
     }
 }

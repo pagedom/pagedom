@@ -95,7 +95,10 @@ pub(crate) fn build_img_node(
     })
 }
 
-/// Builds a [`ReplacedNode`] from an inline `<svg>` element.
+/// Builds a [`ReplacedNode`] from an inline `<svg>` element, propagating computed CSS
+/// `color` (`currentColor`), `font-family`, `font-size`, `var(--*)` custom properties,
+/// stylesheet SVG `fill`/`stroke`/`stroke-width`/`fill-opacity`/`stroke-opacity`, and
+/// resolving external/virtual `<image href="...">` assets through `assets`.
 pub(crate) fn build_svg_node(
     doc: &Document,
     style_tree: &StyleTree,
@@ -106,8 +109,7 @@ pub(crate) fn build_svg_node(
 ) -> Option<ReplacedNode> {
     let el = doc.element(svg_id)?;
     let style = style_tree.get(svg_id).clone();
-    let default_family = style.font_family.join(", ");
-    let xml = doc.serialize_svg(svg_id, Some(&default_family));
+    let xml = serialize_styled_svg(doc, style_tree, svg_id, assets);
 
     let attr_width = el.attr("width").and_then(parse_svg_length_pt);
     let attr_height = el.attr("height").and_then(parse_svg_length_pt);
@@ -142,6 +144,283 @@ pub(crate) fn build_svg_node(
         attr_width,
         attr_height,
     })
+}
+
+fn format_svg_hex_color(c: pagedom_css::Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+fn format_svg_paint(paint: &pagedom_css::SvgPaint) -> (String, Option<f32>) {
+    match paint {
+        pagedom_css::SvgPaint::None => (String::from("none"), None),
+        pagedom_css::SvgPaint::CurrentColor => (String::from("currentColor"), None),
+        pagedom_css::SvgPaint::Url(u) => (format!("url({u})"), None),
+        pagedom_css::SvgPaint::Color(c) => {
+            let alpha = (c.a < 255).then_some(f32::from(c.a) / 255.0);
+            (format_svg_hex_color(*c), alpha)
+        }
+    }
+}
+
+fn encode_image_source_as_data_uri(source: &ImageSource) -> String {
+    let (mime, bytes): (&str, &[u8]) = match source {
+        ImageSource::Png(b) => ("image/png", b.as_slice()),
+        ImageSource::Jpeg(b) => ("image/jpeg", b.as_slice()),
+        ImageSource::Webp(b) => ("image/webp", b.as_slice()),
+        ImageSource::Svg(b) => ("image/svg+xml", b.as_slice()),
+    };
+    let encoded = STANDARD.encode(bytes);
+    format!("data:{mime};base64,{encoded}")
+}
+
+fn svg_subtree_uses_xlink(doc: &Document, root_id: NodeId) -> bool {
+    doc.descendants(root_id).any(|nid| {
+        doc.element(nid).is_some_and(|el| {
+            el.attrs
+                .iter()
+                .any(|a| a.name.to_ascii_lowercase().starts_with("xlink:"))
+        })
+    })
+}
+
+/// Serializes an inline `<svg>` DOM subtree into standalone XML with CSS `color` (`currentColor`),
+/// `font-family`, `font-size`, `var(--*)`, stylesheet `fill`/`stroke` properties, and safe
+/// offline `<image href="...">` resolution applied.
+fn serialize_styled_svg(
+    doc: &Document,
+    style_tree: &StyleTree,
+    svg_id: NodeId,
+    assets: AssetContext<'_>,
+) -> String {
+    let needs_xlink = svg_subtree_uses_xlink(doc, svg_id);
+    let mut out = String::new();
+    write_styled_svg_node(doc, style_tree, svg_id, true, needs_xlink, assets, &mut out);
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+fn write_styled_svg_node(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    is_svg_root: bool,
+    needs_xlink: bool,
+    assets: AssetContext<'_>,
+    out: &mut String,
+) {
+    use std::fmt::Write as _;
+
+    match &doc.get(node_id).data {
+        pagedom_dom::NodeData::Element(el) => {
+            let node_style = style_tree.get(node_id);
+            let is_svg_image = el.tag.eq_ignore_ascii_case("image");
+            let is_style_tag = el.tag.eq_ignore_ascii_case("style");
+
+            out.push('<');
+            out.push_str(&el.tag);
+
+            let mut has_xmlns = false;
+            let mut has_xmlns_xlink = false;
+            let mut has_font_family = false;
+            let mut has_font_size = false;
+            let mut has_color = false;
+            let mut existing_inline_style: Option<String> = None;
+
+            for attr in &el.attrs {
+                let lower = attr.name.to_ascii_lowercase();
+                if lower == "xmlns" {
+                    has_xmlns = true;
+                } else if lower == "xmlns:xlink" {
+                    has_xmlns_xlink = true;
+                } else if lower == "font-family" {
+                    has_font_family = true;
+                } else if lower == "font-size" {
+                    has_font_size = true;
+                } else if lower == "color" {
+                    has_color = true;
+                }
+
+                let expanded = style_tree.substitute_vars_for(node_id, &attr.value);
+
+                // Merge inline `style="..."` with any CSS-cascaded SVG declarations below.
+                if lower == "style" {
+                    existing_inline_style = Some(expanded);
+                    continue;
+                }
+
+                // Resolve `<image href="...">` / `<image xlink:href="...">` through AssetContext.
+                if is_svg_image && (lower == "href" || lower == "xlink:href") {
+                    let trimmed = expanded.trim();
+                    let resolved_href = if trimmed.starts_with("data:") || trimmed.starts_with('#')
+                    {
+                        Some(expanded)
+                    } else if trimmed.is_empty() {
+                        None
+                    } else {
+                        load_image_src(trimmed, assets)
+                            .map(|(src, _, _)| encode_image_source_as_data_uri(&src))
+                    };
+                    if let Some(href_val) = resolved_href {
+                        out.push(' ');
+                        out.push_str(&attr.name);
+                        out.push_str("=\"");
+                        push_svg_xml_attr_escaped(&href_val, out);
+                        out.push('"');
+                    }
+                    continue;
+                }
+
+                out.push(' ');
+                out.push_str(&attr.name);
+                out.push_str("=\"");
+                push_svg_xml_attr_escaped(&expanded, out);
+                out.push('"');
+            }
+
+            if is_svg_root && !has_xmlns {
+                out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+            }
+            if is_svg_root && needs_xlink && !has_xmlns_xlink {
+                out.push_str(" xmlns:xlink=\"http://www.w3.org/1999/xlink\"");
+            }
+            if is_svg_root && !has_font_family {
+                let family = node_style.font_family.join(", ");
+                if !family.is_empty() {
+                    out.push_str(" font-family=\"");
+                    push_svg_xml_attr_escaped(&family, out);
+                    out.push('"');
+                }
+            }
+            if is_svg_root && !has_font_size && node_style.font_size.raw() > 0.0 {
+                let _ = write!(out, " font-size=\"{}pt\"", node_style.font_size.raw());
+            }
+            if is_svg_root && !has_color {
+                let hex = format_svg_hex_color(node_style.color);
+                let _ = write!(out, " color=\"{hex}\"");
+            }
+
+            // Build CSS-cascaded SVG style overrides (which take precedence over XML presentation
+            // attributes in SVG/CSS Cascade, while inline `style="..."` takes precedence over rules).
+            let mut css_style_prefix = String::new();
+            let direct = node_style.svg_direct_props;
+            if direct & pagedom_css::SVG_PROP_COLOR != 0 {
+                let _ = write!(
+                    css_style_prefix,
+                    "color:{};",
+                    format_svg_hex_color(node_style.color)
+                );
+            }
+            if !is_svg_root && direct & pagedom_css::SVG_PROP_FONT_SIZE != 0 {
+                let _ = write!(
+                    css_style_prefix,
+                    "font-size:{}pt;",
+                    node_style.font_size.raw()
+                );
+            }
+            if direct & pagedom_css::SVG_PROP_FILL != 0
+                && let Some(paint) = &node_style.svg_fill
+            {
+                let (val, alpha) = format_svg_paint(paint);
+                let _ = write!(css_style_prefix, "fill:{val};");
+                if let Some(a) = alpha
+                    && direct & pagedom_css::SVG_PROP_FILL_OPACITY == 0
+                {
+                    let _ = write!(css_style_prefix, "fill-opacity:{a:.4};");
+                }
+            }
+            if direct & pagedom_css::SVG_PROP_STROKE != 0
+                && let Some(paint) = &node_style.svg_stroke
+            {
+                let (val, alpha) = format_svg_paint(paint);
+                let _ = write!(css_style_prefix, "stroke:{val};");
+                if let Some(a) = alpha
+                    && direct & pagedom_css::SVG_PROP_STROKE_OPACITY == 0
+                {
+                    let _ = write!(css_style_prefix, "stroke-opacity:{a:.4};");
+                }
+            }
+            if direct & pagedom_css::SVG_PROP_STROKE_WIDTH != 0
+                && let Some(sw) = node_style.svg_stroke_width
+            {
+                let px = sw.raw() * (96.0 / 72.0);
+                let _ = write!(css_style_prefix, "stroke-width:{px:.4}px;");
+            }
+            if direct & pagedom_css::SVG_PROP_FILL_OPACITY != 0
+                && let Some(op) = node_style.svg_fill_opacity
+            {
+                let _ = write!(css_style_prefix, "fill-opacity:{op:.4};");
+            }
+            if direct & pagedom_css::SVG_PROP_STROKE_OPACITY != 0
+                && let Some(op) = node_style.svg_stroke_opacity
+            {
+                let _ = write!(css_style_prefix, "stroke-opacity:{op:.4};");
+            }
+
+            if !css_style_prefix.is_empty() || existing_inline_style.is_some() {
+                out.push_str(" style=\"");
+                if let Some(inline_s) = existing_inline_style {
+                    let trimmed = inline_s.trim();
+                    push_svg_xml_attr_escaped(trimmed, out);
+                    if !trimmed.is_empty()
+                        && !trimmed.ends_with(';')
+                        && !css_style_prefix.is_empty()
+                    {
+                        out.push(';');
+                    }
+                }
+                if !css_style_prefix.is_empty() {
+                    push_svg_xml_attr_escaped(&css_style_prefix, out);
+                }
+                out.push('"');
+            }
+
+            if doc.get(node_id).first_child.is_none() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                for child_id in doc.children(node_id) {
+                    if is_style_tag
+                        && let pagedom_dom::NodeData::Text(text) = &doc.get(child_id).data
+                    {
+                        let expanded = style_tree.substitute_vars_for(node_id, text);
+                        push_svg_xml_text_escaped(&expanded, out);
+                        continue;
+                    }
+                    write_styled_svg_node(doc, style_tree, child_id, false, false, assets, out);
+                }
+                out.push_str("</");
+                out.push_str(&el.tag);
+                out.push('>');
+            }
+        }
+        pagedom_dom::NodeData::Text(text) => {
+            push_svg_xml_text_escaped(text, out);
+        }
+        _ => {}
+    }
+}
+
+fn push_svg_xml_text_escaped(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_svg_xml_attr_escaped(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 /// Resolves a `style`'s `background-image` layers (gradients + `url(...)` images) into
