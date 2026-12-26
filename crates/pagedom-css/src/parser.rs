@@ -8,6 +8,7 @@ use cssparser::{
     StyleSheetParser, Token, parse_important,
 };
 
+use crate::CssParseError;
 use crate::container::{
     ContainerQueryClause, ContainerType, parse_container_name, parse_container_prelude,
     parse_container_shorthand, parse_container_type,
@@ -97,6 +98,7 @@ pub struct Stylesheet {
     pub page_rules: Vec<PageRule>,
     pub font_faces: Vec<FontFaceRule>,
     pub counter_styles: Vec<crate::CounterStyleRule>,
+    pub properties: Vec<crate::PropertyRule>,
     pub layers: Vec<String>,
     next_anon_layer: usize,
 }
@@ -435,6 +437,18 @@ pub enum Property {
     EmptyCells(crate::EmptyCells),
     LineClamp(Option<u32>),
     BackgroundOrigin(BackgroundOrigin),
+    // v0.8.0 properties:
+    ColorScheme(crate::ColorScheme),
+    Translate(Option<(Length, Length)>),
+    Scale(Option<(f32, f32)>),
+    Rotate(Option<f32>),
+    Filter(Vec<crate::RawFilterOp>),
+    PlaceItems(AlignItems, JustifyItems),
+    PlaceContent(AlignContent, JustifyContent),
+    PlaceSelf(AlignSelf, JustifySelf),
+    TextWrap(crate::TextWrapMode, crate::TextWrapStyle),
+    TextWrapMode(crate::TextWrapMode),
+    TextWrapStyle(crate::TextWrapStyle),
     /// A CSS custom property declaration (`--name: <raw value>`).
     Custom {
         name: String,
@@ -692,11 +706,15 @@ fn parse_top_level_rules(
             TopLevelRule::CounterStyle(cs) => {
                 sheet.counter_styles.push(cs);
             }
+            TopLevelRule::Property(prop) => {
+                sheet.properties.push(prop);
+            }
             TopLevelRule::NestedSheet(nested) => {
                 sheet.rules.extend(nested.rules);
                 sheet.page_rules.extend(nested.page_rules);
                 sheet.font_faces.extend(nested.font_faces);
                 sheet.counter_styles.extend(nested.counter_styles);
+                sheet.properties.extend(nested.properties);
             }
         }
     }
@@ -708,6 +726,7 @@ enum TopLevelRule {
     Page(PageRule),
     FontFace(FontFaceRule),
     CounterStyle(crate::CounterStyleRule),
+    Property(crate::PropertyRule),
     NestedSheet(Stylesheet),
 }
 
@@ -715,6 +734,7 @@ enum AtRulePrelude {
     Page(Vec<PageSelector>),
     FontFace,
     CounterStyle(String),
+    Property(String),
     Media { matches_print: bool },
     Supports { matches: bool },
     Container(ContainerQueryClause),
@@ -792,6 +812,16 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                 return Err(input.new_custom_error(()));
             }
             Ok(AtRulePrelude::CounterStyle(cs_name.to_string()))
+        } else if name.eq_ignore_ascii_case("property") {
+            let prop_name = input.expect_ident_cloned()?;
+            if !prop_name.starts_with("--") || prop_name.len() <= 2 {
+                return Err(input.new_custom_error(()));
+            }
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(input.new_custom_error(()));
+            }
+            Ok(AtRulePrelude::Property(prop_name.to_string()))
         } else if name.eq_ignore_ascii_case("media") {
             let matches_print = parse_media_matches_print(input);
             Ok(AtRulePrelude::Media { matches_print })
@@ -925,6 +955,13 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                 let cs = crate::counter_style::parse_counter_style_block(cs_name, layer, input);
                 Ok(TopLevelRule::CounterStyle(cs))
             }
+            AtRulePrelude::Property(prop_name) => {
+                if let Some(prop) = crate::property::parse_property_block(prop_name, input) {
+                    Ok(TopLevelRule::Property(prop))
+                } else {
+                    Ok(TopLevelRule::Empty)
+                }
+            }
             AtRulePrelude::Media { matches_print } => {
                 let mut nested = Stylesheet::default();
                 if matches_print {
@@ -940,6 +977,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     nested.page_rules = tmp.page_rules;
                     nested.font_faces = tmp.font_faces;
                     nested.counter_styles = tmp.counter_styles;
+                    nested.properties = tmp.properties;
                 }
                 Ok(TopLevelRule::NestedSheet(nested))
             }
@@ -958,6 +996,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     nested.page_rules = tmp.page_rules;
                     nested.font_faces = tmp.font_faces;
                     nested.counter_styles = tmp.counter_styles;
+                    nested.properties = tmp.properties;
                 }
                 Ok(TopLevelRule::NestedSheet(nested))
             }
@@ -978,6 +1017,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     page_rules: Vec::new(),
                     font_faces: Vec::new(),
                     counter_styles: Vec::new(),
+                    properties: Vec::new(),
                     layers: Vec::new(),
                     next_anon_layer: 0,
                 }))
@@ -997,6 +1037,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     page_rules: tmp.page_rules,
                     font_faces: tmp.font_faces,
                     counter_styles: tmp.counter_styles,
+                    properties: tmp.properties,
                     layers: Vec::new(),
                     next_anon_layer: 0,
                 }))
@@ -1017,6 +1058,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     page_rules: tmp.page_rules,
                     font_faces: tmp.font_faces,
                     counter_styles: tmp.counter_styles,
+                    properties: tmp.properties,
                     layers: Vec::new(),
                     next_anon_layer: 0,
                 }))
@@ -2073,6 +2115,17 @@ pub(crate) fn parse_property(
         "background-repeat" => parse_background_repeat(input).map(Property::BackgroundRepeat),
         "background-clip" => parse_background_clip(input).map(Property::BackgroundClip),
         "background-origin" => parse_background_origin(input).map(Property::BackgroundOrigin),
+        "color-scheme" => parse_color_scheme(input).map(Property::ColorScheme),
+        "translate" => crate::visual::parse_translate(input).map(Property::Translate),
+        "scale" => crate::visual::parse_scale(input).map(Property::Scale),
+        "rotate" => crate::visual::parse_rotate(input).map(Property::Rotate),
+        "filter" => crate::modern::parse_filter(input).map(Property::Filter),
+        "place-items" => parse_place_items(input).map(|(a, j)| Property::PlaceItems(a, j)),
+        "place-content" => parse_place_content(input).map(|(a, j)| Property::PlaceContent(a, j)),
+        "place-self" => parse_place_self(input).map(|(a, j)| Property::PlaceSelf(a, j)),
+        "text-wrap" => parse_text_wrap(input).map(|(m, s)| Property::TextWrap(m, s)),
+        "text-wrap-mode" => parse_text_wrap_mode(input).map(Property::TextWrapMode),
+        "text-wrap-style" => parse_text_wrap_style(input).map(Property::TextWrapStyle),
         "box-shadow" => parse_box_shadow(input).map(Property::BoxShadow),
         "opacity" => parse_opacity(input).map(Property::Opacity),
         "visibility" => parse_visibility(input).map(Property::Visibility),
@@ -2321,10 +2374,261 @@ pub(crate) fn parse_property(
 
 /// Returns `true` if `lower_name` is a CSS property supported by Pagedom (used for `@supports (prop: var(--x))`).
 #[allow(clippy::too_many_lines)]
+fn parse_color_scheme(input: &mut Parser<'_, '_>) -> Result<crate::ColorScheme, CssParseError> {
+    let mut has_light = false;
+    let mut has_dark = false;
+    let mut first_pref: Option<crate::ColorScheme> = None;
+    let mut is_normal = false;
+    let mut saw_only = false;
+    let mut count = 0_usize;
+
+    while let Ok(tok) = input.next() {
+        let Token::Ident(ident) = tok else {
+            return Err(CssParseError);
+        };
+        count += 1;
+        if ident.eq_ignore_ascii_case("normal") {
+            if count > 1 || saw_only {
+                return Err(CssParseError);
+            }
+            is_normal = true;
+        } else if ident.eq_ignore_ascii_case("only") {
+            if saw_only
+                || (count > 1 && !has_light && !has_dark)
+                || (has_light || has_dark) && !input.is_exhausted()
+            {
+                return Err(CssParseError);
+            }
+            saw_only = true;
+        } else if ident.eq_ignore_ascii_case("light") {
+            if saw_only && has_light {
+                return Err(CssParseError);
+            }
+            has_light = true;
+            if first_pref.is_none() {
+                first_pref = Some(crate::ColorScheme::Light);
+            }
+        } else if ident.eq_ignore_ascii_case("dark") {
+            if saw_only && has_dark {
+                return Err(CssParseError);
+            }
+            has_dark = true;
+            if first_pref.is_none() {
+                first_pref = Some(crate::ColorScheme::Dark);
+            }
+        } else {
+            return Err(CssParseError);
+        }
+    }
+
+    if count == 0 {
+        return Err(CssParseError);
+    }
+    if is_normal {
+        return if count == 1 {
+            Ok(crate::ColorScheme::Light)
+        } else {
+            Err(CssParseError)
+        };
+    }
+    if !has_light && !has_dark {
+        return Err(CssParseError);
+    }
+    if has_dark && !has_light {
+        Ok(crate::ColorScheme::Dark)
+    } else if has_light && !has_dark {
+        Ok(crate::ColorScheme::Light)
+    } else {
+        Ok(first_pref.unwrap_or(crate::ColorScheme::Light))
+    }
+}
+
+fn parse_place_items(
+    input: &mut Parser<'_, '_>,
+) -> Result<(AlignItems, JustifyItems), CssParseError> {
+    let first = input
+        .expect_ident()
+        .map_err(|_| CssParseError)?
+        .to_ascii_lowercase();
+    let align = match first.as_str() {
+        "stretch" => AlignItems::Stretch,
+        "start" | "flex-start" | "self-start" => AlignItems::FlexStart,
+        "end" | "flex-end" | "self-end" => AlignItems::FlexEnd,
+        "center" => AlignItems::Center,
+        "baseline" => AlignItems::Baseline,
+        _ => return Err(CssParseError),
+    };
+    let second = if input.is_exhausted() {
+        first
+    } else {
+        let s = input
+            .expect_ident()
+            .map_err(|_| CssParseError)?
+            .to_ascii_lowercase();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        s
+    };
+    let justify = match second.as_str() {
+        "stretch" => JustifyItems::Stretch,
+        "start" | "flex-start" | "self-start" | "left" | "baseline" => JustifyItems::Start,
+        "end" | "flex-end" | "self-end" | "right" => JustifyItems::End,
+        "center" => JustifyItems::Center,
+        _ => return Err(CssParseError),
+    };
+    Ok((align, justify))
+}
+
+fn parse_place_content(
+    input: &mut Parser<'_, '_>,
+) -> Result<(AlignContent, JustifyContent), CssParseError> {
+    let first = input
+        .expect_ident()
+        .map_err(|_| CssParseError)?
+        .to_ascii_lowercase();
+    let align = match first.as_str() {
+        "stretch" => AlignContent::Stretch,
+        "start" | "flex-start" => AlignContent::FlexStart,
+        "end" | "flex-end" => AlignContent::FlexEnd,
+        "center" => AlignContent::Center,
+        "space-between" => AlignContent::SpaceBetween,
+        "space-around" => AlignContent::SpaceAround,
+        "space-evenly" => AlignContent::SpaceEvenly,
+        _ => return Err(CssParseError),
+    };
+    let second = if input.is_exhausted() {
+        first
+    } else {
+        let s = input
+            .expect_ident()
+            .map_err(|_| CssParseError)?
+            .to_ascii_lowercase();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        s
+    };
+    let justify = match second.as_str() {
+        "stretch" => JustifyContent::Stretch,
+        "start" | "flex-start" | "left" => JustifyContent::FlexStart,
+        "end" | "flex-end" | "right" => JustifyContent::FlexEnd,
+        "center" => JustifyContent::Center,
+        "space-between" => JustifyContent::SpaceBetween,
+        "space-around" => JustifyContent::SpaceAround,
+        "space-evenly" => JustifyContent::SpaceEvenly,
+        _ => return Err(CssParseError),
+    };
+    Ok((align, justify))
+}
+
+fn parse_place_self(input: &mut Parser<'_, '_>) -> Result<(AlignSelf, JustifySelf), CssParseError> {
+    let first = input
+        .expect_ident()
+        .map_err(|_| CssParseError)?
+        .to_ascii_lowercase();
+    let align = match first.as_str() {
+        "auto" => AlignSelf::Auto,
+        "stretch" => AlignSelf::Stretch,
+        "start" | "flex-start" | "self-start" => AlignSelf::FlexStart,
+        "end" | "flex-end" | "self-end" => AlignSelf::FlexEnd,
+        "center" => AlignSelf::Center,
+        "baseline" => AlignSelf::Baseline,
+        _ => return Err(CssParseError),
+    };
+    let second = if input.is_exhausted() {
+        first
+    } else {
+        let s = input
+            .expect_ident()
+            .map_err(|_| CssParseError)?
+            .to_ascii_lowercase();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        s
+    };
+    let justify = match second.as_str() {
+        "auto" => JustifySelf::Auto,
+        "stretch" => JustifySelf::Stretch,
+        "start" | "flex-start" | "self-start" | "left" | "baseline" => JustifySelf::Start,
+        "end" | "flex-end" | "self-end" | "right" => JustifySelf::End,
+        "center" => JustifySelf::Center,
+        _ => return Err(CssParseError),
+    };
+    Ok((align, justify))
+}
+
+fn parse_text_wrap(
+    input: &mut Parser<'_, '_>,
+) -> Result<(crate::TextWrapMode, crate::TextWrapStyle), CssParseError> {
+    let ident = input
+        .expect_ident()
+        .map_err(|_| CssParseError)?
+        .to_ascii_lowercase();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    match ident.as_str() {
+        "wrap" => Ok((crate::TextWrapMode::Wrap, crate::TextWrapStyle::Auto)),
+        "nowrap" => Ok((crate::TextWrapMode::NoWrap, crate::TextWrapStyle::Auto)),
+        "balance" => Ok((crate::TextWrapMode::Wrap, crate::TextWrapStyle::Balance)),
+        "pretty" => Ok((crate::TextWrapMode::Wrap, crate::TextWrapStyle::Pretty)),
+        "stable" => Ok((crate::TextWrapMode::Wrap, crate::TextWrapStyle::Stable)),
+        _ => Err(CssParseError),
+    }
+}
+
+fn parse_text_wrap_mode(input: &mut Parser<'_, '_>) -> Result<crate::TextWrapMode, CssParseError> {
+    let ident = input
+        .expect_ident()
+        .map_err(|_| CssParseError)?
+        .to_ascii_lowercase();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    match ident.as_str() {
+        "wrap" => Ok(crate::TextWrapMode::Wrap),
+        "nowrap" => Ok(crate::TextWrapMode::NoWrap),
+        _ => Err(CssParseError),
+    }
+}
+
+fn parse_text_wrap_style(
+    input: &mut Parser<'_, '_>,
+) -> Result<crate::TextWrapStyle, CssParseError> {
+    let ident = input
+        .expect_ident()
+        .map_err(|_| CssParseError)?
+        .to_ascii_lowercase();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    match ident.as_str() {
+        "auto" => Ok(crate::TextWrapStyle::Auto),
+        "balance" => Ok(crate::TextWrapStyle::Balance),
+        "pretty" => Ok(crate::TextWrapStyle::Pretty),
+        "stable" => Ok(crate::TextWrapStyle::Stable),
+        _ => Err(CssParseError),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn is_supported_property_name(lower_name: &str) -> bool {
     matches!(
         lower_name,
         "display"
+            | "color-scheme"
+            | "translate"
+            | "scale"
+            | "rotate"
+            | "filter"
+            | "place-items"
+            | "place-content"
+            | "place-self"
+            | "text-wrap"
+            | "text-wrap-mode"
+            | "text-wrap-style"
             | "box-sizing"
             | "width"
             | "inline-size"

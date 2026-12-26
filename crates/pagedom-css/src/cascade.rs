@@ -270,6 +270,7 @@ pub struct StyleTree {
     layer_ranks: HashMap<String, usize>,
     font_faces: Vec<FontFaceRule>,
     counter_styles: crate::CounterStyleRegistry,
+    properties: crate::PropertyRegistry,
     root_font_size: Pt,
     root_line_height: Pt,
     page_base_style: ComputedStyle,
@@ -359,6 +360,12 @@ impl StyleTree {
         &self.counter_styles
     }
 
+    /// Returns the resolved `@property` registry for this stylesheet.
+    #[must_use]
+    pub fn properties(&self) -> &crate::PropertyRegistry {
+        &self.properties
+    }
+
     /// Returns the total number of styled nodes (matches `Document::len()`).
     #[must_use]
     pub fn len(&self) -> usize {
@@ -413,12 +420,18 @@ impl StyleTree {
         page_name: Option<&str>,
         is_blank: bool,
     ) -> ResolvedPageStyle {
+        let reg_opt = if self.properties.is_empty() {
+            None
+        } else {
+            Some(&self.properties)
+        };
         resolve_page_for(
             &self.page_rules,
             &self.layer_ranks,
             self.default_page,
             &self.page_base_style,
             self.page_custom_vars.as_ref(),
+            reg_opt,
             self.root_font_size,
             self.root_line_height,
             page_number,
@@ -562,6 +575,22 @@ fn resolve_styles_inner(
     let viewport_width = initial_page.content_width();
     let viewport_height = initial_page.content_height();
 
+    let property_registry = crate::PropertyRegistry::from_rules(&author_sheet.properties);
+    let reg_opt = if property_registry.is_empty() {
+        None
+    } else {
+        Some(&property_registry)
+    };
+    let root_registered_defaults: Option<Arc<HashMap<String, String>>> = reg_opt.map(|reg| {
+        let mut defaults = HashMap::new();
+        for (name, prop) in reg.iter() {
+            if let Some(ref init) = prop.initial_value {
+                defaults.insert(name.clone(), init.clone());
+            }
+        }
+        Arc::new(defaults)
+    });
+
     // Pre-order traversal guarantees parents are always resolved before children.
     for node_id in doc.descendants(doc.root()) {
         let parent_idx = doc.get(node_id).parent.map(NodeId::index);
@@ -584,7 +613,15 @@ fn resolve_styles_inner(
                 let mut computed = inherit_from(parent_style_ref);
                 apply_html_bidi_and_lang_hints(el, &mut computed);
                 let node_vars = if let Some(matched) = &matched_all[node_id.index()] {
-                    apply_declarations(&mut computed, matched, cascade_units, parent_vars)
+                    apply_declarations_with_registry(
+                        &mut computed,
+                        matched,
+                        cascade_units,
+                        parent_vars,
+                        reg_opt,
+                    )
+                } else if let Some(reg) = reg_opt {
+                    inherit_vars_with_registry(parent_vars, reg, root_registered_defaults.as_ref())
                 } else {
                     parent_vars
                 };
@@ -675,7 +712,13 @@ fn resolve_styles_inner(
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
+                let _ = apply_declarations_with_registry(
+                    &mut ps,
+                    &decls,
+                    parent_units,
+                    parent_vars.clone(),
+                    reg_opt,
+                );
                 if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
                     && ps.display != Display::None
                 {
@@ -715,7 +758,13 @@ fn resolve_styles_inner(
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
+                let _ = apply_declarations_with_registry(
+                    &mut ps,
+                    &decls,
+                    parent_units,
+                    parent_vars.clone(),
+                    reg_opt,
+                );
                 if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
                     && ps.display != Display::None
                 {
@@ -754,7 +803,13 @@ fn resolve_styles_inner(
                 decls.sort_by_key(|d| d.key);
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
-                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
+                let _ = apply_declarations_with_registry(
+                    &mut ps,
+                    &decls,
+                    parent_units,
+                    parent_vars.clone(),
+                    reg_opt,
+                );
                 first_letter_styles.insert(node_id, ps);
             }
         }
@@ -789,7 +844,13 @@ fn resolve_styles_inner(
                 decls.sort_by_key(|d| d.key);
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
-                let _ = apply_declarations(&mut ps, &decls, parent_units, parent_vars.clone());
+                let _ = apply_declarations_with_registry(
+                    &mut ps,
+                    &decls,
+                    parent_units,
+                    parent_vars.clone(),
+                    reg_opt,
+                );
                 first_line_styles.insert(node_id, ps);
             }
         }
@@ -838,7 +899,13 @@ fn resolve_styles_inner(
                     vw_100: viewport_width,
                     vh_100: viewport_height,
                 };
-                let _ = apply_declarations(&mut ps, &call_decls, call_units, parent_vars.clone());
+                let _ = apply_declarations_with_registry(
+                    &mut ps,
+                    &call_decls,
+                    call_units,
+                    parent_vars.clone(),
+                    reg_opt,
+                );
                 if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
                     footnote_call_styles.insert(node_id, ps);
                 }
@@ -874,7 +941,13 @@ fn resolve_styles_inner(
                 let mut ps = inherit_from(parent_style);
                 ps.display = Display::Inline;
                 ps.content = ContentValue::Normal;
-                let _ = apply_declarations(&mut ps, &marker_decls, parent_units, parent_vars);
+                let _ = apply_declarations_with_registry(
+                    &mut ps,
+                    &marker_decls,
+                    parent_units,
+                    parent_vars,
+                    reg_opt,
+                );
                 if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
                     footnote_marker_styles.insert(node_id, ps);
                 }
@@ -896,6 +969,7 @@ fn resolve_styles_inner(
         &layer_ranks,
         default_page,
         page_custom_vars.as_ref(),
+        reg_opt,
         root_font_size,
         root_line_height,
     );
@@ -922,6 +996,7 @@ fn resolve_styles_inner(
             &author_sheet.counter_styles,
             &author_sheet.layers,
         ),
+        properties: property_registry,
         root_font_size,
         root_line_height,
         page_base_style,
@@ -977,6 +1052,7 @@ fn resolve_page_styles(
     layer_ranks: &HashMap<String, usize>,
     default_page: PageStyle,
     base_vars: Option<&Arc<HashMap<String, String>>>,
+    registry: Option<&crate::PropertyRegistry>,
     root_font_size: Pt,
     root_line_height: Pt,
 ) -> (PageStyle, Option<PageStyle>) {
@@ -1022,6 +1098,7 @@ fn resolve_page_styles(
         default_page,
         &ComputedStyle::default(),
         base_vars,
+        registry,
         root_font_size,
         root_line_height,
         1,
@@ -1044,6 +1121,7 @@ fn resolve_page_for(
     default_page: PageStyle,
     base_doc_style: &ComputedStyle,
     base_vars: Option<&Arc<HashMap<String, String>>>,
+    registry: Option<&crate::PropertyRegistry>,
     root_font_size: Pt,
     root_line_height: Pt,
     page_number: usize,
@@ -1121,11 +1199,12 @@ fn resolve_page_for(
         vw_100: page.content_width(),
         vh_100: page.content_height(),
     };
-    let page_vars = apply_declarations(
+    let page_vars = apply_declarations_with_registry(
         &mut page_ctx_style,
         &page_ordered_decls,
         initial_page_units,
         base_vars.cloned(),
+        registry,
     );
     // Apply literal descriptors and deferred `var()` descriptors per rule in sorted
     // `(layer_rank, specificity, rule_order)` order so an earlier `var()` never
@@ -1212,7 +1291,13 @@ fn resolve_page_for(
             vw_100: page.content_width(),
             vh_100: page.content_height(),
         };
-        let _ = apply_declarations(&mut footnote_area, &fn_decls, fn_units, page_vars.clone());
+        let _ = apply_declarations_with_registry(
+            &mut footnote_area,
+            &fn_decls,
+            fn_units,
+            page_vars.clone(),
+            registry,
+        );
         if !has_border_override {
             footnote_area.borders.top = default_border;
         }
@@ -1264,7 +1349,13 @@ fn resolve_page_for(
             vw_100: page.content_width(),
             vh_100: page.content_height(),
         };
-        let _ = apply_declarations(&mut mb_style, &box_decls, mb_units, page_vars.clone());
+        let _ = apply_declarations_with_registry(
+            &mut mb_style,
+            &box_decls,
+            mb_units,
+            page_vars.clone(),
+            registry,
+        );
 
         // Per CSS Paged Media §4.2, a margin box is generated iff `content` is neither `normal` nor `none`.
         if !matches!(mb_style.content, ContentValue::Normal | ContentValue::None) {
@@ -1457,6 +1548,7 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         color: parent.color,
         cmyk_color: parent.cmyk_color,
+        color_scheme: parent.color_scheme,
         visibility: parent.visibility,
         font_family: Arc::clone(&parent.font_family),
         font_size: parent.font_size,
@@ -1478,6 +1570,8 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         tab_size: parent.tab_size,
         text_transform: parent.text_transform,
         white_space: parent.white_space,
+        text_wrap_mode: parent.text_wrap_mode,
+        text_wrap_style: parent.text_wrap_style,
         overflow_wrap: parent.overflow_wrap,
         word_break: parent.word_break,
         text_indent: parent.text_indent.clone(),
@@ -1732,13 +1826,14 @@ impl PendingSideRule {
     fn set(&mut self, sh: &BorderShorthand) {
         self.width = Some(sh.width.clone());
         self.style = Some(sh.style);
-        self.color = Some(sh.color);
+        self.color = Some(sh.color.clone());
     }
 
     fn resolve(
         self,
         current_color: Color,
         current_cmyk: Option<CmykColor>,
+        scheme: crate::ColorScheme,
         ctx: UnitContext,
     ) -> (BorderSide, Option<CmykColor>) {
         let style = self.style.unwrap_or(BorderStyle::None);
@@ -1751,7 +1846,7 @@ impl PendingSideRule {
         let (color, cmyk) = self
             .color
             .unwrap_or(ColorValue::CurrentColor)
-            .resolve(current_color, current_cmyk);
+            .resolve_with_scheme(current_color, current_cmyk, scheme);
         (
             BorderSide {
                 width,
@@ -1785,22 +1880,22 @@ impl PendingBorders {
             BorderSideSlot::Top => {
                 self.top_width = Some(sh.width.clone());
                 self.top_style = Some(sh.style);
-                self.top_color = Some(sh.color);
+                self.top_color = Some(sh.color.clone());
             }
             BorderSideSlot::Right => {
                 self.right_width = Some(sh.width.clone());
                 self.right_style = Some(sh.style);
-                self.right_color = Some(sh.color);
+                self.right_color = Some(sh.color.clone());
             }
             BorderSideSlot::Bottom => {
                 self.bottom_width = Some(sh.width.clone());
                 self.bottom_style = Some(sh.style);
-                self.bottom_color = Some(sh.color);
+                self.bottom_color = Some(sh.color.clone());
             }
             BorderSideSlot::Left => {
                 self.left_width = Some(sh.width.clone());
                 self.left_style = Some(sh.style);
-                self.left_color = Some(sh.color);
+                self.left_color = Some(sh.color.clone());
             }
         }
     }
@@ -1809,6 +1904,7 @@ impl PendingBorders {
         self,
         current_color: Color,
         current_cmyk: Option<CmykColor>,
+        scheme: crate::ColorScheme,
         ctx: UnitContext,
     ) -> (Borders, BorderCmykColors) {
         let resolve_side = |w: Option<Length>, s: Option<BorderStyle>, c: Option<ColorValue>| {
@@ -1819,9 +1915,11 @@ impl PendingBorders {
                     len.resolve_with_context(ctx, ctx.em)
                 }),
             };
-            let (color, cmyk) = c
-                .unwrap_or(ColorValue::CurrentColor)
-                .resolve(current_color, current_cmyk);
+            let (color, cmyk) = c.unwrap_or(ColorValue::CurrentColor).resolve_with_scheme(
+                current_color,
+                current_cmyk,
+                scheme,
+            );
             (
                 BorderSide {
                     width,
@@ -1864,14 +1962,159 @@ enum BorderSideSlot {
     Left,
 }
 
+fn inherit_vars_with_registry(
+    parent_vars: Option<Arc<HashMap<String, String>>>,
+    registry: &crate::PropertyRegistry,
+    defaults: Option<&Arc<HashMap<String, String>>>,
+) -> Option<Arc<HashMap<String, String>>> {
+    let Some(parent) = parent_vars else {
+        return defaults.cloned();
+    };
+    let mut needs_change = false;
+    for (name, reg) in registry.iter() {
+        if !reg.inherits && parent.get(name).map(String::as_str) != reg.initial_value.as_deref() {
+            needs_change = true;
+            break;
+        }
+        if reg.inherits && !parent.contains_key(name) && reg.initial_value.is_some() {
+            needs_change = true;
+            break;
+        }
+    }
+    if !needs_change {
+        return Some(parent);
+    }
+    let mut map = (*parent).clone();
+    for (name, reg) in registry.iter() {
+        if !reg.inherits {
+            if let Some(ref init) = reg.initial_value {
+                map.insert(name.clone(), init.clone());
+            } else {
+                map.remove(name);
+            }
+        } else if !map.contains_key(name)
+            && let Some(ref init) = reg.initial_value
+        {
+            map.insert(name.clone(), init.clone());
+        }
+    }
+    Some(Arc::new(map))
+}
+
+/// Resolves a registered custom property on an element via memoized DFS with cycle detection,
+/// returning `Some(cycle_root)` when `name` participates in a reference cycle starting at `cycle_root`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_registered_var<'a>(
+    name: &'a str,
+    reg: &crate::PropertyRegistry,
+    parent_vars: Option<&HashMap<String, String>>,
+    authored_registered: &std::collections::BTreeMap<&'a str, &'a str>,
+    resolved_map: &mut HashMap<String, String>,
+    resolved_reg: &mut std::collections::BTreeMap<&'a str, Option<String>>,
+    visiting: &mut Vec<&'a str>,
+) -> Option<&'a str> {
+    if resolved_reg.contains_key(name) {
+        return None;
+    }
+    let prop = reg.get(name)?;
+    let &raw_value = authored_registered.get(name)?;
+
+    let parent_val = parent_vars.and_then(|p| p.get(name)).cloned();
+    let fallback = || {
+        if prop.inherits {
+            parent_val.clone().or_else(|| prop.initial_value.clone())
+        } else {
+            prop.initial_value.clone()
+        }
+    };
+
+    visiting.push(name);
+
+    let trimmed = raw_value.trim();
+    let (result, cycle_root) = if trimmed.eq_ignore_ascii_case("initial") {
+        (prop.initial_value.clone(), None)
+    } else if trimmed.eq_ignore_ascii_case("inherit") {
+        (parent_val.or_else(|| prop.initial_value.clone()), None)
+    } else if trimmed.eq_ignore_ascii_case("unset") || trimmed.eq_ignore_ascii_case("revert") {
+        (fallback(), None)
+    } else {
+        // Collect all registered custom properties transitively referenced by `raw_value`
+        // (including through unregistered custom properties in `resolved_map`).
+        let mut pending_refs = Vec::new();
+        crate::vars::collect_var_refs(raw_value, &mut pending_refs);
+        let mut seen_unreg = std::collections::HashSet::new();
+        let mut reg_deps: Vec<&'a str> = Vec::new();
+        let mut idx = 0;
+        while idx < pending_refs.len() && idx < 128 {
+            let dep = pending_refs[idx].clone();
+            idx += 1;
+            if let Some((&reg_key, _)) = authored_registered.get_key_value(dep.as_str()) {
+                if !reg_deps.contains(&reg_key) {
+                    reg_deps.push(reg_key);
+                }
+            } else if seen_unreg.insert(dep.clone())
+                && let Some(unreg_val) = resolved_map.get(&dep)
+            {
+                crate::vars::collect_var_refs(unreg_val, &mut pending_refs);
+            }
+        }
+
+        let mut active_cycle: Option<&'a str> = None;
+        for dep in reg_deps {
+            if visiting.contains(&dep) {
+                active_cycle = Some(dep);
+                break;
+            }
+            if let Some(root) = resolve_registered_var(
+                dep,
+                reg,
+                parent_vars,
+                authored_registered,
+                resolved_map,
+                resolved_reg,
+                visiting,
+            ) {
+                active_cycle = Some(root);
+                break;
+            }
+        }
+
+        if let Some(root) = active_cycle {
+            let propagate = if root == name { None } else { Some(root) };
+            (fallback(), propagate)
+        } else {
+            let prev = resolved_map.remove(name);
+            let substituted = substitute_vars(raw_value, resolved_map);
+            let val = match substituted {
+                Some(ref val) if prop.syntax.matches_value(val) => Some(val.clone()),
+                _ => {
+                    let _ = prev;
+                    fallback()
+                }
+            };
+            (val, None)
+        }
+    };
+
+    visiting.pop();
+    if let Some(ref v) = result {
+        resolved_map.insert(name.to_string(), v.clone());
+    } else {
+        resolved_map.remove(name);
+    }
+    resolved_reg.insert(name, result);
+    cycle_root
+}
+
 #[allow(clippy::too_many_lines)]
-fn apply_declarations(
+fn apply_declarations_with_registry(
     computed: &mut ComputedStyle,
     decls: &[OrderedDecl<'_>],
     units: CascadeUnits,
     parent_vars: Option<Arc<HashMap<String, String>>>,
+    registry: Option<&crate::PropertyRegistry>,
 ) -> Option<Arc<HashMap<String, String>>> {
-    // Pass 0 (fast-path skipped when no custom properties or `var()` exist):
+    // Pass 0 (fast-path skipped when no custom properties, `var()`, or `@property` exist):
     // apply custom property definitions (`--*`) and expand `DeferredVar` declarations.
     let mut has_custom = false;
     let mut has_deferred = false;
@@ -1883,7 +2126,61 @@ fn apply_declarations(
         }
     }
 
-    let node_vars: Option<Arc<HashMap<String, String>>> = if has_custom {
+    let node_vars: Option<Arc<HashMap<String, String>>> = if let Some(reg) = registry {
+        let mut map = parent_vars.as_deref().cloned().unwrap_or_default();
+        // Reset non-inheriting registered properties and seed missing initial values.
+        for (name, prop) in reg.iter() {
+            if !prop.inherits {
+                if let Some(ref init) = prop.initial_value {
+                    map.insert(name.clone(), init.clone());
+                } else {
+                    map.remove(name);
+                }
+            } else if !map.contains_key(name)
+                && let Some(ref init) = prop.initial_value
+            {
+                map.insert(name.clone(), init.clone());
+            }
+        }
+        if has_custom {
+            // Seed unregistered authored custom properties first so registered properties
+            // can reference them via `var(...)`.
+            for entry in decls {
+                if let Property::Custom { name, value } = entry.property.as_ref()
+                    && reg.get(name).is_none()
+                {
+                    map.insert(name.clone(), value.clone());
+                }
+            }
+            // Apply registered custom properties with CSS-wide keywords, `var()` substitution,
+            // and syntax validation.
+            // Collect winning raw authored values for registered custom properties (last declaration wins).
+            let mut authored_registered: std::collections::BTreeMap<&str, &str> =
+                std::collections::BTreeMap::new();
+            for entry in decls {
+                if let Property::Custom { name, value } = entry.property.as_ref()
+                    && reg.get(name).is_some()
+                {
+                    authored_registered.insert(name.as_str(), value.as_str());
+                }
+            }
+            let mut resolved_reg: std::collections::BTreeMap<&str, Option<String>> =
+                std::collections::BTreeMap::new();
+            let mut visiting: Vec<&str> = Vec::new();
+            for &name in authored_registered.keys() {
+                let _ = resolve_registered_var(
+                    name,
+                    reg,
+                    parent_vars.as_deref(),
+                    &authored_registered,
+                    &mut map,
+                    &mut resolved_reg,
+                    &mut visiting,
+                );
+            }
+        }
+        Some(Arc::new(map))
+    } else if has_custom {
         let mut map = parent_vars.map_or_else(HashMap::new, |p| (*p).clone());
         for entry in decls {
             if let Property::Custom { name, value } = entry.property.as_ref() {
@@ -1940,6 +2237,8 @@ fn apply_declarations(
         vw_100: units.vw_100,
         vh_100: units.vh_100,
     };
+    let inherited_color = computed.color;
+    let inherited_cmyk = computed.cmyk_color;
     iter_props(&mut |prop| match prop {
         Property::FontSize(val) => {
             computed.font_size = match val {
@@ -1951,21 +2250,24 @@ fn apply_declarations(
             };
             computed.svg_direct_props |= crate::SVG_PROP_FONT_SIZE;
         }
-        Property::Color(ColorValue::Color(c)) => {
-            computed.color = *c;
-            computed.cmyk_color = None;
-            computed.svg_direct_props |= crate::SVG_PROP_COLOR;
-        }
-        Property::Color(ColorValue::Cmyk(cmyk)) => {
-            computed.color = cmyk.to_srgb();
-            computed.cmyk_color = Some(*cmyk);
-            computed.svg_direct_props |= crate::SVG_PROP_COLOR;
+        Property::ColorScheme(cs) => {
+            computed.color_scheme = *cs;
         }
         Property::Direction(d) => {
             computed.direction = *d;
             computed.dir_auto = false;
         }
         _ => {}
+    });
+    let color_scheme = computed.color_scheme;
+    iter_props(&mut |prop| {
+        if let Property::Color(cv) = prop {
+            let (srgb, cmyk) =
+                cv.resolve_with_scheme(inherited_color, inherited_cmyk, color_scheme);
+            computed.color = srgb;
+            computed.cmyk_color = cmyk;
+            computed.svg_direct_props |= crate::SVG_PROP_COLOR;
+        }
     });
 
     // Pass 1b: resolve `line-height` against the element's resolved `font-size` and parent's `lh`
@@ -2022,6 +2324,7 @@ fn apply_declarations(
         Property::MaxHeight(sz) => computed.max_height = resolve_size_len(sz, ctx),
         Property::AspectRatio(ar) => computed.aspect_ratio = *ar,
         Property::Color(_)
+        | Property::ColorScheme(_)
         | Property::FontSize(_)
         | Property::LineHeight(_)
         | Property::Direction(_)
@@ -2034,14 +2337,14 @@ fn apply_declarations(
             }
         }
         Property::BackgroundColor(c) => {
-            let (srgb, cmyk) = c.resolve(current_color, current_cmyk);
+            let (srgb, cmyk) = c.resolve_with_scheme(current_color, current_cmyk, color_scheme);
             computed.background_color = srgb;
             computed.cmyk_background_color = cmyk;
         }
         Property::BackgroundImage(imgs) => {
             computed.background_images = imgs
                 .iter()
-                .map(|img| resolve_background_image(img, current_color, ctx))
+                .map(|img| resolve_background_image(img, current_color, color_scheme, ctx))
                 .filter(|img| !matches!(img, BackgroundImage::None))
                 .collect();
         }
@@ -2054,15 +2357,15 @@ fn apply_declarations(
         Property::BackgroundRepeat(r) => computed.background_repeat = *r,
         Property::BackgroundClip(c) => computed.background_clip = *c,
         Property::Background(sh) => {
-            let (srgb, cmyk) = sh.color.map_or((Color::TRANSPARENT, None), |c| {
-                c.resolve(current_color, current_cmyk)
+            let (srgb, cmyk) = sh.color.as_ref().map_or((Color::TRANSPARENT, None), |c| {
+                c.resolve_with_scheme(current_color, current_cmyk, color_scheme)
             });
             computed.background_color = srgb;
             computed.cmyk_background_color = cmyk;
             computed.background_images = sh
                 .images
                 .iter()
-                .map(|img| resolve_background_image(img, current_color, ctx))
+                .map(|img| resolve_background_image(img, current_color, color_scheme, ctx))
                 .filter(|img| !matches!(img, BackgroundImage::None))
                 .collect();
             computed.background_position = sh
@@ -2090,7 +2393,7 @@ fn apply_declarations(
                         .raw()
                         .max(0.0)),
                     spread_radius: s.spread_radius.resolve_with_context(ctx, ctx.em),
-                    color: resolve_color_val(s.color, current_color),
+                    color: resolve_color_val(&s.color, current_color, color_scheme),
                 })
                 .collect();
         }
@@ -2102,6 +2405,43 @@ fn apply_declarations(
         }
         Property::OverflowX(ox) => computed.overflow_x = *ox,
         Property::OverflowY(oy) => computed.overflow_y = *oy,
+        Property::Translate(val) => {
+            computed.translate = val
+                .as_ref()
+                .map(|(tx, ty)| (resolve_len_or_pct(tx, ctx), resolve_len_or_pct(ty, ctx)));
+        }
+        Property::Scale(val) => {
+            computed.scale = *val;
+        }
+        Property::Rotate(val) => {
+            computed.rotate = *val;
+        }
+        Property::Filter(ops) => {
+            computed.filters = ops
+                .iter()
+                .map(|op| match op {
+                    crate::RawFilterOp::Opacity(a) => crate::FilterOp::Opacity(*a),
+                    crate::RawFilterOp::Grayscale(a) => crate::FilterOp::Grayscale(*a),
+                    crate::RawFilterOp::Sepia(a) => crate::FilterOp::Sepia(*a),
+                    crate::RawFilterOp::Brightness(a) => crate::FilterOp::Brightness(*a),
+                    crate::RawFilterOp::Contrast(a) => crate::FilterOp::Contrast(*a),
+                    crate::RawFilterOp::Invert(a) => crate::FilterOp::Invert(*a),
+                    crate::RawFilterOp::Saturate(a) => crate::FilterOp::Saturate(*a),
+                    crate::RawFilterOp::HueRotate(deg) => crate::FilterOp::HueRotate(*deg),
+                    crate::RawFilterOp::DropShadow {
+                        offset_x,
+                        offset_y,
+                        blur,
+                        color,
+                    } => crate::FilterOp::DropShadow {
+                        offset_x: offset_x.resolve_with_context(ctx, ctx.em),
+                        offset_y: offset_y.resolve_with_context(ctx, ctx.em),
+                        blur: Pt(blur.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
+                        color: color.to_srgb_with_scheme(current_color, color_scheme),
+                    },
+                })
+                .collect();
+        }
         Property::Transform(ops) => {
             computed.transform = ops.iter().map(|op| resolve_transform_op(op, ctx)).collect();
         }
@@ -2144,10 +2484,9 @@ fn apply_declarations(
                 computed.text_decoration.line = line;
             }
             computed.text_decoration.style = raw.style.unwrap_or(TextDecorationStyle::Solid);
-            computed.text_decoration.color = raw.color.and_then(|c| match c {
-                ColorValue::Color(col) => Some(col),
-                ColorValue::Cmyk(cmyk) => Some(cmyk.to_srgb()),
+            computed.text_decoration.color = raw.color.as_ref().and_then(|c| match c {
                 ColorValue::CurrentColor => None,
+                other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
             });
             computed.text_decoration.thickness = raw
                 .thickness
@@ -2159,16 +2498,33 @@ fn apply_declarations(
         Property::TextDecorationLine(line) => computed.text_decoration.line = *line,
         Property::TextDecorationStyle(st) => computed.text_decoration.style = *st,
         Property::TextDecorationColor(c) => {
-            computed.text_decoration.color = match *c {
-                ColorValue::Color(col) => Some(col),
-                ColorValue::Cmyk(cmyk) => Some(cmyk.to_srgb()),
+            computed.text_decoration.color = match c {
                 ColorValue::CurrentColor => None,
+                other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
             };
         }
         Property::TextDecorationThickness(t) => {
             computed.text_decoration.thickness = resolve_decoration_thickness(t, ctx);
         }
         Property::WhiteSpace(ws) => computed.white_space = *ws,
+        Property::TextWrap(mode, style) => {
+            computed.text_wrap_mode = *mode;
+            computed.text_wrap_style = *style;
+        }
+        Property::TextWrapMode(mode) => computed.text_wrap_mode = *mode,
+        Property::TextWrapStyle(style) => computed.text_wrap_style = *style,
+        Property::PlaceItems(align, justify) => {
+            computed.align_items = *align;
+            computed.justify_items = *justify;
+        }
+        Property::PlaceContent(align, justify) => {
+            computed.align_content = *align;
+            computed.justify_content = *justify;
+        }
+        Property::PlaceSelf(align, justify) => {
+            computed.align_self = *align;
+            computed.justify_self = *justify;
+        }
         Property::OverflowWrap(ow) => computed.overflow_wrap = *ow,
         Property::WordBreak(wb) => computed.word_break = *wb,
         Property::TextIndent(len) => computed.text_indent = resolve_text_indent(len, ctx),
@@ -2388,19 +2744,19 @@ fn apply_declarations(
         }
         Property::BorderLeftStyle(s) => pending_borders.left_style = Some(*s),
         Property::BorderColor(c) => {
-            pending_borders.top_color = Some(*c);
-            pending_borders.right_color = Some(*c);
-            pending_borders.bottom_color = Some(*c);
-            pending_borders.left_color = Some(*c);
+            pending_borders.top_color = Some(c.clone());
+            pending_borders.right_color = Some(c.clone());
+            pending_borders.bottom_color = Some(c.clone());
+            pending_borders.left_color = Some(c.clone());
         }
         Property::BorderTopColor(c) | Property::BorderBlockStartColor(c) => {
-            pending_borders.top_color = Some(*c);
+            pending_borders.top_color = Some(c.clone());
         }
-        Property::BorderRightColor(c) => pending_borders.right_color = Some(*c),
+        Property::BorderRightColor(c) => pending_borders.right_color = Some(c.clone()),
         Property::BorderBottomColor(c) | Property::BorderBlockEndColor(c) => {
-            pending_borders.bottom_color = Some(*c);
+            pending_borders.bottom_color = Some(c.clone());
         }
-        Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
+        Property::BorderLeftColor(c) => pending_borders.left_color = Some(c.clone()),
         Property::BorderRadius(r) => {
             computed.border_radius = CornerRadii {
                 top_left: Pt(r.top_left.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
@@ -2554,7 +2910,7 @@ fn apply_declarations(
         Property::ColumnRule(sh) => pending_column_rule.set(sh),
         Property::ColumnRuleWidth(l) => pending_column_rule.width = Some(l.clone()),
         Property::ColumnRuleStyle(s) => pending_column_rule.style = Some(*s),
-        Property::ColumnRuleColor(c) => pending_column_rule.color = Some(*c),
+        Property::ColumnRuleColor(c) => pending_column_rule.color = Some(c.clone()),
         Property::ColumnSpan(sp) => computed.column_span = *sp,
         Property::ColumnFill(f) => computed.column_fill = *f,
         Property::Hyphens(h) => computed.hyphens = *h,
@@ -2566,7 +2922,7 @@ fn apply_declarations(
         Property::Outline(sh) => pending_outline.set(sh),
         Property::OutlineWidth(l) => pending_outline.width = Some(l.clone()),
         Property::OutlineStyle(s) => pending_outline.style = Some(*s),
-        Property::OutlineColor(c) => pending_outline.color = Some(*c),
+        Property::OutlineColor(c) => pending_outline.color = Some(c.clone()),
         Property::OutlineOffset(l) => {
             computed.outline_offset = l.resolve_with_context(ctx, ctx.em);
         }
@@ -2583,9 +2939,9 @@ fn apply_declarations(
                         .resolve_with_context(ctx, ctx.em)
                         .raw()
                         .max(0.0)),
-                    color: s.color.and_then(|c| match c {
+                    color: s.color.as_ref().and_then(|c| match c {
                         ColorValue::CurrentColor => None,
-                        other => Some(other.to_srgb(current_color)),
+                        other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
                     }),
                 })
                 .collect();
@@ -2777,25 +3133,25 @@ fn apply_declarations(
             }
         }
         Property::BorderInlineColor(c) => {
-            pending_borders.left_color = Some(*c);
-            pending_borders.right_color = Some(*c);
+            pending_borders.left_color = Some(c.clone());
+            pending_borders.right_color = Some(c.clone());
         }
         Property::BorderBlockColor(c) => {
-            pending_borders.top_color = Some(*c);
-            pending_borders.bottom_color = Some(*c);
+            pending_borders.top_color = Some(c.clone());
+            pending_borders.bottom_color = Some(c.clone());
         }
         Property::BorderInlineStartColor(c) => {
             if is_rtl {
-                pending_borders.right_color = Some(*c);
+                pending_borders.right_color = Some(c.clone());
             } else {
-                pending_borders.left_color = Some(*c);
+                pending_borders.left_color = Some(c.clone());
             }
         }
         Property::BorderInlineEndColor(c) => {
             if is_rtl {
-                pending_borders.left_color = Some(*c);
+                pending_borders.left_color = Some(c.clone());
             } else {
-                pending_borders.right_color = Some(*c);
+                pending_borders.right_color = Some(c.clone());
             }
         }
         Property::BorderStartStartRadius(l) => {
@@ -2831,11 +3187,11 @@ fn apply_declarations(
             }
         }
         Property::SvgFill(paint) => {
-            computed.svg_fill = Some(resolve_svg_paint(paint));
+            computed.svg_fill = Some(resolve_svg_paint(paint, current_color, color_scheme));
             computed.svg_direct_props |= crate::SVG_PROP_FILL;
         }
         Property::SvgStroke(paint) => {
-            computed.svg_stroke = Some(resolve_svg_paint(paint));
+            computed.svg_stroke = Some(resolve_svg_paint(paint, current_color, color_scheme));
             computed.svg_direct_props |= crate::SVG_PROP_STROKE;
         }
         Property::SvgStrokeWidth(len) => {
@@ -2856,32 +3212,38 @@ fn apply_declarations(
         Property::BackgroundOrigin(bo) => computed.background_origin = *bo,
     });
 
-    let (borders, cmyk_borders) = pending_borders.resolve(current_color, current_cmyk, ctx);
+    let (borders, cmyk_borders) =
+        pending_borders.resolve(current_color, current_cmyk, color_scheme, ctx);
     computed.borders = borders;
     computed.cmyk_border_colors = cmyk_borders;
-    let (outline, outline_cmyk) = pending_outline.resolve(current_color, current_cmyk, ctx);
+    let (outline, outline_cmyk) =
+        pending_outline.resolve(current_color, current_cmyk, color_scheme, ctx);
     computed.outline = outline;
     computed.cmyk_outline_color = outline_cmyk;
-    let (col_rule, col_rule_cmyk) = pending_column_rule.resolve(current_color, current_cmyk, ctx);
+    let (col_rule, col_rule_cmyk) =
+        pending_column_rule.resolve(current_color, current_cmyk, color_scheme, ctx);
     computed.column_rule = col_rule;
     computed.cmyk_column_rule_color = col_rule_cmyk;
     node_vars
 }
 
-fn resolve_color_val(c: ColorValue, current_color: Color) -> Color {
-    c.to_srgb(current_color)
+fn resolve_color_val(c: &ColorValue, current_color: Color, scheme: crate::ColorScheme) -> Color {
+    c.to_srgb_with_scheme(current_color, scheme)
 }
 
-fn resolve_svg_paint(raw: &crate::values::RawSvgPaint) -> crate::SvgPaint {
+fn resolve_svg_paint(
+    raw: &crate::values::RawSvgPaint,
+    current_color: Color,
+    scheme: crate::ColorScheme,
+) -> crate::SvgPaint {
     match raw {
         crate::values::RawSvgPaint::None => crate::SvgPaint::None,
         crate::values::RawSvgPaint::Url(u) => crate::SvgPaint::Url(u.clone()),
         crate::values::RawSvgPaint::Color(ColorValue::CurrentColor) => {
             crate::SvgPaint::CurrentColor
         }
-        crate::values::RawSvgPaint::Color(ColorValue::Color(c)) => crate::SvgPaint::Color(*c),
-        crate::values::RawSvgPaint::Color(ColorValue::Cmyk(cmyk)) => {
-            crate::SvgPaint::Color(cmyk.to_srgb())
+        crate::values::RawSvgPaint::Color(other) => {
+            crate::SvgPaint::Color(other.to_srgb_with_scheme(current_color, scheme))
         }
     }
 }
@@ -3011,12 +3373,13 @@ fn resolve_background_size(sz: &RawBackgroundSize, ctx: UnitContext) -> Backgrou
 fn resolve_gradient_stops(
     stops: &[RawGradientStop],
     current_color: Color,
+    scheme: crate::ColorScheme,
     ctx: UnitContext,
 ) -> Vec<GradientStop> {
     stops
         .iter()
         .map(|s| GradientStop {
-            color: resolve_color_val(s.color, current_color),
+            color: resolve_color_val(&s.color, current_color, scheme),
             position: s.position.as_ref().map(|l| resolve_len_or_pct(l, ctx)),
         })
         .collect()
@@ -3025,6 +3388,7 @@ fn resolve_gradient_stops(
 fn resolve_background_image(
     raw: &RawBackgroundImage,
     current_color: Color,
+    scheme: crate::ColorScheme,
     ctx: UnitContext,
 ) -> BackgroundImage {
     match raw {
@@ -3036,7 +3400,7 @@ fn resolve_background_image(
             repeating,
         } => BackgroundImage::LinearGradient {
             direction: *direction,
-            stops: resolve_gradient_stops(stops, current_color, ctx),
+            stops: resolve_gradient_stops(stops, current_color, scheme, ctx),
             repeating: *repeating,
         },
         RawBackgroundImage::RadialGradient {
@@ -3060,7 +3424,7 @@ fn resolve_background_image(
                 shape: *shape,
                 size: resolved_size,
                 position: resolve_background_position(position, ctx),
-                stops: resolve_gradient_stops(stops, current_color, ctx),
+                stops: resolve_gradient_stops(stops, current_color, scheme, ctx),
                 repeating: *repeating,
             }
         }
@@ -3072,7 +3436,7 @@ fn resolve_background_image(
         } => BackgroundImage::ConicGradient {
             from_angle: *from_angle,
             position: resolve_background_position(position, ctx),
-            stops: resolve_gradient_stops(stops, current_color, ctx),
+            stops: resolve_gradient_stops(stops, current_color, scheme, ctx),
             repeating: *repeating,
         },
     }

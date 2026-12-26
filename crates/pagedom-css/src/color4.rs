@@ -12,7 +12,160 @@ use std::f32::consts::PI;
 use cssparser::{Parser, Token, color};
 
 use crate::values::{ColorValue, parse_color};
-use crate::{Color, CssParseError};
+use crate::{Color, ColorScheme, CssParseError};
+
+/// Maximum recursion depth for relative-color channel math expressions.
+const MAX_CHANNEL_EXPR_DEPTH: usize = 32;
+
+/// Color space for CSS Color Level 5 relative color syntax (`<space>(from <color> ...)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelativeColorSpace {
+    Rgb,
+    Hsl,
+    Hwb,
+    Oklab,
+    Oklch,
+    Lab,
+    Lch,
+}
+
+impl RelativeColorSpace {
+    #[must_use]
+    const fn channel_names(self) -> [&'static str; 3] {
+        match self {
+            Self::Rgb => ["r", "g", "b"],
+            Self::Hsl => ["h", "s", "l"],
+            Self::Hwb => ["h", "w", "b"],
+            Self::Oklab | Self::Lab => ["l", "a", "b"],
+            Self::Oklch | Self::Lch => ["l", "c", "h"],
+        }
+    }
+
+    #[must_use]
+    const fn pct_scales(self) -> [f32; 3] {
+        match self {
+            Self::Rgb => [255.0, 255.0, 255.0],
+            Self::Hsl | Self::Hwb => [360.0, 100.0, 100.0],
+            Self::Oklab => [1.0, 0.4, 0.4],
+            Self::Oklch => [1.0, 0.4, 360.0],
+            Self::Lab => [100.0, 125.0, 125.0],
+            Self::Lch => [100.0, 150.0, 360.0],
+        }
+    }
+
+    #[must_use]
+    const fn hue_channel(self) -> Option<usize> {
+        match self {
+            Self::Hsl | Self::Hwb => Some(0),
+            Self::Oklch | Self::Lch => Some(2),
+            Self::Rgb | Self::Oklab | Self::Lab => None,
+        }
+    }
+}
+
+/// Arithmetic expression referencing relative-color channels (`r`, `g`, `b`, `h`, `s`, `l`, `w`, `c`, `a`, `alpha`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChannelExpr {
+    Num(f32),
+    /// Channel index: `0..=2` for color components, `3` for `alpha`.
+    Channel(u8),
+    Neg(Box<Self>),
+    Add(Box<Self>, Box<Self>),
+    Sub(Box<Self>, Box<Self>),
+    Mul(Box<Self>, Box<Self>),
+    Div(Box<Self>, Box<Self>),
+    Min(Vec<Self>),
+    Max(Vec<Self>),
+    Clamp {
+        min: Box<Self>,
+        val: Box<Self>,
+        max: Box<Self>,
+    },
+}
+
+impl ChannelExpr {
+    #[must_use]
+    pub fn eval(&self, channels: [f32; 4]) -> f32 {
+        let v = match self {
+            Self::Num(n) => *n,
+            Self::Channel(idx) => channels[(*idx as usize).min(3)],
+            Self::Neg(inner) => -inner.eval(channels),
+            Self::Add(a, b) => a.eval(channels) + b.eval(channels),
+            Self::Sub(a, b) => a.eval(channels) - b.eval(channels),
+            Self::Mul(a, b) => a.eval(channels) * b.eval(channels),
+            Self::Div(a, b) => {
+                let d = b.eval(channels);
+                if d.abs() < 1e-12 {
+                    0.0
+                } else {
+                    a.eval(channels) / d
+                }
+            }
+            Self::Min(items) => items
+                .iter()
+                .map(|i| i.eval(channels))
+                .fold(f32::INFINITY, f32::min),
+            Self::Max(items) => items
+                .iter()
+                .map(|i| i.eval(channels))
+                .fold(f32::NEG_INFINITY, f32::max),
+            Self::Clamp { min, val, max } => {
+                let lo = min.eval(channels);
+                let hi = max.eval(channels);
+                val.eval(channels).min(hi).max(lo)
+            }
+        };
+        if v.is_finite() { v } else { 0.0 }
+    }
+}
+
+/// Deferred CSS Color Level 5 relative color expression.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelativeColor {
+    pub space: RelativeColorSpace,
+    pub origin: ColorValue,
+    pub channels: [ChannelExpr; 3],
+    pub alpha: ChannelExpr,
+}
+
+impl RelativeColor {
+    /// Evaluates this relative color against `current_color` and `scheme`.
+    #[must_use]
+    pub fn resolve(&self, current_color: Color, scheme: ColorScheme) -> Color {
+        let origin_srgb = self.origin.to_srgb_with_scheme(current_color, scheme);
+        evaluate_relative(self.space, origin_srgb, &self.channels, &self.alpha)
+    }
+}
+
+/// Deferred `color-mix()` expression when at least one operand depends on `currentColor` / `light-dark()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeferredColorMix {
+    space: MixColorSpace,
+    hue_interp: HueInterpolation,
+    c1: ColorValue,
+    w1: f32,
+    c2: ColorValue,
+    w2: f32,
+    alpha_mult: f32,
+}
+
+impl DeferredColorMix {
+    /// Evaluates this deferred `color-mix()` against `current_color` and `scheme`.
+    #[must_use]
+    pub fn resolve(&self, current_color: Color, scheme: ColorScheme) -> Color {
+        let c1 = self.c1.to_srgb_with_scheme(current_color, scheme);
+        let c2 = self.c2.to_srgb_with_scheme(current_color, scheme);
+        mix_colors(
+            c1,
+            self.w1,
+            c2,
+            self.w2,
+            self.alpha_mult,
+            self.space,
+            self.hue_interp,
+        )
+    }
+}
 
 /// Target interpolation color space for `color-mix(in <space>, ...)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,8 +274,364 @@ pub(crate) fn parse_lch_args(input: &mut Parser<'_, '_>) -> Result<Color, CssPar
     Ok(srgb_f32_to_color(r, g, b, alpha))
 }
 
+/// Parses `light-dark(<color>, <color>)` arguments.
+pub(crate) fn parse_light_dark_args(
+    input: &mut Parser<'_, '_>,
+) -> Result<ColorValue, CssParseError> {
+    let light = parse_color(input)?;
+    input.expect_comma().map_err(|_| CssParseError)?;
+    let dark = parse_color(input)?;
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    Ok(ColorValue::LightDark(Box::new(light), Box::new(dark)))
+}
+
+/// Parses a CSS Color Level 5 relative color `from <origin> <c0> <c1> <c2> [/ <alpha>]`.
+pub(crate) fn parse_relative_color_args(
+    space: RelativeColorSpace,
+    input: &mut Parser<'_, '_>,
+) -> Result<ColorValue, CssParseError> {
+    input
+        .expect_ident_matching("from")
+        .map_err(|_| CssParseError)?;
+    let origin = parse_color(input)?;
+    let names = space.channel_names();
+    let scales = space.pct_scales();
+    let hue_idx = space.hue_channel();
+
+    let c0 = parse_channel_expr(input, names, scales[0], hue_idx == Some(0), 0)?;
+    let c1 = parse_channel_expr(input, names, scales[1], hue_idx == Some(1), 0)?;
+    let c2 = parse_channel_expr(input, names, scales[2], hue_idx == Some(2), 0)?;
+    let alpha = if input.is_exhausted() {
+        ChannelExpr::Channel(3)
+    } else {
+        input.expect_delim('/').map_err(|_| CssParseError)?;
+        parse_channel_expr(input, names, 1.0, false, 0)?
+    };
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+
+    match origin {
+        ColorValue::Color(c) => Ok(ColorValue::Color(evaluate_relative(
+            space,
+            c,
+            &[c0, c1, c2],
+            &alpha,
+        ))),
+        ColorValue::Cmyk(cmyk) => Ok(ColorValue::Color(evaluate_relative(
+            space,
+            cmyk.to_srgb(),
+            &[c0, c1, c2],
+            &alpha,
+        ))),
+        deferred => Ok(ColorValue::Relative(Box::new(RelativeColor {
+            space,
+            origin: deferred,
+            channels: [c0, c1, c2],
+            alpha,
+        }))),
+    }
+}
+
+fn evaluate_relative(
+    space: RelativeColorSpace,
+    origin: Color,
+    exprs: &[ChannelExpr; 3],
+    alpha_expr: &ChannelExpr,
+) -> Color {
+    let r = f32::from(origin.r) / 255.0;
+    let g = f32::from(origin.g) / 255.0;
+    let b = f32::from(origin.b) / 255.0;
+    let a = f32::from(origin.a) / 255.0;
+
+    let orig = match space {
+        RelativeColorSpace::Rgb => [r * 255.0, g * 255.0, b * 255.0, a],
+        RelativeColorSpace::Hsl => {
+            let (h, s, l) = srgb_to_hsl(r, g, b);
+            [h.unwrap_or(0.0), s, l, a]
+        }
+        RelativeColorSpace::Hwb => {
+            let (h, w, bl) = srgb_to_hwb(r, g, b);
+            [h.unwrap_or(0.0), w, bl, a]
+        }
+        RelativeColorSpace::Oklab => {
+            let (l, oa, ob) = srgb_to_oklab(r, g, b);
+            [l, oa, ob, a]
+        }
+        RelativeColorSpace::Oklch => {
+            let (l, c, h) = srgb_to_oklch(r, g, b);
+            [l, c, h.unwrap_or(0.0), a]
+        }
+        RelativeColorSpace::Lab => {
+            let (l, la, lb) = srgb_to_lab(r, g, b);
+            [l, la, lb, a]
+        }
+        RelativeColorSpace::Lch => {
+            let (l, c, h) = srgb_to_lch(r, g, b);
+            [l, c, h.unwrap_or(0.0), a]
+        }
+    };
+
+    let c0 = exprs[0].eval(orig);
+    let c1 = exprs[1].eval(orig);
+    let c2 = exprs[2].eval(orig);
+    let out_a = alpha_expr.eval(orig).clamp(0.0, 1.0);
+
+    let (or, og, ob) = match space {
+        RelativeColorSpace::Rgb => (
+            (c0 / 255.0).clamp(0.0, 1.0),
+            (c1 / 255.0).clamp(0.0, 1.0),
+            (c2 / 255.0).clamp(0.0, 1.0),
+        ),
+        RelativeColorSpace::Hsl => hsl_to_srgb(c0, c1.clamp(0.0, 100.0), c2.clamp(0.0, 100.0)),
+        RelativeColorSpace::Hwb => hwb_to_srgb(c0, c1.clamp(0.0, 100.0), c2.clamp(0.0, 100.0)),
+        RelativeColorSpace::Oklab => oklab_to_srgb(c0.clamp(0.0, 1.0), c1, c2),
+        RelativeColorSpace::Oklch => {
+            let l = c0.clamp(0.0, 1.0);
+            let c = c1.max(0.0);
+            let rad = c2.rem_euclid(360.0).to_radians();
+            oklab_to_srgb(l, c * rad.cos(), c * rad.sin())
+        }
+        RelativeColorSpace::Lab => lab_to_srgb(c0.clamp(0.0, 100.0), c1, c2),
+        RelativeColorSpace::Lch => {
+            let l = c0.clamp(0.0, 100.0);
+            let c = c1.max(0.0);
+            let rad = c2.rem_euclid(360.0).to_radians();
+            lab_to_srgb(l, c * rad.cos(), c * rad.sin())
+        }
+    };
+
+    srgb_f32_to_color(or, og, ob, out_a)
+}
+
+fn parse_channel_expr(
+    input: &mut Parser<'_, '_>,
+    names: [&'static str; 3],
+    pct_scale: f32,
+    is_hue: bool,
+    depth: usize,
+) -> Result<ChannelExpr, CssParseError> {
+    if depth > MAX_CHANNEL_EXPR_DEPTH {
+        return Err(CssParseError);
+    }
+    let tok = input.next().map_err(|_| CssParseError)?.clone();
+    match tok {
+        Token::Ident(ident) => {
+            if ident.eq_ignore_ascii_case("none") {
+                Ok(ChannelExpr::Num(0.0))
+            } else if ident.eq_ignore_ascii_case(names[0]) {
+                Ok(ChannelExpr::Channel(0))
+            } else if ident.eq_ignore_ascii_case(names[1]) {
+                Ok(ChannelExpr::Channel(1))
+            } else if ident.eq_ignore_ascii_case(names[2]) {
+                Ok(ChannelExpr::Channel(2))
+            } else if ident.eq_ignore_ascii_case("alpha") {
+                Ok(ChannelExpr::Channel(3))
+            } else {
+                Err(CssParseError)
+            }
+        }
+        Token::Number { value, .. } if value.is_finite() => Ok(ChannelExpr::Num(value)),
+        Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
+            Ok(ChannelExpr::Num(unit_value * pct_scale))
+        }
+        Token::Dimension { value, unit, .. } if value.is_finite() && is_hue => {
+            let deg = angle_to_deg(value, &unit)?;
+            Ok(ChannelExpr::Num(deg))
+        }
+        Token::Function(name) if name.eq_ignore_ascii_case("calc") => input
+            .parse_nested_block(|args| {
+                parse_channel_sum(args, names, pct_scale, is_hue, depth + 1)
+                    .and_then(|e| {
+                        args.skip_whitespace();
+                        if args.is_exhausted() {
+                            Ok(e)
+                        } else {
+                            Err(CssParseError)
+                        }
+                    })
+                    .map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        Token::Function(name) if name.eq_ignore_ascii_case("min") => input
+            .parse_nested_block(|args| {
+                let items = parse_channel_list(args, names, pct_scale, is_hue, depth + 1)
+                    .map_err(|_| args.new_custom_error(()))?;
+                Ok(ChannelExpr::Min(items))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        Token::Function(name) if name.eq_ignore_ascii_case("max") => input
+            .parse_nested_block(|args| {
+                let items = parse_channel_list(args, names, pct_scale, is_hue, depth + 1)
+                    .map_err(|_| args.new_custom_error(()))?;
+                Ok(ChannelExpr::Max(items))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        Token::Function(name) if name.eq_ignore_ascii_case("clamp") => input
+            .parse_nested_block(|args| {
+                let items = parse_channel_list(args, names, pct_scale, is_hue, depth + 1)
+                    .map_err(|_| args.new_custom_error(()))?;
+                if items.len() != 3 {
+                    return Err(args.new_custom_error(()));
+                }
+                let mut iter = items.into_iter();
+                let min = iter.next().unwrap();
+                let val = iter.next().unwrap();
+                let max = iter.next().unwrap();
+                Ok(ChannelExpr::Clamp {
+                    min: Box::new(min),
+                    val: Box::new(val),
+                    max: Box::new(max),
+                })
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        Token::ParenthesisBlock => input
+            .parse_nested_block(|args| {
+                parse_channel_sum(args, names, pct_scale, is_hue, depth + 1)
+                    .and_then(|e| {
+                        args.skip_whitespace();
+                        if args.is_exhausted() {
+                            Ok(e)
+                        } else {
+                            Err(CssParseError)
+                        }
+                    })
+                    .map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        _ => Err(CssParseError),
+    }
+}
+
+fn parse_channel_list(
+    input: &mut Parser<'_, '_>,
+    names: [&'static str; 3],
+    pct_scale: f32,
+    is_hue: bool,
+    depth: usize,
+) -> Result<Vec<ChannelExpr>, CssParseError> {
+    let mut items = Vec::new();
+    loop {
+        items.push(parse_channel_sum(input, names, pct_scale, is_hue, depth)?);
+        input.skip_whitespace();
+        if input.try_parse(Parser::expect_comma).is_err() {
+            break;
+        }
+    }
+    input.skip_whitespace();
+    if items.is_empty() || !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    Ok(items)
+}
+
+fn parse_channel_sum(
+    input: &mut Parser<'_, '_>,
+    names: [&'static str; 3],
+    pct_scale: f32,
+    is_hue: bool,
+    depth: usize,
+) -> Result<ChannelExpr, CssParseError> {
+    if depth > MAX_CHANNEL_EXPR_DEPTH {
+        return Err(CssParseError);
+    }
+    let mut left = parse_channel_product(input, names, pct_scale, is_hue, depth)?;
+    loop {
+        input.skip_whitespace();
+        let state = input.state();
+        match input.next() {
+            Ok(Token::Delim('+')) => {
+                let right = parse_channel_product(input, names, pct_scale, is_hue, depth)?;
+                left = ChannelExpr::Add(Box::new(left), Box::new(right));
+            }
+            Ok(Token::Delim('-')) => {
+                let right = parse_channel_product(input, names, pct_scale, is_hue, depth)?;
+                left = ChannelExpr::Sub(Box::new(left), Box::new(right));
+            }
+            _ => {
+                input.reset(&state);
+                break;
+            }
+        }
+    }
+    Ok(left)
+}
+
+fn parse_channel_product(
+    input: &mut Parser<'_, '_>,
+    names: [&'static str; 3],
+    pct_scale: f32,
+    is_hue: bool,
+    depth: usize,
+) -> Result<ChannelExpr, CssParseError> {
+    if depth > MAX_CHANNEL_EXPR_DEPTH {
+        return Err(CssParseError);
+    }
+    let mut left = parse_channel_unary(input, names, pct_scale, is_hue, depth)?;
+    loop {
+        input.skip_whitespace();
+        let state = input.state();
+        match input.next() {
+            Ok(Token::Delim('*')) => {
+                let right = parse_channel_unary(input, names, pct_scale, is_hue, depth)?;
+                left = ChannelExpr::Mul(Box::new(left), Box::new(right));
+            }
+            Ok(Token::Delim('/')) => {
+                let right = parse_channel_unary(input, names, pct_scale, is_hue, depth)?;
+                left = ChannelExpr::Div(Box::new(left), Box::new(right));
+            }
+            _ => {
+                input.reset(&state);
+                break;
+            }
+        }
+    }
+    Ok(left)
+}
+
+fn parse_channel_unary(
+    input: &mut Parser<'_, '_>,
+    names: [&'static str; 3],
+    pct_scale: f32,
+    is_hue: bool,
+    depth: usize,
+) -> Result<ChannelExpr, CssParseError> {
+    input.skip_whitespace();
+    let state = input.state();
+    if matches!(input.next(), Ok(Token::Delim('-'))) {
+        let inner = parse_channel_unary(input, names, pct_scale, is_hue, depth + 1)?;
+        return Ok(ChannelExpr::Neg(Box::new(inner)));
+    }
+    input.reset(&state);
+    if matches!(input.next(), Ok(Token::Delim('+'))) {
+        return parse_channel_unary(input, names, pct_scale, is_hue, depth + 1);
+    }
+    input.reset(&state);
+    parse_channel_expr(input, names, pct_scale, is_hue, depth)
+}
+
+fn angle_to_deg(value: f32, unit: &str) -> Result<f32, CssParseError> {
+    if unit.eq_ignore_ascii_case("deg") {
+        Ok(value)
+    } else if unit.eq_ignore_ascii_case("rad") {
+        Ok(value * (180.0 / PI))
+    } else if unit.eq_ignore_ascii_case("grad") {
+        Ok(value * 0.9)
+    } else if unit.eq_ignore_ascii_case("turn") {
+        Ok(value * 360.0)
+    } else {
+        Err(CssParseError)
+    }
+}
+
 /// Parses `color-mix(in <colorspace> [<hue-interp> hue], <color> [p%], <color> [p%])`.
-pub(crate) fn parse_color_mix_args(input: &mut Parser<'_, '_>) -> Result<Color, CssParseError> {
+/// Returns an immediate [`ColorValue::Color`] when both operands are concrete, or
+/// [`ColorValue::Mix`] when either operand depends on `currentColor` / `light-dark()`.
+pub(crate) fn parse_color_mix_args_value(
+    input: &mut Parser<'_, '_>,
+) -> Result<ColorValue, CssParseError> {
     input
         .expect_ident_matching("in")
         .map_err(|_| CssParseError)?;
@@ -156,15 +665,67 @@ pub(crate) fn parse_color_mix_args(input: &mut Parser<'_, '_>) -> Result<Color, 
     };
 
     input.expect_comma().map_err(|_| CssParseError)?;
-    let (c1, p1) = parse_mix_operand(input)?;
+    let (c1, p1) = parse_mix_operand_value(input)?;
     input.expect_comma().map_err(|_| CssParseError)?;
-    let (c2, p2) = parse_mix_operand(input)?;
+    let (c2, p2) = parse_mix_operand_value(input)?;
     if !input.is_exhausted() {
         return Err(CssParseError);
     }
 
     let (w1, w2, alpha_mult) = normalize_mix_percentages(p1, p2)?;
-    Ok(mix_colors(c1, w1, c2, w2, alpha_mult, space, hue_interp))
+    match (&c1, &c2) {
+        (ColorValue::Color(a), ColorValue::Color(b)) => Ok(ColorValue::Color(mix_colors(
+            *a, w1, *b, w2, alpha_mult, space, hue_interp,
+        ))),
+        (ColorValue::Cmyk(a), ColorValue::Color(b)) => Ok(ColorValue::Color(mix_colors(
+            a.to_srgb(),
+            w1,
+            *b,
+            w2,
+            alpha_mult,
+            space,
+            hue_interp,
+        ))),
+        (ColorValue::Color(a), ColorValue::Cmyk(b)) => Ok(ColorValue::Color(mix_colors(
+            *a,
+            w1,
+            b.to_srgb(),
+            w2,
+            alpha_mult,
+            space,
+            hue_interp,
+        ))),
+        (ColorValue::Cmyk(a), ColorValue::Cmyk(b)) => Ok(ColorValue::Color(mix_colors(
+            a.to_srgb(),
+            w1,
+            b.to_srgb(),
+            w2,
+            alpha_mult,
+            space,
+            hue_interp,
+        ))),
+        _ => Ok(ColorValue::Mix(Box::new(DeferredColorMix {
+            space,
+            hue_interp,
+            c1,
+            w1,
+            c2,
+            w2,
+            alpha_mult,
+        }))),
+    }
+}
+
+fn parse_mix_operand_value(
+    input: &mut Parser<'_, '_>,
+) -> Result<(ColorValue, Option<f32>), CssParseError> {
+    if let Ok(pct) = input.try_parse(parse_mix_percentage) {
+        let col = parse_color(input)?;
+        return Ok((col, Some(pct)));
+    }
+    let col = parse_color(input)?;
+    let pct = input.try_parse(parse_mix_percentage).ok();
+    Ok((col, pct))
 }
 
 fn parse_mix_color_space(ident: &str) -> Result<MixColorSpace, CssParseError> {
@@ -189,17 +750,6 @@ fn parse_mix_color_space(ident: &str) -> Result<MixColorSpace, CssParseError> {
     }
 }
 
-fn parse_mix_operand(input: &mut Parser<'_, '_>) -> Result<(Color, Option<f32>), CssParseError> {
-    // Either `<percentage> <color>` or `<color> [<percentage>]`.
-    if let Ok(pct) = input.try_parse(parse_mix_percentage) {
-        let col = parse_concrete_color(input)?;
-        return Ok((col, Some(pct)));
-    }
-    let col = parse_concrete_color(input)?;
-    let pct = input.try_parse(parse_mix_percentage).ok();
-    Ok((col, pct))
-}
-
 fn parse_mix_percentage(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError> {
     match input.next().map_err(|_| CssParseError)? {
         Token::Percentage { unit_value, .. } if unit_value.is_finite() => {
@@ -211,14 +761,6 @@ fn parse_mix_percentage(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError
             }
         }
         _ => Err(CssParseError),
-    }
-}
-
-fn parse_concrete_color(input: &mut Parser<'_, '_>) -> Result<Color, CssParseError> {
-    match parse_color(input)? {
-        ColorValue::Color(c) => Ok(c),
-        ColorValue::Cmyk(cmyk) => Ok(cmyk.to_srgb()),
-        ColorValue::CurrentColor => Err(CssParseError),
     }
 }
 
@@ -587,6 +1129,18 @@ fn srgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
     let oa = 1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s;
     let ob = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s;
     (ol, oa, ob)
+}
+
+fn srgb_to_oklch(r: f32, g: f32, b: f32) -> (f32, f32, Option<f32>) {
+    let (l, a, ob) = srgb_to_oklab(r, g, b);
+    let (c, h) = rect_to_polar(a, ob);
+    (l, c, h)
+}
+
+fn srgb_to_lch(r: f32, g: f32, b: f32) -> (f32, f32, Option<f32>) {
+    let (l, a, lb) = srgb_to_lab(r, g, b);
+    let (c, h) = rect_to_polar(a, lb);
+    (l, c, h)
 }
 
 #[allow(clippy::excessive_precision)]

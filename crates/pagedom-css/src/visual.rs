@@ -602,6 +602,132 @@ pub fn compute_transform_matrix(
     mul_affine(m, [1.0, 0.0, 0.0, 1.0, -ox, -oy])
 }
 
+/// Parses CSS `translate: none | <length-percentage> [<length-percentage> [<length>]]`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if invalid.
+pub fn parse_translate(
+    input: &mut Parser<'_, '_>,
+) -> Result<Option<(Length, Length)>, CssParseError> {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        return if input.is_exhausted() {
+            Ok(None)
+        } else {
+            Err(CssParseError)
+        };
+    }
+    let tx = parse_length(input)?;
+    let ty = if input.is_exhausted() {
+        Length::Zero
+    } else {
+        parse_length(input)?
+    };
+    if !input.is_exhausted() {
+        // Optional 3rd Z length (accepted for 3D syntax compatibility, ignored in 2D PDF).
+        let _tz = parse_length(input)?;
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+    }
+    Ok(Some((tx, ty)))
+}
+
+/// Parses CSS `scale: none | <number-or-percentage>{1,3}`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if invalid.
+pub fn parse_scale(input: &mut Parser<'_, '_>) -> Result<Option<(f32, f32)>, CssParseError> {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        return if input.is_exhausted() {
+            Ok(None)
+        } else {
+            Err(CssParseError)
+        };
+    }
+    let parse_factor = |p: &mut Parser<'_, '_>| -> Result<f32, CssParseError> {
+        match p.next().map_err(|_| CssParseError)? {
+            Token::Number { value, .. } if value.is_finite() => Ok(*value),
+            Token::Percentage { unit_value, .. } if unit_value.is_finite() => Ok(*unit_value),
+            _ => Err(CssParseError),
+        }
+    };
+    let sx = parse_factor(input)?;
+    let sy = if input.is_exhausted() {
+        sx
+    } else {
+        parse_factor(input)?
+    };
+    if !input.is_exhausted() {
+        let _sz = parse_factor(input)?;
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+    }
+    Ok(Some((sx, sy)))
+}
+
+/// Parses CSS `rotate: none | <angle> | [x | y | z] <angle> | <number>{3} <angle>`.
+///
+/// Returns `Ok(Some(radians))` for 2D / z-axis rotations.
+///
+/// # Errors
+/// Returns [`CssParseError`] if invalid.
+pub fn parse_rotate(input: &mut Parser<'_, '_>) -> Result<Option<f32>, CssParseError> {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        return if input.is_exhausted() {
+            Ok(None)
+        } else {
+            Err(CssParseError)
+        };
+    }
+    if let Ok(deg) = input.try_parse(parse_angle_deg) {
+        return if input.is_exhausted() {
+            Ok(Some(deg.to_radians()))
+        } else {
+            Err(CssParseError)
+        };
+    }
+    // Axis keyword: x | y | z <angle>
+    if let Ok(axis) = input.try_parse(|p| {
+        let ident = p.expect_ident().map_err(|_| CssParseError)?;
+        if ident.eq_ignore_ascii_case("x") {
+            Ok('x')
+        } else if ident.eq_ignore_ascii_case("y") {
+            Ok('y')
+        } else if ident.eq_ignore_ascii_case("z") {
+            Ok('z')
+        } else {
+            Err(CssParseError)
+        }
+    }) {
+        let deg = parse_angle_deg(input)?;
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
+        return Ok(Some(if axis == 'z' { deg.to_radians() } else { 0.0 }));
+    }
+    // Arbitrary axis vector: <number> <number> <number> <angle>
+    let parse_num = |p: &mut Parser<'_, '_>| -> Result<f32, CssParseError> {
+        match p.next().map_err(|_| CssParseError)? {
+            Token::Number { value, .. } if value.is_finite() => Ok(*value),
+            _ => Err(CssParseError),
+        }
+    };
+    let ax = parse_num(input)?;
+    let ay = parse_num(input)?;
+    let az = parse_num(input)?;
+    let deg = parse_angle_deg(input)?;
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
+    if ax.abs() < 1e-6 && ay.abs() < 1e-6 && az.abs() > 1e-6 {
+        let signed = if az >= 0.0 { deg } else { -deg };
+        Ok(Some(signed.to_radians()))
+    } else {
+        Ok(Some(0.0))
+    }
+}
+
 /// Returns `true` if a 2D affine matrix is effectively the identity transform.
 #[must_use]
 pub fn is_identity_affine(m: [f32; 6]) -> bool {
@@ -1522,12 +1648,12 @@ fn parse_color_stop_list(
             None
         };
         stops.push(RawGradientStop {
-            color,
+            color: color.clone(),
             position: pos1,
         });
         if let Some(p2) = pos2 {
             stops.push(RawGradientStop {
-                color,
+                color: color.clone(),
                 position: Some(p2),
             });
         }

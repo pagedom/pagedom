@@ -134,6 +134,18 @@ pub enum CalcExpr {
 }
 
 impl CalcExpr {
+    /// Returns `true` if this expression does not contain any percentage term.
+    #[must_use]
+    pub fn is_percent_free(&self) -> bool {
+        match self {
+            Self::Linear { percent, .. } => *percent == 0.0,
+            Self::Min(items) | Self::Max(items) => items.iter().all(Self::is_percent_free),
+            Self::Clamp { min, val, max } => {
+                min.is_percent_free() && val.is_percent_free() && max.is_percent_free()
+            }
+        }
+    }
+
     /// Evaluates this expression into PDF points given `em`, `rem`, and `percent_base`.
     #[must_use]
     pub fn resolve(&self, em_font_size: Pt, rem_font_size: Pt, percent_base: Pt) -> Pt {

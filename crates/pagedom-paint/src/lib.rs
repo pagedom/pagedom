@@ -232,6 +232,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         (None, None, page.style.size, page.links.clone())
     };
 
+    let mut filter_stack: Vec<(usize, pagedom_css::ColorMatrix)> = Vec::new();
     for fragment in &page.fragments {
         match &fragment.kind {
             FragmentKind::Box {
@@ -450,6 +451,14 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             FragmentKind::PopBlendMode => commands.push(DrawCommand::PopBlendMode),
             FragmentKind::PushTransform(m) => commands.push(DrawCommand::PushTransform(*m)),
             FragmentKind::PopTransform => commands.push(DrawCommand::PopTransform),
+            FragmentKind::PushFilter(mat) => {
+                filter_stack.push((commands.len(), *mat));
+            }
+            FragmentKind::PopFilter => {
+                if let Some((start, mat)) = filter_stack.pop() {
+                    apply_color_matrix_to_commands(&mut commands[start..], mat);
+                }
+            }
         }
     }
 
@@ -472,6 +481,47 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         bleed_box,
         commands,
         links,
+    }
+}
+
+/// Transforms all vector colors inside `cmds` through `mat` and suppresses any CMYK override
+/// so filtered elements always honor their CSS filter in both sRGB and CMYK documents.
+fn apply_color_matrix_to_commands(cmds: &mut [DrawCommand], mat: pagedom_css::ColorMatrix) {
+    for cmd in cmds {
+        match cmd {
+            DrawCommand::FillRect { color, .. }
+            | DrawCommand::FillRoundedRect { color, .. }
+            | DrawCommand::FillRoundedRing { color, .. }
+            | DrawCommand::StrokeRoundedRect { color, .. }
+            | DrawCommand::StrokeLine { color, .. }
+            | DrawCommand::StrokeWavyLine { color, .. } => {
+                *color = mat.apply(*color);
+            }
+            DrawCommand::FillLinearGradient { stops, .. }
+            | DrawCommand::FillRadialGradient { stops, .. }
+            | DrawCommand::FillConicGradient { stops, .. } => {
+                for (_, c) in stops {
+                    *c = mat.apply(*c);
+                }
+            }
+            DrawCommand::DrawGlyphRun { run, .. } => {
+                run.color = mat.apply(run.color);
+            }
+            DrawCommand::SetActiveCmyk(opt) => {
+                *opt = None;
+            }
+            DrawCommand::DrawImage { .. }
+            | DrawCommand::PushClip { .. }
+            | DrawCommand::PushClipPath { .. }
+            | DrawCommand::PushClipOut { .. }
+            | DrawCommand::PopClip
+            | DrawCommand::PushOpacity(_)
+            | DrawCommand::PopOpacity
+            | DrawCommand::PushBlendMode(_)
+            | DrawCommand::PopBlendMode
+            | DrawCommand::PushTransform(_)
+            | DrawCommand::PopTransform => {}
+        }
     }
 }
 

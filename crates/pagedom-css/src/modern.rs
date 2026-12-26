@@ -6,6 +6,7 @@
 use cssparser::{Parser, Token};
 
 use crate::values::{BorderRadiusLengths, Length, parse_border_radius, parse_length};
+use crate::values::{ColorValue, parse_color};
 use crate::visual::{
     BackgroundPosition, LengthOrPercent, RawBackgroundPosition, parse_position_2d,
 };
@@ -1112,6 +1113,430 @@ pub fn parse_font_variation_settings(
         return Err(CssParseError);
     }
     Ok(variations)
+}
+
+// ---------------------------------------------------------------------------
+// CSS Filter Effects Level 1 (Vector / PDF-Native Subset)
+// ---------------------------------------------------------------------------
+
+/// Maximum number of chained filter functions allowed in a single `filter` declaration.
+const MAX_FILTER_OPS: usize = 32;
+
+/// Un-resolved CSS `filter` operation before cascade.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawFilterOp {
+    Opacity(f32),
+    Grayscale(f32),
+    Sepia(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Invert(f32),
+    Saturate(f32),
+    /// Rotation angle in degrees.
+    HueRotate(f32),
+    DropShadow {
+        offset_x: Length,
+        offset_y: Length,
+        blur: Length,
+        color: ColorValue,
+    },
+}
+
+/// Resolved CSS `filter` operation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FilterOp {
+    Opacity(f32),
+    Grayscale(f32),
+    Sepia(f32),
+    Brightness(f32),
+    Contrast(f32),
+    Invert(f32),
+    Saturate(f32),
+    /// Rotation angle in degrees.
+    HueRotate(f32),
+    DropShadow {
+        offset_x: Pt,
+        offset_y: Pt,
+        blur: Pt,
+        color: Color,
+    },
+}
+
+/// W3C Filter Effects Level 1 5×4 row-major color matrix operating on normalized sRGB `[0..=1]`.
+///
+/// ```text
+/// R' = m[0]*R + m[1]*G + m[2]*B + m[3]*A + m[4]
+/// G' = m[5]*R + m[6]*G + m[7]*B + m[8]*A + m[9]
+/// B' = m[10]*R + m[11]*G + m[12]*B + m[13]*A + m[14]
+/// A' = m[15]*R + m[16]*G + m[17]*B + m[18]*A + m[19]
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorMatrix(pub [f32; 20]);
+
+impl Default for ColorMatrix {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl ColorMatrix {
+    pub const IDENTITY: Self = Self([
+        1.0, 0.0, 0.0, 0.0, 0.0, // R
+        0.0, 1.0, 0.0, 0.0, 0.0, // G
+        0.0, 0.0, 1.0, 0.0, 0.0, // B
+        0.0, 0.0, 0.0, 1.0, 0.0, // A
+    ]);
+
+    /// Returns `true` if this matrix is effectively the identity matrix.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.0
+            .iter()
+            .zip(Self::IDENTITY.0.iter())
+            .all(|(a, b)| (a - b).abs() < 1e-6)
+    }
+
+    /// Composes `self` (applied *after*) with `inner` (applied *first*): `self * inner`.
+    #[must_use]
+    pub fn multiply(self, inner: Self) -> Self {
+        let a = self.0;
+        let b = inner.0;
+        let mut out = [0.0_f32; 20];
+        for row in 0..4 {
+            let r = row * 5;
+            for col in 0..4 {
+                out[r + col] = a[r] * b[col]
+                    + a[r + 1] * b[5 + col]
+                    + a[r + 2] * b[10 + col]
+                    + a[r + 3] * b[15 + col];
+            }
+            out[r + 4] =
+                a[r] * b[4] + a[r + 1] * b[9] + a[r + 2] * b[14] + a[r + 3] * b[19] + a[r + 4];
+        }
+        Self(out)
+    }
+
+    /// Transforms an sRGB [`Color`] through this 5×4 matrix, clamping each channel to `0..=255`.
+    #[must_use]
+    pub fn apply(self, color: Color) -> Color {
+        let mat = self.0;
+        let r = f32::from(color.r) / 255.0;
+        let g = f32::from(color.g) / 255.0;
+        let b = f32::from(color.b) / 255.0;
+        let a = f32::from(color.a) / 255.0;
+
+        let nr = (mat[0] * r + mat[1] * g + mat[2] * b + mat[3] * a + mat[4]).clamp(0.0, 1.0);
+        let ng = (mat[5] * r + mat[6] * g + mat[7] * b + mat[8] * a + mat[9]).clamp(0.0, 1.0);
+        let nb = (mat[10] * r + mat[11] * g + mat[12] * b + mat[13] * a + mat[14]).clamp(0.0, 1.0);
+        let na = (mat[15] * r + mat[16] * g + mat[17] * b + mat[18] * a + mat[19]).clamp(0.0, 1.0);
+
+        Color::rgba(
+            (nr * 255.0).round() as u8,
+            (ng * 255.0).round() as u8,
+            (nb * 255.0).round() as u8,
+            (na * 255.0).round() as u8,
+        )
+    }
+
+    /// W3C Filter Effects Level 1 `grayscale(amount)` matrix.
+    #[must_use]
+    pub fn grayscale(amount: f32) -> Self {
+        let a = amount.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        Self([
+            0.2126 + 0.7874 * inv,
+            0.7152 - 0.7152 * inv,
+            0.0722 - 0.0722 * inv,
+            0.0,
+            0.0,
+            0.2126 - 0.2126 * inv,
+            0.7152 + 0.2848 * inv,
+            0.0722 - 0.0722 * inv,
+            0.0,
+            0.0,
+            0.2126 - 0.2126 * inv,
+            0.7152 - 0.7152 * inv,
+            0.0722 + 0.9278 * inv,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ])
+    }
+
+    /// W3C Filter Effects Level 1 `sepia(amount)` matrix.
+    #[must_use]
+    pub fn sepia(amount: f32) -> Self {
+        let a = amount.clamp(0.0, 1.0);
+        let inv = 1.0 - a;
+        Self([
+            0.393 + 0.607 * inv,
+            0.769 - 0.769 * inv,
+            0.189 - 0.189 * inv,
+            0.0,
+            0.0,
+            0.349 - 0.349 * inv,
+            0.686 + 0.314 * inv,
+            0.168 - 0.168 * inv,
+            0.0,
+            0.0,
+            0.272 - 0.272 * inv,
+            0.534 - 0.534 * inv,
+            0.131 + 0.869 * inv,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ])
+    }
+
+    /// W3C Filter Effects Level 1 `brightness(amount)` matrix.
+    #[must_use]
+    pub fn brightness(amount: f32) -> Self {
+        let k = amount.max(0.0);
+        Self([
+            k, 0.0, 0.0, 0.0, 0.0, // R
+            0.0, k, 0.0, 0.0, 0.0, // G
+            0.0, 0.0, k, 0.0, 0.0, // B
+            0.0, 0.0, 0.0, 1.0, 0.0, // A
+        ])
+    }
+
+    /// W3C Filter Effects Level 1 `contrast(amount)` matrix.
+    #[must_use]
+    pub fn contrast(amount: f32) -> Self {
+        let k = amount.max(0.0);
+        let offset = 0.5 * (1.0 - k);
+        Self([
+            k, 0.0, 0.0, 0.0, offset, // R
+            0.0, k, 0.0, 0.0, offset, // G
+            0.0, 0.0, k, 0.0, offset, // B
+            0.0, 0.0, 0.0, 1.0, 0.0, // A
+        ])
+    }
+
+    /// W3C Filter Effects Level 1 `invert(amount)` matrix.
+    #[must_use]
+    pub fn invert(amount: f32) -> Self {
+        let a = amount.clamp(0.0, 1.0);
+        let s = 1.0 - 2.0 * a;
+        Self([
+            s, 0.0, 0.0, 0.0, a, // R
+            0.0, s, 0.0, 0.0, a, // G
+            0.0, 0.0, s, 0.0, a, // B
+            0.0, 0.0, 0.0, 1.0, 0.0, // A
+        ])
+    }
+
+    /// W3C Filter Effects Level 1 `saturate(amount)` matrix.
+    #[must_use]
+    pub fn saturate(amount: f32) -> Self {
+        let s = amount.max(0.0);
+        Self([
+            0.213 + 0.787 * s,
+            0.715 - 0.715 * s,
+            0.072 - 0.072 * s,
+            0.0,
+            0.0,
+            0.213 - 0.213 * s,
+            0.715 + 0.285 * s,
+            0.072 - 0.072 * s,
+            0.0,
+            0.0,
+            0.213 - 0.213 * s,
+            0.715 - 0.715 * s,
+            0.072 + 0.928 * s,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ])
+    }
+
+    /// W3C Filter Effects Level 1 `hue-rotate(deg)` matrix.
+    #[must_use]
+    pub fn hue_rotate(deg: f32) -> Self {
+        let (s, c) = deg.to_radians().sin_cos();
+        Self([
+            0.213 + c * 0.787 - s * 0.213,
+            0.715 - c * 0.715 - s * 0.715,
+            0.072 - c * 0.072 + s * 0.928,
+            0.0,
+            0.0,
+            0.213 - c * 0.213 + s * 0.143,
+            0.715 + c * 0.285 + s * 0.140,
+            0.072 - c * 0.072 - s * 0.283,
+            0.0,
+            0.0,
+            0.213 - c * 0.213 - s * 0.787,
+            0.715 - c * 0.715 + s * 0.715,
+            0.072 + c * 0.928 + s * 0.072,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+        ])
+    }
+}
+
+/// Composes all color-matrix operations in `ops` in author order.
+/// Returns `None` if no color-matrix operation is present or the product is identity.
+#[must_use]
+pub fn compose_filter_color_matrix(ops: &[FilterOp]) -> Option<ColorMatrix> {
+    let mut acc: Option<ColorMatrix> = None;
+    for op in ops {
+        let mat = match *op {
+            FilterOp::Grayscale(a) => ColorMatrix::grayscale(a),
+            FilterOp::Sepia(a) => ColorMatrix::sepia(a),
+            FilterOp::Brightness(a) => ColorMatrix::brightness(a),
+            FilterOp::Contrast(a) => ColorMatrix::contrast(a),
+            FilterOp::Invert(a) => ColorMatrix::invert(a),
+            FilterOp::Saturate(a) => ColorMatrix::saturate(a),
+            FilterOp::HueRotate(deg) => ColorMatrix::hue_rotate(deg),
+            FilterOp::Opacity(_) | FilterOp::DropShadow { .. } => continue,
+        };
+        acc = Some(match acc {
+            None => mat,
+            Some(prev) => mat.multiply(prev),
+        });
+    }
+    acc.filter(|m| !m.is_identity())
+}
+
+/// Returns the combined opacity multiplier from all `FilterOp::Opacity` operations.
+#[must_use]
+pub fn compose_filter_opacity(ops: &[FilterOp]) -> f32 {
+    let mut alpha = 1.0_f32;
+    for op in ops {
+        if let FilterOp::Opacity(a) = *op {
+            alpha *= a.clamp(0.0, 1.0);
+        }
+    }
+    alpha.clamp(0.0, 1.0)
+}
+
+/// Parses CSS `filter: none | <filter-function>+`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if any filter function is unsupported or malformed.
+pub fn parse_filter(input: &mut Parser<'_, '_>) -> Result<Vec<RawFilterOp>, CssParseError> {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        return if input.is_exhausted() {
+            Ok(Vec::new())
+        } else {
+            Err(CssParseError)
+        };
+    }
+
+    let mut ops = Vec::new();
+    while !input.is_exhausted() {
+        if ops.len() >= MAX_FILTER_OPS {
+            return Err(CssParseError);
+        }
+        let fn_name = match input.next().map_err(|_| CssParseError)? {
+            Token::Function(name) => name.to_ascii_lowercase(),
+            _ => return Err(CssParseError),
+        };
+        let op = input
+            .parse_nested_block(|args| {
+                parse_filter_fn_args(&fn_name, args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+        ops.push(op);
+    }
+    if ops.is_empty() {
+        Err(CssParseError)
+    } else {
+        Ok(ops)
+    }
+}
+
+fn parse_filter_fn_args(
+    name: &str,
+    input: &mut Parser<'_, '_>,
+) -> Result<RawFilterOp, CssParseError> {
+    let parse_opt_num_pct = |p: &mut Parser<'_, '_>, clamp01: bool| -> Result<f32, CssParseError> {
+        p.skip_whitespace();
+        if p.is_exhausted() {
+            return Ok(1.0);
+        }
+        let v = match p.next().map_err(|_| CssParseError)? {
+            Token::Number { value, .. } if value.is_finite() => *value,
+            Token::Percentage { unit_value, .. } if unit_value.is_finite() => *unit_value,
+            _ => return Err(CssParseError),
+        };
+        p.skip_whitespace();
+        if !p.is_exhausted() {
+            return Err(CssParseError);
+        }
+        if v < 0.0 {
+            return Err(CssParseError);
+        }
+        Ok(if clamp01 { v.clamp(0.0, 1.0) } else { v })
+    };
+
+    match name {
+        "opacity" => parse_opt_num_pct(input, true).map(RawFilterOp::Opacity),
+        "grayscale" => parse_opt_num_pct(input, true).map(RawFilterOp::Grayscale),
+        "sepia" => parse_opt_num_pct(input, true).map(RawFilterOp::Sepia),
+        "brightness" => parse_opt_num_pct(input, false).map(RawFilterOp::Brightness),
+        "contrast" => parse_opt_num_pct(input, false).map(RawFilterOp::Contrast),
+        "invert" => parse_opt_num_pct(input, true).map(RawFilterOp::Invert),
+        "saturate" => parse_opt_num_pct(input, false).map(RawFilterOp::Saturate),
+        "hue-rotate" => {
+            input.skip_whitespace();
+            if input.is_exhausted() {
+                return Ok(RawFilterOp::HueRotate(0.0));
+            }
+            let deg = crate::visual::parse_angle_deg(input)?;
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(CssParseError);
+            }
+            Ok(RawFilterOp::HueRotate(deg))
+        }
+        "drop-shadow" => {
+            let mut color: Option<ColorValue> = None;
+            if let Ok(c) = input.try_parse(parse_color) {
+                color = Some(c);
+            }
+            let offset_x = parse_length(input)?;
+            let offset_y = parse_length(input)?;
+            let blur = input.try_parse(parse_length).unwrap_or(Length::Zero);
+            if matches!(blur, Length::Pt(v) | Length::Px(v) | Length::Mm(v) | Length::Cm(v) | Length::In(v) | Length::Pc(v) | Length::Q(v) | Length::Em(v) | Length::Rem(v) if v < 0.0)
+            {
+                return Err(CssParseError);
+            }
+            if color.is_none()
+                && let Ok(c) = input.try_parse(parse_color)
+            {
+                color = Some(c);
+            }
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(CssParseError);
+            }
+            Ok(RawFilterOp::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                color: color.unwrap_or(ColorValue::CurrentColor),
+            })
+        }
+        _ => Err(CssParseError),
+    }
 }
 
 #[cfg(test)]

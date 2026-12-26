@@ -578,6 +578,10 @@ pub enum FragmentKind {
     PushTransform([f32; 6]),
     /// Pops the most recently pushed transformation matrix.
     PopTransform,
+    /// Pushes a W3C 5×4 sRGB color-matrix filter.
+    PushFilter(pagedom_css::ColorMatrix),
+    /// Pops the most recently pushed color-matrix filter.
+    PopFilter,
 }
 
 /// A single positioned fragment placed onto a specific page.

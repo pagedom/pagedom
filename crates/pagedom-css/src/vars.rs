@@ -13,6 +13,50 @@ const MAX_VAR_DEPTH: usize = 32;
 /// Maximum byte size of a single expanded declaration value (defends against billion-laughs).
 const MAX_EXPANDED_BYTES: usize = 16 * 1024;
 
+/// Collects all `--*` custom property names directly referenced by `var(--name ...)` inside `raw`.
+pub(crate) fn collect_var_refs(raw: &str, out: &mut Vec<String>) {
+    if !slice_might_contain_var(raw) {
+        return;
+    }
+    let mut input = ParserInput::new(raw);
+    let mut parser = Parser::new(&mut input);
+    scan_var_refs(&mut parser, 0, out);
+}
+
+fn scan_var_refs(input: &mut Parser<'_, '_>, depth: usize, out: &mut Vec<String>) {
+    if depth >= MAX_VAR_DEPTH {
+        while input.next().is_ok() {}
+        return;
+    }
+    while let Ok(token) = input.next() {
+        match token {
+            Token::Function(name) if name.eq_ignore_ascii_case("var") => {
+                let _ = input.parse_nested_block(|args| {
+                    args.skip_whitespace();
+                    if let Ok(Token::Ident(ident)) = args.next()
+                        && ident.starts_with("--")
+                    {
+                        out.push(ident.to_string());
+                    }
+                    // Also scan fallback tokens for nested `var(...)`.
+                    scan_var_refs(args, depth + 1, out);
+                    Ok::<(), cssparser::ParseError<'_, ()>>(())
+                });
+            }
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let _ = input.parse_nested_block(|nested| {
+                    scan_var_refs(nested, depth + 1, out);
+                    Ok::<(), cssparser::ParseError<'_, ()>>(())
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Fast ASCII case-insensitive check for `"var("` in a raw CSS slice.
 #[must_use]
 pub(crate) fn slice_might_contain_var(raw: &str) -> bool {

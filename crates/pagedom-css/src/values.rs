@@ -167,36 +167,73 @@ impl BoxLengths {
     }
 }
 
-/// Un-resolved CSS color value (supports `currentColor` and `device-cmyk()`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Un-resolved CSS color value (supports `currentColor`, `device-cmyk()`, `light-dark()`,
+/// relative color syntax, and deferred `color-mix()`).
+#[derive(Debug, Clone, PartialEq)]
 pub enum ColorValue {
     Color(Color),
     Cmyk(crate::modern::CmykColor),
     CurrentColor,
+    LightDark(Box<Self>, Box<Self>),
+    Relative(Box<crate::color4::RelativeColor>),
+    Mix(Box<crate::color4::DeferredColorMix>),
 }
 
 impl ColorValue {
-    /// Resolves to `(srgb_color, optional_cmyk)`.
+    /// Resolves to `(srgb_color, optional_cmyk)` assuming [`crate::ColorScheme::Light`].
     #[must_use]
     pub fn resolve(
-        self,
+        &self,
         current_color: Color,
         current_cmyk: Option<crate::modern::CmykColor>,
     ) -> (Color, Option<crate::modern::CmykColor>) {
+        self.resolve_with_scheme(current_color, current_cmyk, crate::ColorScheme::Light)
+    }
+
+    /// Resolves to `(srgb_color, optional_cmyk)` using both `currentColor` and `color-scheme`.
+    #[must_use]
+    pub fn resolve_with_scheme(
+        &self,
+        current_color: Color,
+        current_cmyk: Option<crate::modern::CmykColor>,
+        scheme: crate::ColorScheme,
+    ) -> (Color, Option<crate::modern::CmykColor>) {
         match self {
-            Self::Color(c) => (c, None),
-            Self::Cmyk(cmyk) => (cmyk.to_srgb(), Some(cmyk)),
+            Self::Color(c) => (*c, None),
+            Self::Cmyk(cmyk) => (cmyk.to_srgb(), Some(*cmyk)),
             Self::CurrentColor => (current_color, current_cmyk),
+            Self::LightDark(light, dark) => match scheme {
+                crate::ColorScheme::Light => {
+                    light.resolve_with_scheme(current_color, current_cmyk, scheme)
+                }
+                crate::ColorScheme::Dark => {
+                    dark.resolve_with_scheme(current_color, current_cmyk, scheme)
+                }
+            },
+            Self::Relative(rel) => (rel.resolve(current_color, scheme), None),
+            Self::Mix(mix) => (mix.resolve(current_color, scheme), None),
         }
     }
 
-    /// Resolves to an sRGB [`Color`] fallback.
+    /// Resolves to an sRGB [`Color`] fallback assuming [`crate::ColorScheme::Light`].
     #[must_use]
-    pub fn to_srgb(self, current_color: Color) -> Color {
+    pub fn to_srgb(&self, current_color: Color) -> Color {
+        self.to_srgb_with_scheme(current_color, crate::ColorScheme::Light)
+    }
+
+    /// Resolves to an sRGB [`Color`] using both `currentColor` and `color-scheme`.
+    #[must_use]
+    pub fn to_srgb_with_scheme(&self, current_color: Color, scheme: crate::ColorScheme) -> Color {
         match self {
-            Self::Color(c) => c,
+            Self::Color(c) => *c,
             Self::Cmyk(cmyk) => cmyk.to_srgb(),
             Self::CurrentColor => current_color,
+            Self::LightDark(light, dark) => match scheme {
+                crate::ColorScheme::Light => light.to_srgb_with_scheme(current_color, scheme),
+                crate::ColorScheme::Dark => dark.to_srgb_with_scheme(current_color, scheme),
+            },
+            Self::Relative(rel) => rel.resolve(current_color, scheme),
+            Self::Mix(mix) => mix.resolve(current_color, scheme),
         }
     }
 }
@@ -412,6 +449,7 @@ pub fn parse_box_shorthand(
 ///
 /// # Errors
 /// Returns [`CssParseError`] if the input does not represent a supported CSS color.
+#[allow(clippy::too_many_lines)]
 pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseError> {
     let token = input.next().map_err(|_| CssParseError)?.clone();
     match token {
@@ -440,57 +478,125 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
         {
             input
                 .parse_nested_block(|args| {
-                    parse_rgb_args(args).map_err(|_| args.new_custom_error(()))
+                    if starts_with_from(args) {
+                        crate::color4::parse_relative_color_args(
+                            crate::color4::RelativeColorSpace::Rgb,
+                            args,
+                        )
+                        .map_err(|_| args.new_custom_error(()))
+                    } else {
+                        parse_rgb_args(args)
+                            .map(ColorValue::Color)
+                            .map_err(|_| args.new_custom_error(()))
+                    }
                 })
                 .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-                .map(ColorValue::Color)
         }
         Token::Function(name)
             if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") =>
         {
             input
                 .parse_nested_block(|args| {
-                    crate::color4::parse_hsl_args(args).map_err(|_| args.new_custom_error(()))
+                    if starts_with_from(args) {
+                        crate::color4::parse_relative_color_args(
+                            crate::color4::RelativeColorSpace::Hsl,
+                            args,
+                        )
+                        .map_err(|_| args.new_custom_error(()))
+                    } else {
+                        crate::color4::parse_hsl_args(args)
+                            .map(ColorValue::Color)
+                            .map_err(|_| args.new_custom_error(()))
+                    }
                 })
                 .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-                .map(ColorValue::Color)
         }
         Token::Function(name) if name.eq_ignore_ascii_case("hwb") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_hwb_args(args).map_err(|_| args.new_custom_error(()))
+                if starts_with_from(args) {
+                    crate::color4::parse_relative_color_args(
+                        crate::color4::RelativeColorSpace::Hwb,
+                        args,
+                    )
+                    .map_err(|_| args.new_custom_error(()))
+                } else {
+                    crate::color4::parse_hwb_args(args)
+                        .map(ColorValue::Color)
+                        .map_err(|_| args.new_custom_error(()))
+                }
             })
-            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-            .map(ColorValue::Color),
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("oklab") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_oklab_args(args).map_err(|_| args.new_custom_error(()))
+                if starts_with_from(args) {
+                    crate::color4::parse_relative_color_args(
+                        crate::color4::RelativeColorSpace::Oklab,
+                        args,
+                    )
+                    .map_err(|_| args.new_custom_error(()))
+                } else {
+                    crate::color4::parse_oklab_args(args)
+                        .map(ColorValue::Color)
+                        .map_err(|_| args.new_custom_error(()))
+                }
             })
-            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-            .map(ColorValue::Color),
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("oklch") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_oklch_args(args).map_err(|_| args.new_custom_error(()))
+                if starts_with_from(args) {
+                    crate::color4::parse_relative_color_args(
+                        crate::color4::RelativeColorSpace::Oklch,
+                        args,
+                    )
+                    .map_err(|_| args.new_custom_error(()))
+                } else {
+                    crate::color4::parse_oklch_args(args)
+                        .map(ColorValue::Color)
+                        .map_err(|_| args.new_custom_error(()))
+                }
             })
-            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-            .map(ColorValue::Color),
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("lab") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_lab_args(args).map_err(|_| args.new_custom_error(()))
+                if starts_with_from(args) {
+                    crate::color4::parse_relative_color_args(
+                        crate::color4::RelativeColorSpace::Lab,
+                        args,
+                    )
+                    .map_err(|_| args.new_custom_error(()))
+                } else {
+                    crate::color4::parse_lab_args(args)
+                        .map(ColorValue::Color)
+                        .map_err(|_| args.new_custom_error(()))
+                }
             })
-            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-            .map(ColorValue::Color),
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("lch") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_lch_args(args).map_err(|_| args.new_custom_error(()))
+                if starts_with_from(args) {
+                    crate::color4::parse_relative_color_args(
+                        crate::color4::RelativeColorSpace::Lch,
+                        args,
+                    )
+                    .map_err(|_| args.new_custom_error(()))
+                } else {
+                    crate::color4::parse_lch_args(args)
+                        .map(ColorValue::Color)
+                        .map_err(|_| args.new_custom_error(()))
+                }
             })
-            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-            .map(ColorValue::Color),
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        Token::Function(name) if name.eq_ignore_ascii_case("light-dark") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_light_dark_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("color-mix") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_color_mix_args(args).map_err(|_| args.new_custom_error(()))
+                crate::color4::parse_color_mix_args_value(args)
+                    .map_err(|_| args.new_custom_error(()))
             })
-            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
-            .map(ColorValue::Color),
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("device-cmyk") => input
             .parse_nested_block(|args| {
                 crate::modern::parse_device_cmyk_args(args).map_err(|_| args.new_custom_error(()))
@@ -499,6 +605,14 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
             .map(ColorValue::Cmyk),
         _ => Err(CssParseError),
     }
+}
+
+fn starts_with_from(input: &mut Parser<'_, '_>) -> bool {
+    let state = input.state();
+    let matched =
+        matches!(input.next(), Ok(Token::Ident(ident)) if ident.eq_ignore_ascii_case("from"));
+    input.reset(&state);
+    matched
 }
 
 fn parse_rgb_args(input: &mut Parser<'_, '_>) -> Result<Color, CssParseError> {

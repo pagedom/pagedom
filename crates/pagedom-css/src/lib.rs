@@ -11,6 +11,7 @@ pub mod container;
 pub mod counter_style;
 pub mod modern;
 pub mod parser;
+pub mod property;
 pub mod selector;
 pub mod values;
 mod vars;
@@ -25,6 +26,7 @@ fn default_font_family() -> Arc<[String]> {
 
 pub use calc::CalcExpr;
 pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
+pub use color4::{ChannelExpr, DeferredColorMix, RelativeColor, RelativeColorSpace};
 pub use container::{
     ContainerAxis, ContainerCondition, ContainerFeature, ContainerOrientation,
     ContainerQueryClause, ContainerType,
@@ -35,15 +37,19 @@ pub use counter_style::{
 };
 pub use modern::{
     BorderCmykColors, BoxDecorationBreak, ClipCornerRadii, ClipFillRule, ClipPath, CmykColor,
-    ColorSpec, ColumnCount, ColumnFill, ColumnSpan, ColumnWidth, FontFeatureSetting,
-    FontVariantNumeric, FontVariationSetting, Hyphens, MixBlendMode, NumericFigure,
-    NumericFraction, NumericSpacing, PageBleed, PageMarks, RawClipPath, RawColumnWidth,
-    RawColumnsShorthand, RawPageBleed, RawShapeRadius, RawTextShadow, ShapeRadius, TextOverflow,
-    TextShadow,
+    ColorMatrix, ColorSpec, ColumnCount, ColumnFill, ColumnSpan, ColumnWidth, FilterOp,
+    FontFeatureSetting, FontVariantNumeric, FontVariationSetting, Hyphens, MixBlendMode,
+    NumericFigure, NumericFraction, NumericSpacing, PageBleed, PageMarks, RawClipPath,
+    RawColumnWidth, RawColumnsShorthand, RawFilterOp, RawPageBleed, RawShapeRadius, RawTextShadow,
+    ShapeRadius, TextOverflow, TextShadow, compose_filter_color_matrix, compose_filter_opacity,
 };
 pub use parser::{
     Declaration, FontFaceRule, FontFaceSrc, MarginBoxRule, PagePseudo, PageRule, PageSelector,
     Property, StyleRule, Stylesheet, parse_inline_declarations, parse_stylesheet,
+};
+pub use property::{
+    PropertyRegistry, PropertyRule, PropertySyntax, RegisteredProperty, SyntaxComponent,
+    SyntaxMultiplier,
 };
 pub use selector::{
     Combinator, CompoundSelector, PseudoElement, Selector, Specificity, parse_selector_list,
@@ -1113,6 +1119,32 @@ pub enum BookmarkState {
     Closed,
 }
 
+/// CSS `text-wrap-mode` property (CSS Text Level 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextWrapMode {
+    #[default]
+    Wrap,
+    NoWrap,
+}
+
+/// CSS `text-wrap-style` property (CSS Text Level 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextWrapStyle {
+    #[default]
+    Auto,
+    Balance,
+    Pretty,
+    Stable,
+}
+
+/// CSS `color-scheme` resolved preference for `light-dark()` colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
 /// Physical page dimensions from `@page { size: ... }`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PageSize {
@@ -1356,6 +1388,80 @@ pub struct ComputedStyle {
     pub empty_cells: EmptyCells,
     pub line_clamp: Option<u32>,
     pub background_origin: BackgroundOrigin,
+    // v0.8.0 fields:
+    pub color_scheme: ColorScheme,
+    pub translate: Option<(LengthOrPercent, LengthOrPercent)>,
+    pub rotate: Option<f32>,
+    pub scale: Option<(f32, f32)>,
+    pub filters: Vec<FilterOp>,
+    pub text_wrap_mode: TextWrapMode,
+    pub text_wrap_style: TextWrapStyle,
+}
+
+impl ComputedStyle {
+    /// Returns `true` if this element has any transform (`translate`, `rotate`, `scale`, or `transform`).
+    #[must_use]
+    pub fn has_transform(&self) -> bool {
+        self.translate.is_some()
+            || self.rotate.is_some()
+            || self.scale.is_some()
+            || !self.transform.is_empty()
+    }
+
+    /// Returns the combined transform operation list in exact CSS Transforms Level 2 §3 order:
+    /// `translate` -> `rotate` -> `scale` -> `transform`.
+    #[must_use]
+    pub fn effective_transform_ops(&self) -> Vec<TransformOp> {
+        if self.translate.is_none() && self.rotate.is_none() && self.scale.is_none() {
+            return self.transform.clone();
+        }
+        let mut ops = Vec::with_capacity(self.transform.len() + 3);
+        if let Some((tx, ty)) = self.translate {
+            ops.push(TransformOp::Translate(tx, ty));
+        }
+        if let Some(rad) = self.rotate {
+            ops.push(TransformOp::Rotate(rad));
+        }
+        if let Some((sx, sy)) = self.scale {
+            ops.push(TransformOp::Scale(sx, sy));
+        }
+        ops.extend_from_slice(&self.transform);
+        ops
+    }
+
+    /// Computes the effective 2D affine transform matrix around `transform-origin` in exact
+    /// CSS Transforms Level 2 §3 composition order: `translate` -> `rotate` -> `scale` -> `transform`.
+    #[must_use]
+    pub fn effective_transform_matrix(
+        &self,
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+    ) -> [f32; 6] {
+        if self.translate.is_none() && self.rotate.is_none() && self.scale.is_none() {
+            return compute_transform_matrix(
+                &self.transform,
+                self.transform_origin,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+            );
+        }
+        let mut ops = Vec::with_capacity(self.transform.len() + 3);
+        if let Some((tx, ty)) = self.translate {
+            ops.push(TransformOp::Translate(tx, ty));
+        }
+        if let Some(rad) = self.rotate {
+            ops.push(TransformOp::Rotate(rad));
+        }
+        if let Some((sx, sy)) = self.scale {
+            ops.push(TransformOp::Scale(sx, sy));
+        }
+        ops.extend_from_slice(&self.transform);
+        compute_transform_matrix(&ops, self.transform_origin, box_x, box_y, box_w, box_h)
+    }
 }
 
 impl Default for ComputedStyle {
@@ -1502,6 +1608,13 @@ impl Default for ComputedStyle {
             empty_cells: EmptyCells::Show,
             line_clamp: None,
             background_origin: BackgroundOrigin::PaddingBox,
+            color_scheme: ColorScheme::Light,
+            translate: None,
+            rotate: None,
+            scale: None,
+            filters: Vec::new(),
+            text_wrap_mode: TextWrapMode::Wrap,
+            text_wrap_style: TextWrapStyle::Auto,
         }
     }
 }

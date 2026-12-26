@@ -434,6 +434,7 @@ pub(crate) struct PreparedInline {
     block_text_align_last: TextAlignLast,
     block_direction: Direction,
     block_text_overflow: TextOverflow,
+    block_text_wrap_style: pagedom_css::TextWrapStyle,
     block_line_clamp: Option<u32>,
     block_overflow_clips: bool,
     block_wraps: bool,
@@ -489,7 +490,8 @@ impl PreparedInline {
         };
         let block_overflow_clips =
             matches!(block_style.overflow_x, Overflow::Hidden | Overflow::Clip);
-        let block_wraps = block_style.white_space.wraps();
+        let block_wraps = block_style.white_space.wraps()
+            && block_style.text_wrap_mode != pagedom_css::TextWrapMode::NoWrap;
 
         if items.is_empty() {
             return Self {
@@ -506,6 +508,7 @@ impl PreparedInline {
                 block_text_align_last: block_style.text_align_last,
                 block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
+                block_text_wrap_style: block_style.text_wrap_style,
                 block_line_clamp: block_style.line_clamp,
                 block_overflow_clips,
                 block_wraps,
@@ -1010,6 +1013,7 @@ impl PreparedInline {
                 block_text_align_last: block_style.text_align_last,
                 block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
+                block_text_wrap_style: block_style.text_wrap_style,
                 block_line_clamp: block_style.line_clamp,
                 block_overflow_clips,
                 block_wraps,
@@ -1062,6 +1066,7 @@ impl PreparedInline {
             block_text_align_last: block_style.text_align_last,
             block_direction: block_style.direction,
             block_text_overflow: block_style.text_overflow,
+            block_text_wrap_style: block_style.text_wrap_style,
             block_line_clamp: block_style.line_clamp,
             block_overflow_clips,
             block_wraps,
@@ -1096,6 +1101,7 @@ impl PreparedInline {
     }
 
     /// Breaks and aligns the already-shaped text within `max_width`, preserving per-line footnote calls.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn break_lines_with_footnotes(&mut self, max_width: Pt) -> Vec<ShapedLineEntry> {
         if self.empty {
             return Vec::new();
@@ -1105,6 +1111,38 @@ impl PreparedInline {
         self.layout
             .set_text_indent(indent, IndentOptions::default());
         self.layout.break_all_lines(Some(wrap_width));
+        let balanced_applied = if self.block_text_wrap_style == pagedom_css::TextWrapStyle::Balance
+            && self.block_wraps
+            && self.block_text_align != TextAlign::Justify
+        {
+            let natural_count = self.layout.lines().count();
+            if (2..=6).contains(&natural_count) {
+                let mut low = (wrap_width / natural_count as f32).max(1.0);
+                let mut high = wrap_width;
+                for _ in 0..12 {
+                    let mid = f32::midpoint(low, high);
+                    self.layout.break_all_lines(Some(mid));
+                    let count = self.layout.lines().count();
+                    let fits_width = self
+                        .layout
+                        .lines()
+                        .all(|l| l.metrics().advance <= wrap_width + 0.5);
+                    if count <= natural_count && fits_width {
+                        high = mid;
+                    } else {
+                        low = mid;
+                    }
+                }
+                self.layout
+                    .set_alignment(Alignment::Left, AlignmentOptions::default());
+                self.layout.break_all_lines(Some(high));
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         let mut entries = extract_shaped_lines_with_footnotes(
             &self.layout,
             &self.text,
@@ -1113,6 +1151,39 @@ impl PreparedInline {
             &self.text_shadows_table,
             &self.footnotes_table,
         );
+        if balanced_applied {
+            let orig_align = match self.block_text_align {
+                TextAlign::Start => Alignment::Start,
+                TextAlign::End => Alignment::End,
+                TextAlign::Left => Alignment::Left,
+                TextAlign::Right => Alignment::Right,
+                TextAlign::Center => Alignment::Center,
+                TextAlign::Justify => Alignment::Justify,
+            };
+            self.layout
+                .set_alignment(orig_align, AlignmentOptions::default());
+            for entry in &mut entries {
+                let line_w = entry
+                    .line
+                    .runs
+                    .iter()
+                    .map(|r| r.x_offset.raw() + r.glyphs.iter().map(|g| g.x_advance).sum::<f32>())
+                    .fold(0.0_f32, f32::max);
+                let slack = (wrap_width - line_w).max(0.0);
+                let dx = match (self.block_text_align, self.block_direction) {
+                    (TextAlign::Center, _) => slack * 0.5,
+                    (TextAlign::Right, _)
+                    | (TextAlign::End, Direction::Ltr)
+                    | (TextAlign::Start, Direction::Rtl) => slack,
+                    _ => 0.0,
+                };
+                if dx > 0.0 {
+                    for run in &mut entry.line.runs {
+                        run.x_offset = Pt(run.x_offset.raw() + dx);
+                    }
+                }
+            }
+        }
 
         let ellipsis_active = self.block_text_overflow == TextOverflow::Ellipsis
             && self.block_overflow_clips
@@ -1616,7 +1687,7 @@ fn make_text_style<'a, 'b>(
     struct_node: Option<StructNodeId>,
     link_struct_node: Option<StructNodeId>,
 ) -> TextStyle<'a, 'b, TextBrush> {
-    let (ws_collapse, wrap_mode) = if preserve_whitespace {
+    let (ws_collapse, raw_wrap_mode) = if preserve_whitespace {
         (
             WhiteSpaceCollapse::Preserve,
             if style.white_space.wraps() {
@@ -1634,6 +1705,11 @@ fn make_text_style<'a, 'b>(
             WhiteSpace::PreLine => (WhiteSpaceCollapse::PreserveBreaks, TextWrapMode::Wrap),
             WhiteSpace::BreakSpaces => (WhiteSpaceCollapse::BreakSpaces, TextWrapMode::Wrap),
         }
+    };
+    let wrap_mode = if style.text_wrap_mode == pagedom_css::TextWrapMode::NoWrap {
+        TextWrapMode::NoWrap
+    } else {
+        raw_wrap_mode
     };
 
     let overflow_wrap = match style.overflow_wrap {

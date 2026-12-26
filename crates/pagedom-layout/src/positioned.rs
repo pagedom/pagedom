@@ -91,7 +91,8 @@ pub(crate) fn creates_stacking_context(style: &ComputedStyle) -> bool {
     );
     (positioned && style.z_index != ZIndex::Auto)
         || style.opacity < 1.0
-        || !style.transform.is_empty()
+        || style.has_transform()
+        || !style.filters.is_empty()
         || style.mix_blend_mode != pagedom_css::MixBlendMode::Normal
 }
 

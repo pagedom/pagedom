@@ -1726,6 +1726,7 @@ pub(crate) struct ActiveBox {
     has_outline: bool,
     clips: bool,
     opacity: f32,
+    filter_matrix: Option<pagedom_css::ColorMatrix>,
     blend_mode: pagedom_css::MixBlendMode,
     transform: Vec<TransformOp>,
     transform_origin: TransformOrigin,
@@ -1880,6 +1881,14 @@ fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, o
         });
         Some(idx)
     };
+
+    if let Some(mat) = active.filter_matrix {
+        fragments.push(Fragment {
+            rect: base_rect,
+            kind: FragmentKind::PushFilter(mat),
+            tag: FragmentTag::None,
+        });
+    }
 
     if active.opacity < 1.0 {
         fragments.push(Fragment {
@@ -2087,6 +2096,14 @@ fn finalize_active_box_slice(
         fragments.push(Fragment {
             rect: Rect::default(),
             kind: FragmentKind::PopOpacity,
+            tag: FragmentTag::None,
+        });
+    }
+
+    if active.filter_matrix.is_some() {
+        fragments.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopFilter,
             tag: FragmentTag::None,
         });
     }
@@ -2504,6 +2521,13 @@ impl<'a> Paginator<'a> {
                             tag: FragmentTag::None,
                         });
                     }
+                    if let Some(mat) = active.filter_matrix {
+                        prefix.push(Fragment {
+                            rect,
+                            kind: FragmentKind::PushFilter(mat),
+                            tag: FragmentTag::None,
+                        });
+                    }
                     if active.opacity < 1.0 {
                         prefix.push(Fragment {
                             rect,
@@ -2606,6 +2630,13 @@ impl<'a> Paginator<'a> {
                         suffix.push(Fragment {
                             rect: Rect::default(),
                             kind: FragmentKind::PopOpacity,
+                            tag: FragmentTag::None,
+                        });
+                    }
+                    if active.filter_matrix.is_some() {
+                        suffix.push(Fragment {
+                            rect: Rect::default(),
+                            kind: FragmentKind::PopFilter,
                             tag: FragmentTag::None,
                         });
                     }
@@ -3422,7 +3453,28 @@ impl<'a> Paginator<'a> {
             borders: style.borders,
             cmyk_border_colors: style.cmyk_border_colors,
             border_radius: style.border_radius,
-            box_shadows: style.box_shadows.clone(),
+            box_shadows: {
+                let mut shadows = style.box_shadows.clone();
+                for fop in &style.filters {
+                    if let pagedom_css::FilterOp::DropShadow {
+                        offset_x,
+                        offset_y,
+                        blur,
+                        color,
+                    } = *fop
+                    {
+                        shadows.push(BoxShadow {
+                            inset: false,
+                            offset_x,
+                            offset_y,
+                            blur_radius: blur,
+                            spread_radius: Pt::ZERO,
+                            color,
+                        });
+                    }
+                }
+                shadows
+            },
             outline: style.outline,
             outline_offset: style.outline_offset,
             cmyk_outline_color: style.cmyk_outline_color,
@@ -3430,9 +3482,11 @@ impl<'a> Paginator<'a> {
             has_box_chrome,
             has_outline: style.visibility == Visibility::Visible && has_visible_outline(style),
             clips: style.overflow_x.clips() || style.overflow_y.clips(),
-            opacity: style.opacity.clamp(0.0, 1.0),
+            opacity: (style.opacity * pagedom_css::compose_filter_opacity(&style.filters))
+                .clamp(0.0, 1.0),
+            filter_matrix: pagedom_css::compose_filter_color_matrix(&style.filters),
             blend_mode: style.mix_blend_mode,
-            transform: style.transform.clone(),
+            transform: style.effective_transform_ops(),
             transform_origin: style.transform_origin,
             slice_start_y,
             box_frag_idx: None,
@@ -4916,16 +4970,17 @@ pub(crate) fn layout_replaced_unpaginated(
         height: Pt(border_box_h),
     };
 
-    let has_transform = !style.transform.is_empty();
-    let has_opacity = style.opacity < 1.0;
+    let has_transform = style.has_transform();
+    let filter_matrix = pagedom_css::compose_filter_color_matrix(&style.filters);
+    let filter_opacity = pagedom_css::compose_filter_opacity(&style.filters);
+    let effective_opacity = (style.opacity * filter_opacity).clamp(0.0, 1.0);
+    let has_opacity = effective_opacity < 1.0;
     let has_blend = style.mix_blend_mode != pagedom_css::MixBlendMode::Normal;
     let has_clip_path = !matches!(style.clip_path, pagedom_css::ClipPath::None);
 
     let mut out = Vec::with_capacity(8);
     if has_transform {
-        let mat = compute_transform_matrix(
-            &style.transform,
-            style.transform_origin,
+        let mat = style.effective_transform_matrix(
             border_box_rect.x.raw(),
             border_box_rect.y.raw(),
             border_box_rect.width.raw(),
@@ -4941,10 +4996,21 @@ pub(crate) fn layout_replaced_unpaginated(
     }
     let pushed_transform = !out.is_empty();
 
+    let pushed_filter = if let Some(mat) = filter_matrix {
+        out.push(Fragment {
+            rect: border_box_rect,
+            kind: FragmentKind::PushFilter(mat),
+            tag: FragmentTag::None,
+        });
+        true
+    } else {
+        false
+    };
+
     if has_opacity {
         out.push(Fragment {
             rect: border_box_rect,
-            kind: FragmentKind::PushOpacity(style.opacity.clamp(0.0, 1.0)),
+            kind: FragmentKind::PushOpacity(effective_opacity),
             tag: FragmentTag::None,
         });
     }
@@ -4987,7 +5053,28 @@ pub(crate) fn layout_replaced_unpaginated(
                     background_layers: replaced.background_layers.clone(),
                     borders: style.borders,
                     border_radius: style.border_radius,
-                    box_shadows: style.box_shadows.clone(),
+                    box_shadows: {
+                        let mut shadows = style.box_shadows.clone();
+                        for fop in &style.filters {
+                            if let pagedom_css::FilterOp::DropShadow {
+                                offset_x,
+                                offset_y,
+                                blur,
+                                color,
+                            } = *fop
+                            {
+                                shadows.push(BoxShadow {
+                                    inset: false,
+                                    offset_x,
+                                    offset_y,
+                                    blur_radius: blur,
+                                    spread_radius: Pt::ZERO,
+                                    color,
+                                });
+                            }
+                        }
+                        shadows
+                    },
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -5056,6 +5143,13 @@ pub(crate) fn layout_replaced_unpaginated(
             tag: FragmentTag::None,
         });
     }
+    if pushed_filter {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopFilter,
+            tag: FragmentTag::None,
+        });
+    }
     if pushed_transform {
         out.push(Fragment {
             rect: Rect::default(),
@@ -5116,10 +5210,11 @@ pub(crate) fn has_active_layer(
         || !matches!(style.clip_path, pagedom_css::ClipPath::None)
         || style.opacity < 1.0
         || style.mix_blend_mode != pagedom_css::MixBlendMode::Normal
-        || !style.transform.is_empty()
+        || style.has_transform()
+        || !style.filters.is_empty()
 }
 
-pub(crate) fn has_visible_box(
+pub(crate) fn has_visible_box_chrome(
     style: &ComputedStyle,
     background_layers: &[ResolvedBackgroundLayer],
 ) -> bool {
@@ -5142,6 +5237,17 @@ pub(crate) fn has_visible_box(
     })
 }
 
+pub(crate) fn has_visible_box(
+    style: &ComputedStyle,
+    background_layers: &[ResolvedBackgroundLayer],
+) -> bool {
+    has_visible_box_chrome(style, background_layers)
+        || style
+            .filters
+            .iter()
+            .any(|f| matches!(f, pagedom_css::FilterOp::DropShadow { .. }))
+}
+
 /// Wraps a fragment slice for an unpaginated box (in tables/flex/grid) with transform, opacity,
 /// blend mode, clip-path, box chrome, outline, and overflow clipping.
 #[allow(clippy::too_many_lines)]
@@ -5152,12 +5258,8 @@ pub(crate) fn wrap_unpaginated_box(
     inner_fragments: Vec<Fragment>,
     out: &mut Vec<Fragment>,
 ) {
-    let pushed_transform = if style.transform.is_empty() {
-        false
-    } else {
-        let mat = compute_transform_matrix(
-            &style.transform,
-            style.transform_origin,
+    let pushed_transform = if style.has_transform() {
+        let mat = style.effective_transform_matrix(
             box_rect.x.raw(),
             box_rect.y.raw(),
             box_rect.width.raw(),
@@ -5173,18 +5275,69 @@ pub(crate) fn wrap_unpaginated_box(
             });
             true
         }
+    } else {
+        false
     };
-
-    let pushed_opacity = if style.opacity < 1.0 {
+    let filter_matrix = pagedom_css::compose_filter_color_matrix(&style.filters);
+    let filter_opacity = pagedom_css::compose_filter_opacity(&style.filters);
+    let effective_opacity = (style.opacity * filter_opacity).clamp(0.0, 1.0);
+    let pushed_filter = if let Some(mat) = filter_matrix {
         out.push(Fragment {
             rect: box_rect,
-            kind: FragmentKind::PushOpacity(style.opacity.clamp(0.0, 1.0)),
+            kind: FragmentKind::PushFilter(mat),
             tag: FragmentTag::None,
         });
         true
     } else {
         false
     };
+
+    let pushed_opacity = if effective_opacity < 1.0 {
+        out.push(Fragment {
+            rect: box_rect,
+            kind: FragmentKind::PushOpacity(effective_opacity),
+            tag: FragmentTag::None,
+        });
+        true
+    } else {
+        false
+    };
+
+    if style.visibility == Visibility::Visible {
+        let drop_shadows: Vec<pagedom_css::BoxShadow> = style
+            .filters
+            .iter()
+            .filter_map(|fop| match *fop {
+                pagedom_css::FilterOp::DropShadow {
+                    offset_x,
+                    offset_y,
+                    blur,
+                    color,
+                } => Some(pagedom_css::BoxShadow {
+                    inset: false,
+                    offset_x,
+                    offset_y,
+                    blur_radius: blur,
+                    spread_radius: Pt::ZERO,
+                    color,
+                }),
+                _ => None,
+            })
+            .collect();
+        if !drop_shadows.is_empty() {
+            out.push(Fragment {
+                rect: box_rect,
+                kind: FragmentKind::Box {
+                    background: Color::TRANSPARENT,
+                    background_layers: Vec::new(),
+                    borders: Borders::default(),
+                    border_radius: style.border_radius,
+                    box_shadows: drop_shadows,
+                },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
+            });
+        }
+    }
 
     let pushed_blend = if style.mix_blend_mode == pagedom_css::MixBlendMode::Normal {
         false
@@ -5210,7 +5363,7 @@ pub(crate) fn wrap_unpaginated_box(
         true
     };
 
-    if style.visibility == Visibility::Visible && has_visible_box(style, background_layers) {
+    if style.visibility == Visibility::Visible && has_visible_box_chrome(style, background_layers) {
         push_box_fragment_with_cmyk(
             out,
             box_rect,
@@ -5280,6 +5433,13 @@ pub(crate) fn wrap_unpaginated_box(
         out.push(Fragment {
             rect: Rect::default(),
             kind: FragmentKind::PopOpacity,
+            tag: FragmentTag::None,
+        });
+    }
+    if pushed_filter {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopFilter,
             tag: FragmentTag::None,
         });
     }
