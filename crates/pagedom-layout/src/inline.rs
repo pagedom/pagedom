@@ -7,9 +7,10 @@ use std::sync::Arc;
 use pagedom_css::{
     Color, ComputedStyle, CounterStyle, Direction, FontStyle as CssFontStyle, Hyphens,
     LeaderPattern, NumericFigure, NumericFraction, NumericSpacing, Overflow,
-    OverflowWrap as CssOverflowWrap, Pt, TextAlign, TextDecoration, TextDecorationStyle,
-    TextDecorationThickness, TextIndent, TextOverflow, TextShadow, TextTransform, UnicodeBidi,
-    VerticalAlign, Visibility, WhiteSpace, WordBreak as CssWordBreak,
+    OverflowWrap as CssOverflowWrap, Pt, TabSize, TextAlign, TextAlignLast, TextDecoration,
+    TextDecorationStyle, TextDecorationThickness, TextIndent, TextOverflow, TextShadow,
+    TextTransform, TextUnderlineOffset, UnicodeBidi, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak as CssWordBreak,
 };
 use parley::setting::{FontFeature, FontVariation, Tag};
 use parley::style::{FontFeatures, FontVariations};
@@ -42,6 +43,7 @@ pub(crate) struct ActiveDecorations {
     pub underline: Option<DecorationSpec>,
     pub overline: Option<DecorationSpec>,
     pub line_through: Option<DecorationSpec>,
+    pub underline_offset: TextUnderlineOffset,
 }
 
 impl ActiveDecorations {
@@ -79,6 +81,198 @@ impl ActiveDecorations {
             } else {
                 self.line_through
             },
+            underline_offset: self.underline_offset,
+        }
+    }
+
+    /// Attaches CSS `text-underline-offset` to active decorations.
+    #[must_use]
+    pub(crate) const fn with_underline_offset(mut self, offset: TextUnderlineOffset) -> Self {
+        self.underline_offset = offset;
+        self
+    }
+}
+
+fn expand_tabs_with_col(text: &str, tab_size: TabSize, font_size: Pt, col: &mut usize) -> String {
+    let stop_cols = match tab_size {
+        TabSize::Number(n) => {
+            if !n.is_finite() || n <= 0.0 {
+                return text.replace('\t', "");
+            }
+            n.round() as usize
+        }
+        TabSize::Length(pt) => {
+            let space_w = (font_size.raw() * 0.5).max(1.0);
+            let cols = (pt.raw() / space_w).round();
+            if !cols.is_finite() || cols <= 0.0 {
+                return text.replace('\t', "");
+            }
+            cols as usize
+        }
+    };
+    if stop_cols == 0 {
+        return text.replace('\t', "");
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\t' {
+            let spaces = stop_cols - (*col % stop_cols);
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            *col += spaces;
+        } else if ch == '\n' || ch == '\r' {
+            out.push(ch);
+            *col = 0;
+        } else {
+            out.push(ch);
+            *col += 1;
+        }
+    }
+    out
+}
+
+fn advance_tab_col(text: &str, col: &mut usize) {
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            *col = 0;
+        } else {
+            *col += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_text_align_last(
+    entries: &mut [ShapedLineEntry],
+    forced_break_lines: &[bool],
+    align_last: TextAlignLast,
+    direction: Direction,
+    wrap_width: f32,
+    text_indent: f32,
+) {
+    let resolved = match align_last {
+        TextAlignLast::Auto => return,
+        TextAlignLast::Start => {
+            if direction == Direction::Rtl {
+                TextAlign::Right
+            } else {
+                TextAlign::Left
+            }
+        }
+        TextAlignLast::End => {
+            if direction == Direction::Rtl {
+                TextAlign::Left
+            } else {
+                TextAlign::Right
+            }
+        }
+        TextAlignLast::Left => TextAlign::Left,
+        TextAlignLast::Right => TextAlign::Right,
+        TextAlignLast::Center => TextAlign::Center,
+        TextAlignLast::Justify => TextAlign::Justify,
+    };
+
+    let len = entries.len();
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        let is_last = idx + 1 == len;
+        let is_forced_break = forced_break_lines.get(idx).copied().unwrap_or(false);
+        if !is_last && !is_forced_break {
+            continue;
+        }
+        if entry.line.runs.is_empty() {
+            continue;
+        }
+        let line_origin_x = if idx == 0 { text_indent } else { 0.0 };
+        let avail_w = (wrap_width - line_origin_x).max(0.0);
+
+        let min_x = entry
+            .line
+            .runs
+            .iter()
+            .map(|r| r.x_offset.raw())
+            .fold(f32::INFINITY, f32::min);
+        let max_x = entry
+            .line
+            .runs
+            .iter()
+            .map(|r| {
+                let adv: f32 = r.glyphs.iter().map(|g| g.x_advance).sum();
+                r.x_offset.raw() + adv
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let line_w = (max_x - min_x).max(0.0);
+        let free = (avail_w - line_w).max(0.0);
+
+        let target_x = match resolved {
+            TextAlign::Left | TextAlign::Start => line_origin_x,
+            TextAlign::Right | TextAlign::End => line_origin_x + free,
+            TextAlign::Center => line_origin_x + free * 0.5,
+            TextAlign::Justify => {
+                // First align the line's left edge to `line_origin_x`.
+                let shift = line_origin_x - min_x;
+                if shift.abs() > 1e-3 {
+                    for run in &mut entry.line.runs {
+                        run.x_offset = Pt(run.x_offset.raw() + shift);
+                    }
+                }
+                if free > 0.5 {
+                    // Find actual interior space glyphs (excluding any trailing space on the line).
+                    let mut last_non_space: Option<(usize, usize)> = None;
+                    for (ri, run) in entry.line.runs.iter().enumerate() {
+                        for (gi, g) in run.glyphs.iter().enumerate() {
+                            let is_space =
+                                run.text.get(g.text_range.clone()).is_some_and(|s| s == " ");
+                            if !is_space {
+                                last_non_space = Some((ri, gi));
+                            }
+                        }
+                    }
+                    let mut space_positions: Vec<(usize, usize)> = Vec::new();
+                    if let Some((last_ri, last_gi)) = last_non_space {
+                        for (ri, run) in entry.line.runs.iter().enumerate() {
+                            for (gi, g) in run.glyphs.iter().enumerate() {
+                                if ri > last_ri || (ri == last_ri && gi >= last_gi) {
+                                    break;
+                                }
+                                if run.text.get(g.text_range.clone()).is_some_and(|s| s == " ") {
+                                    space_positions.push((ri, gi));
+                                }
+                            }
+                        }
+                    }
+                    if !space_positions.is_empty() {
+                        let extra = free / (space_positions.len() as f32);
+                        let mut cum_extra = 0.0_f32;
+                        let mut sp_idx = 0_usize;
+                        for (ri, run) in entry.line.runs.iter_mut().enumerate() {
+                            run.x_offset = Pt(run.x_offset.raw() + cum_extra);
+                            let mut run_added = 0.0_f32;
+                            for (gi, g) in run.glyphs.iter_mut().enumerate() {
+                                if sp_idx < space_positions.len()
+                                    && space_positions[sp_idx] == (ri, gi)
+                                {
+                                    g.x_advance += extra;
+                                    run_added += extra;
+                                    sp_idx += 1;
+                                }
+                            }
+                            if run_added > 0.0 {
+                                run.advance = Pt(run.advance.raw() + run_added);
+                                cum_extra += run_added;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        };
+
+        let delta = target_x - min_x;
+        if delta.abs() > 1e-3 {
+            for run in &mut entry.line.runs {
+                run.x_offset = Pt(run.x_offset.raw() + delta);
+            }
         }
     }
 }
@@ -183,6 +377,7 @@ pub(crate) enum InlineItem {
         target_anchor: String,
         counter: String,
         counter_style: CounterStyle,
+        custom_style: Option<String>,
         style: ComputedStyle,
         decorations: ActiveDecorations,
         inline_opacity: f32,
@@ -236,6 +431,8 @@ pub(crate) struct PreparedInline {
     block_hyphens: Hyphens,
     block_lang: Option<Arc<str>>,
     block_text_align: TextAlign,
+    block_text_align_last: TextAlignLast,
+    block_direction: Direction,
     block_text_overflow: TextOverflow,
     block_overflow_clips: bool,
     block_wraps: bool,
@@ -305,6 +502,8 @@ impl PreparedInline {
                 block_hyphens: block_style.hyphens,
                 block_lang: block_style.lang.clone(),
                 block_text_align: block_style.text_align,
+                block_text_align_last: block_style.text_align_last,
+                block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
                 block_overflow_clips,
                 block_wraps,
@@ -357,7 +556,18 @@ impl PreparedInline {
                 (Layout::new(), String::new(), any_preserved, None)
             } else {
                 let transformed = apply_text_transform(text, style.text_transform);
-                let bidi_wrapped = apply_inline_bidi_controls(&transformed, style, block_style);
+                let tab_expanded = if any_preserved && transformed.contains('\t') {
+                    let mut col = 0_usize;
+                    Cow::Owned(expand_tabs_with_col(
+                        &transformed,
+                        style.tab_size,
+                        style.font_size,
+                        &mut col,
+                    ))
+                } else {
+                    transformed
+                };
+                let bidi_wrapped = apply_inline_bidi_controls(&tab_expanded, style, block_style);
                 let has_shy = style.hyphens != Hyphens::None && bidi_wrapped.contains(SOFT_HYPHEN);
                 let clean_text = if bidi_wrapped.contains(SOFT_HYPHEN) {
                     let mut stripped = String::with_capacity(bidi_wrapped.len());
@@ -386,7 +596,8 @@ impl PreparedInline {
                     let decorations_id = if decorations.is_empty() {
                         0
                     } else {
-                        decorations_table.push(*decorations);
+                        decorations_table
+                            .push(decorations.with_underline_offset(style.text_underline_offset));
                         1
                     };
                     let text_shadows_id = if style.text_shadows.is_empty() {
@@ -440,6 +651,7 @@ impl PreparedInline {
                 }
             }
             let mut marker_idx = 0usize;
+            let mut tab_col = 0usize;
 
             let root_families = to_parley_families(&block_style.font_family);
             let root_features = build_font_features(block_style);
@@ -526,7 +738,9 @@ impl PreparedInline {
                             any_preserved = true;
                         }
                         let link_id = push_link(link_href);
-                        let decorations_id = push_dec(decorations);
+                        let decorations_id = push_dec(
+                            &decorations.with_underline_offset(style.text_underline_offset),
+                        );
                         let text_shadows_id = push_shadows(&style.text_shadows);
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
@@ -546,8 +760,19 @@ impl PreparedInline {
                             *link_struct_node,
                         );
                         let transformed = apply_text_transform(text, style.text_transform);
+                        let tab_expanded = if *preserve_whitespace && transformed.contains('\t') {
+                            Cow::Owned(expand_tabs_with_col(
+                                &transformed,
+                                style.tab_size,
+                                style.font_size,
+                                &mut tab_col,
+                            ))
+                        } else {
+                            advance_tab_col(&transformed, &mut tab_col);
+                            transformed
+                        };
                         let bidi_wrapped =
-                            apply_inline_bidi_controls(&transformed, style, block_style);
+                            apply_inline_bidi_controls(&tab_expanded, style, block_style);
                         let raw_base = raw_text_for_shy.as_ref().map_or(0, String::len);
                         let clean_text = if bidi_wrapped.contains(SOFT_HYPHEN) {
                             let record_shy = style.hyphens != Hyphens::None;
@@ -600,6 +825,7 @@ impl PreparedInline {
                         builder.push_style_span(span_style);
                         builder.push_text("\n");
                         builder.pop_style_span();
+                        tab_col = 0;
                     }
                     InlineItem::TargetCounter {
                         style,
@@ -612,7 +838,9 @@ impl PreparedInline {
                     } => {
                         any_preserved = true;
                         let link_id = push_link(link_href);
-                        let decorations_id = push_dec(decorations);
+                        let decorations_id = push_dec(
+                            &decorations.with_underline_offset(style.text_underline_offset),
+                        );
                         let text_shadows_id = push_shadows(&style.text_shadows);
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
@@ -649,7 +877,9 @@ impl PreparedInline {
                     } => {
                         any_preserved = true;
                         let link_id = push_link(link_href);
-                        let decorations_id = push_dec(decorations);
+                        let decorations_id = push_dec(
+                            &decorations.with_underline_offset(style.text_underline_offset),
+                        );
                         let text_shadows_id = push_shadows(&style.text_shadows);
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
@@ -679,8 +909,11 @@ impl PreparedInline {
                         any_preserved = true;
                         footnotes_table.push((**fn_item).clone());
                         let fn_id = u32::try_from(footnotes_table.len()).unwrap_or(0);
-                        let call_text =
-                            eval_footnote_pseudo_text(&fn_item.call_style.content, fn_item.ordinal);
+                        let call_text = eval_footnote_pseudo_text(
+                            &fn_item.call_style.content,
+                            fn_item.ordinal,
+                            &pagedom_css::CounterStyleRegistry::default(),
+                        );
                         let text_shadows_id = push_shadows(&fn_item.call_style.text_shadows);
                         let families = to_parley_families(&fn_item.call_style.font_family);
                         let features = build_font_features(&fn_item.call_style);
@@ -772,6 +1005,8 @@ impl PreparedInline {
                 block_hyphens: block_style.hyphens,
                 block_lang: block_style.lang.clone(),
                 block_text_align: block_style.text_align,
+                block_text_align_last: block_style.text_align_last,
+                block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
                 block_overflow_clips,
                 block_wraps,
@@ -820,6 +1055,8 @@ impl PreparedInline {
             block_hyphens: block_style.hyphens,
             block_lang: block_style.lang.clone(),
             block_text_align: block_style.text_align,
+            block_text_align_last: block_style.text_align_last,
+            block_direction: block_style.direction,
             block_text_overflow: block_style.text_overflow,
             block_overflow_clips,
             block_wraps,
@@ -905,6 +1142,27 @@ impl PreparedInline {
             if let Some(ellipsis_glyph) = &self.ellipsis_glyph {
                 apply_ellipsis_to_lines(&mut entries, wrap_width, ellipsis_glyph);
             }
+        }
+
+        if self.block_text_align_last != TextAlignLast::Auto {
+            let forced_break_lines: Vec<bool> = self
+                .layout
+                .lines()
+                .map(|line| {
+                    let range = line.text_range();
+                    self.text
+                        .get(range.start..range.end)
+                        .is_some_and(|s| s.ends_with('\n'))
+                })
+                .collect();
+            apply_text_align_last(
+                &mut entries,
+                &forced_break_lines,
+                self.block_text_align_last,
+                self.block_direction,
+                wrap_width,
+                indent,
+            );
         }
 
         entries
@@ -1574,11 +1832,16 @@ fn build_run_decorations(
         } else {
             -underline_offset
         };
+        let extra_offset = match active.underline_offset {
+            TextUnderlineOffset::Auto => 0.0,
+            TextUnderlineOffset::Length(pt) => pt.raw(),
+            TextUnderlineOffset::Percent(pct) => (pct / 100.0) * font_size,
+        };
         RunDecorationLine {
             style: spec.style,
             color: spec.color,
             thickness: Pt(thickness),
-            y_offset: Pt(top_below + thickness * 0.5),
+            y_offset: Pt(top_below + extra_offset + thickness * 0.5),
         }
     });
     let overline = active.overline.map(|spec| {

@@ -7,6 +7,7 @@
 pub mod calc;
 pub mod cascade;
 mod color4;
+pub mod counter_style;
 pub mod modern;
 pub mod parser;
 pub mod selector;
@@ -23,6 +24,10 @@ fn default_font_family() -> Arc<[String]> {
 
 pub use calc::CalcExpr;
 pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
+pub use counter_style::{
+    CounterNegative, CounterPad, CounterRange, CounterStyleRegistry, CounterStyleRule,
+    CounterSystem, format_predefined, is_predefined_counter_style,
+};
 pub use modern::{
     BorderCmykColors, BoxDecorationBreak, ClipCornerRadii, ClipFillRule, ClipPath, CmykColor,
     ColorSpec, ColumnCount, ColumnFill, ColumnSpan, ColumnWidth, FontFeatureSetting,
@@ -169,6 +174,7 @@ pub enum Display {
     TableColumnGroup,
     TableCaption,
     ListItem,
+    Contents,
     None,
 }
 
@@ -589,6 +595,41 @@ pub enum UnicodeBidi {
     Plaintext,
 }
 
+/// CSS `text-align-last` property (CSS Text Level 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlignLast {
+    #[default]
+    Auto,
+    Start,
+    End,
+    Left,
+    Right,
+    Center,
+    Justify,
+}
+
+/// CSS `text-underline-offset` property (CSS Text Decoration Level 4).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum TextUnderlineOffset {
+    #[default]
+    Auto,
+    Length(Pt),
+    Percent(f32),
+}
+
+/// CSS `tab-size` property (CSS Text Level 3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TabSize {
+    Number(f32),
+    Length(Pt),
+}
+
+impl Default for TabSize {
+    fn default() -> Self {
+        Self::Number(8.0)
+    }
+}
+
 /// CSS `text-align` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAlign {
@@ -797,30 +838,59 @@ pub enum CounterStyle {
     UpperRoman,
     LowerAlpha,
     UpperAlpha,
+    LowerGreek,
+    CjkDecimal,
+    Hiragana,
+    Katakana,
+    ArabicIndic,
+    Persian,
+    Hebrew,
+    Armenian,
+    Georgian,
+    Disc,
+    Circle,
+    Square,
+    DisclosureOpen,
+    DisclosureClosed,
 }
 
 impl CounterStyle {
+    /// Returns the canonical CSS Counter Styles Level 3 keyword for this style.
+    #[must_use]
+    pub const fn as_css_name(self) -> &'static str {
+        match self {
+            Self::Decimal => "decimal",
+            Self::DecimalLeadingZero => "decimal-leading-zero",
+            Self::LowerRoman => "lower-roman",
+            Self::UpperRoman => "upper-roman",
+            Self::LowerAlpha => "lower-alpha",
+            Self::UpperAlpha => "upper-alpha",
+            Self::LowerGreek => "lower-greek",
+            Self::CjkDecimal => "cjk-decimal",
+            Self::Hiragana => "hiragana",
+            Self::Katakana => "katakana",
+            Self::ArabicIndic => "arabic-indic",
+            Self::Persian => "persian",
+            Self::Hebrew => "hebrew",
+            Self::Armenian => "armenian",
+            Self::Georgian => "georgian",
+            Self::Disc => "disc",
+            Self::Circle => "circle",
+            Self::Square => "square",
+            Self::DisclosureOpen => "disclosure-open",
+            Self::DisclosureClosed => "disclosure-closed",
+        }
+    }
+
     /// Formats a counter integer according to this CSS Counter Styles Level 3 style.
     #[must_use]
     pub fn format(self, value: i32) -> String {
-        match self {
-            Self::Decimal => value.to_string(),
-            Self::DecimalLeadingZero => {
-                if (0..10).contains(&value) {
-                    format!("0{value}")
-                } else {
-                    value.to_string()
-                }
-            }
-            Self::LowerRoman => format_roman(value, false),
-            Self::UpperRoman => format_roman(value, true),
-            Self::LowerAlpha => format_alpha(value, false),
-            Self::UpperAlpha => format_alpha(value, true),
-        }
+        counter_style::format_predefined(self.as_css_name(), value)
+            .map_or_else(|| value.to_string(), |(repr, _, _)| repr)
     }
 }
 
-fn format_roman(value: i32, upper: bool) -> String {
+pub(crate) fn format_roman(value: i32, upper: bool) -> String {
     const TABLE: &[(i32, &str)] = &[
         (1000, "M"),
         (900, "CM"),
@@ -850,7 +920,7 @@ fn format_roman(value: i32, upper: bool) -> String {
     if upper { out } else { out.to_ascii_lowercase() }
 }
 
-fn format_alpha(value: i32, upper: bool) -> String {
+pub(crate) fn format_alpha(value: i32, upper: bool) -> String {
     if value <= 0 {
         return value.to_string();
     }
@@ -899,7 +969,18 @@ pub enum ContentItem {
     /// Literal quoted string.
     Literal(String),
     /// `counter(<name> [, <style>])` (e.g. `counter(page)`, `counter(pages)`, `counter(footnote)`).
-    Counter { name: String, style: CounterStyle },
+    Counter {
+        name: String,
+        style: CounterStyle,
+        custom_style: Option<String>,
+    },
+    /// `counters(<name>, <separator> [, <style>])` joining nested counter values.
+    Counters {
+        name: String,
+        separator: String,
+        style: CounterStyle,
+        custom_style: Option<String>,
+    },
     /// `string(<name> [, <policy>])` reading a value assigned via `string-set`.
     StringRef { name: String, policy: StringPolicy },
     /// `element(<name> [, <policy>])` placing a `position: running(<name>)` element.
@@ -915,6 +996,7 @@ pub enum ContentItem {
         target: TargetRef,
         counter: String,
         style: CounterStyle,
+        custom_style: Option<String>,
     },
     /// `target-text(<target>)` extracting the text content of the targeted `#id` element.
     TargetText { target: TargetRef },
@@ -1190,6 +1272,10 @@ pub struct ComputedStyle {
     pub mix_blend_mode: MixBlendMode,
     pub text_shadows: Vec<TextShadow>,
     pub font_variation_settings: Vec<FontVariationSetting>,
+    // v0.6.0 print typography fields:
+    pub text_align_last: TextAlignLast,
+    pub text_underline_offset: TextUnderlineOffset,
+    pub tab_size: TabSize,
 }
 
 impl Default for ComputedStyle {
@@ -1320,6 +1406,9 @@ impl Default for ComputedStyle {
             mix_blend_mode: MixBlendMode::Normal,
             text_shadows: Vec::new(),
             font_variation_settings: Vec::new(),
+            text_align_last: TextAlignLast::Auto,
+            text_underline_offset: TextUnderlineOffset::Auto,
+            tab_size: TabSize::default(),
         }
     }
 }

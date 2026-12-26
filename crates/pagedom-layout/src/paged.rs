@@ -127,6 +127,7 @@ pub(crate) fn evaluate_node_content_items(
                 }
             }
             ContentItem::Counter { .. }
+            | ContentItem::Counters { .. }
             | ContentItem::StringRef { .. }
             | ContentItem::ElementRef { .. }
             | ContentItem::TargetCounter { .. }
@@ -166,6 +167,7 @@ struct PageEvalContext<'a> {
     page_strings: &'a [StringEvent],
     entry_running: &'a HashMap<String, BlockNode>,
     page_running: &'a [RunningEvent],
+    counter_styles: &'a pagedom_css::CounterStyleRegistry,
 }
 
 impl PageEvalContext<'_> {
@@ -244,23 +246,31 @@ impl PageEvalContext<'_> {
         for item in items {
             match item {
                 ContentItem::Literal(s) => out.push_str(s),
-                ContentItem::Counter { name, style } => {
+                ContentItem::Counter {
+                    name,
+                    style,
+                    custom_style,
+                } => {
+                    let cs_name = custom_style
+                        .as_deref()
+                        .unwrap_or_else(|| style.as_css_name());
                     if name.eq_ignore_ascii_case("page") {
-                        out.push_str(&style.format(self.display_page));
+                        out.push_str(&self.counter_styles.format_value(cs_name, self.display_page));
                     } else if name.eq_ignore_ascii_case("pages") {
-                        out.push_str(&style.format(self.total_pages));
+                        out.push_str(&self.counter_styles.format_value(cs_name, self.total_pages));
                     }
                 }
-                ContentItem::StringRef { name, policy } => {
-                    out.push_str(&self.resolve_string(name, *policy));
-                }
-                ContentItem::ElementRef { .. }
+                ContentItem::Counters { .. }
+                | ContentItem::ElementRef { .. }
                 | ContentItem::Attr(_)
                 | ContentItem::ContentText
                 | ContentItem::ContentFirstLetter
                 | ContentItem::TargetCounter { .. }
                 | ContentItem::TargetText { .. }
                 | ContentItem::Leader(_) => {}
+                ContentItem::StringRef { name, policy } => {
+                    out.push_str(&self.resolve_string(name, *policy));
+                }
             }
         }
         out
@@ -319,8 +329,13 @@ fn detect_page_counter_style(margin_boxes: &[MarginBoxStyle]) -> pagedom_css::Co
             && let ContentValue::Items(items) = &box_style.style.content
         {
             for item in items {
-                if let ContentItem::Counter { name, style } = item
+                if let ContentItem::Counter {
+                    name,
+                    style,
+                    custom_style,
+                } = item
                     && name.eq_ignore_ascii_case("page")
+                    && custom_style.is_none()
                     && *style != pagedom_css::CounterStyle::Decimal
                 {
                     return *style;
@@ -449,6 +464,7 @@ pub(crate) fn render_all_page_margin_boxes(
                     page_strings,
                     entry_running: &entry_running,
                     page_running,
+                    counter_styles: style_tree.counter_styles(),
                 };
 
                 let mut margin_frags = layout_page_margin_boxes(
@@ -554,6 +570,7 @@ pub(crate) fn render_all_page_margin_boxes(
                                 page_strings,
                                 entry_running: &job.entry_running,
                                 page_running,
+                                counter_styles: style_tree.counter_styles(),
                             };
                             layout_page_margin_boxes(
                                 job.page_style,

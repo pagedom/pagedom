@@ -88,6 +88,7 @@ pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub page_rules: Vec<PageRule>,
     pub font_faces: Vec<FontFaceRule>,
+    pub counter_styles: Vec<crate::CounterStyleRule>,
     pub layers: Vec<String>,
     next_anon_layer: usize,
 }
@@ -229,6 +230,9 @@ pub enum Property {
     Direction(Direction),
     UnicodeBidi(UnicodeBidi),
     TextAlign(TextAlign),
+    TextAlignLast(crate::TextAlignLast),
+    TextUnderlineOffset(RawTextUnderlineOffset),
+    TabSize(RawTabSize),
     TextTransform(TextTransform),
     TextDecoration(RawTextDecoration),
     TextDecorationLine(TextDecorationLine),
@@ -609,10 +613,14 @@ fn parse_top_level_rules(
                     sheet.font_faces.push(ff);
                 }
             }
+            TopLevelRule::CounterStyle(cs) => {
+                sheet.counter_styles.push(cs);
+            }
             TopLevelRule::NestedSheet(nested) => {
                 sheet.rules.extend(nested.rules);
                 sheet.page_rules.extend(nested.page_rules);
                 sheet.font_faces.extend(nested.font_faces);
+                sheet.counter_styles.extend(nested.counter_styles);
             }
         }
     }
@@ -623,12 +631,14 @@ enum TopLevelRule {
     StyleRules(Vec<StyleRule>),
     Page(PageRule),
     FontFace(FontFaceRule),
+    CounterStyle(crate::CounterStyleRule),
     NestedSheet(Stylesheet),
 }
 
 enum AtRulePrelude {
     Page(Vec<PageSelector>),
     FontFace,
+    CounterStyle(String),
     Media { matches_print: bool },
     Supports { matches: bool },
     LayerStmt(Vec<String>),
@@ -698,6 +708,13 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                 return Err(input.new_custom_error(()));
             }
             Ok(AtRulePrelude::FontFace)
+        } else if name.eq_ignore_ascii_case("counter-style") {
+            let cs_name = input.expect_ident_cloned()?;
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(input.new_custom_error(()));
+            }
+            Ok(AtRulePrelude::CounterStyle(cs_name.to_string()))
         } else if name.eq_ignore_ascii_case("media") {
             let matches_print = parse_media_matches_print(input);
             Ok(AtRulePrelude::Media { matches_print })
@@ -823,6 +840,11 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                 }
                 Ok(TopLevelRule::FontFace(rule))
             }
+            AtRulePrelude::CounterStyle(cs_name) => {
+                let layer = self.layer_prefix.map(ToString::to_string);
+                let cs = crate::counter_style::parse_counter_style_block(cs_name, layer, input);
+                Ok(TopLevelRule::CounterStyle(cs))
+            }
             AtRulePrelude::Media { matches_print } => {
                 let mut nested = Stylesheet::default();
                 if matches_print {
@@ -837,6 +859,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     nested.rules = tmp.rules;
                     nested.page_rules = tmp.page_rules;
                     nested.font_faces = tmp.font_faces;
+                    nested.counter_styles = tmp.counter_styles;
                 }
                 Ok(TopLevelRule::NestedSheet(nested))
             }
@@ -854,6 +877,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     nested.rules = tmp.rules;
                     nested.page_rules = tmp.page_rules;
                     nested.font_faces = tmp.font_faces;
+                    nested.counter_styles = tmp.counter_styles;
                 }
                 Ok(TopLevelRule::NestedSheet(nested))
             }
@@ -871,6 +895,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     rules: tmp.rules,
                     page_rules: tmp.page_rules,
                     font_faces: tmp.font_faces,
+                    counter_styles: tmp.counter_styles,
                     layers: Vec::new(),
                     next_anon_layer: 0,
                 }))
@@ -890,6 +915,7 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                     rules: tmp.rules,
                     page_rules: tmp.page_rules,
                     font_faces: tmp.font_faces,
+                    counter_styles: tmp.counter_styles,
                     layers: Vec::new(),
                     next_anon_layer: 0,
                 }))
@@ -1944,6 +1970,11 @@ pub(crate) fn parse_property(
         "direction" => parse_direction(input).map(Property::Direction),
         "unicode-bidi" => parse_unicode_bidi(input).map(Property::UnicodeBidi),
         "text-align" => parse_text_align(input).map(Property::TextAlign),
+        "text-align-last" => parse_text_align_last(input).map(Property::TextAlignLast),
+        "text-underline-offset" => {
+            parse_text_underline_offset(input).map(Property::TextUnderlineOffset)
+        }
+        "tab-size" => parse_tab_size(input).map(Property::TabSize),
         "text-transform" => parse_text_transform(input).map(Property::TextTransform),
         "text-decoration" => parse_text_decoration_shorthand(input).map(Property::TextDecoration),
         "text-decoration-line" => {
@@ -2149,6 +2180,9 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "direction"
             | "unicode-bidi"
             | "text-align"
+            | "text-align-last"
+            | "text-underline-offset"
+            | "tab-size"
             | "text-transform"
             | "text-decoration"
             | "text-decoration-line"
@@ -2300,6 +2334,87 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "outline-offset"
             | "clip-path"
     )
+}
+
+/// Un-resolved `text-underline-offset` from CSS parsing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawTextUnderlineOffset {
+    Auto,
+    Length(Length),
+}
+
+/// Un-resolved `tab-size` from CSS parsing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawTabSize {
+    Number(f32),
+    Length(Length),
+}
+
+fn parse_text_align_last(
+    input: &mut Parser<'_, '_>,
+) -> Result<crate::TextAlignLast, crate::CssParseError> {
+    let ident = input.expect_ident().map_err(|_| crate::CssParseError)?;
+    if ident.eq_ignore_ascii_case("auto") {
+        Ok(crate::TextAlignLast::Auto)
+    } else if ident.eq_ignore_ascii_case("start") {
+        Ok(crate::TextAlignLast::Start)
+    } else if ident.eq_ignore_ascii_case("end") {
+        Ok(crate::TextAlignLast::End)
+    } else if ident.eq_ignore_ascii_case("left") {
+        Ok(crate::TextAlignLast::Left)
+    } else if ident.eq_ignore_ascii_case("right") {
+        Ok(crate::TextAlignLast::Right)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(crate::TextAlignLast::Center)
+    } else if ident.eq_ignore_ascii_case("justify") {
+        Ok(crate::TextAlignLast::Justify)
+    } else {
+        Err(crate::CssParseError)
+    }
+}
+
+fn parse_text_underline_offset(
+    input: &mut Parser<'_, '_>,
+) -> Result<RawTextUnderlineOffset, crate::CssParseError> {
+    if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+        return Ok(RawTextUnderlineOffset::Auto);
+    }
+    parse_length(input).map(RawTextUnderlineOffset::Length)
+}
+
+fn parse_tab_size(input: &mut Parser<'_, '_>) -> Result<RawTabSize, crate::CssParseError> {
+    if let Ok(num) = input.try_parse(Parser::expect_number) {
+        if num >= 0.0 && num.is_finite() {
+            return Ok(RawTabSize::Number(num));
+        }
+        return Err(crate::CssParseError);
+    }
+    let len = parse_length(input)?;
+    let is_negative = match &len {
+        Length::Pt(v)
+        | Length::Px(v)
+        | Length::Mm(v)
+        | Length::Cm(v)
+        | Length::In(v)
+        | Length::Pc(v)
+        | Length::Q(v)
+        | Length::Em(v)
+        | Length::Rem(v)
+        | Length::Ch(v)
+        | Length::Ex(v)
+        | Length::Lh(v)
+        | Length::Rlh(v)
+        | Length::Vw(v)
+        | Length::Vh(v)
+        | Length::Vmin(v)
+        | Length::Vmax(v)
+        | Length::Percent(v) => *v < 0.0,
+        Length::Zero | Length::Calc(_) => false,
+    };
+    if is_negative {
+        return Err(crate::CssParseError);
+    }
+    Ok(RawTabSize::Length(len))
 }
 
 #[cfg(test)]

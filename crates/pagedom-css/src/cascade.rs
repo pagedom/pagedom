@@ -269,6 +269,7 @@ pub struct StyleTree {
     page_rules: Vec<PageRule>,
     layer_ranks: HashMap<String, usize>,
     font_faces: Vec<FontFaceRule>,
+    counter_styles: crate::CounterStyleRegistry,
     root_font_size: Pt,
     root_line_height: Pt,
     page_base_style: ComputedStyle,
@@ -331,6 +332,12 @@ impl StyleTree {
     #[must_use]
     pub fn font_faces(&self) -> &[FontFaceRule] {
         &self.font_faces
+    }
+
+    /// Returns the resolved `@counter-style` registry for this stylesheet.
+    #[must_use]
+    pub fn counter_styles(&self) -> &crate::CounterStyleRegistry {
+        &self.counter_styles
     }
 
     /// Returns the total number of styled nodes (matches `Document::len()`).
@@ -764,6 +771,10 @@ pub fn resolve_styles(
         page_rules: author_sheet.page_rules.clone(),
         layer_ranks,
         font_faces: author_sheet.font_faces.clone(),
+        counter_styles: crate::CounterStyleRegistry::from_rules(
+            &author_sheet.counter_styles,
+            &author_sheet.layers,
+        ),
         root_font_size,
         root_line_height,
         page_base_style,
@@ -1313,6 +1324,9 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         direction: parent.direction,
         lang: parent.lang.clone(),
         text_align: parent.text_align,
+        text_align_last: parent.text_align_last,
+        text_underline_offset: parent.text_underline_offset,
+        tab_size: parent.tab_size,
         text_transform: parent.text_transform,
         white_space: parent.white_space,
         overflow_wrap: parent.overflow_wrap,
@@ -1933,6 +1947,26 @@ fn apply_declarations(
             computed.letter_spacing = len.resolve_with_context(ctx, ctx.em);
         }
         Property::TextAlign(a) => computed.text_align = *a,
+        Property::TextAlignLast(a) => computed.text_align_last = *a,
+        Property::TextUnderlineOffset(raw) => {
+            computed.text_underline_offset = match raw {
+                crate::parser::RawTextUnderlineOffset::Auto => crate::TextUnderlineOffset::Auto,
+                crate::parser::RawTextUnderlineOffset::Length(Length::Percent(p)) => {
+                    crate::TextUnderlineOffset::Percent(*p)
+                }
+                crate::parser::RawTextUnderlineOffset::Length(len) => {
+                    crate::TextUnderlineOffset::Length(len.resolve_with_context(ctx, ctx.em))
+                }
+            };
+        }
+        Property::TabSize(raw) => {
+            computed.tab_size = match raw {
+                crate::parser::RawTabSize::Number(n) => crate::TabSize::Number(*n),
+                crate::parser::RawTabSize::Length(len) => {
+                    crate::TabSize::Length(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)))
+                }
+            };
+        }
         Property::TextTransform(t) => computed.text_transform = *t,
         Property::TextDecoration(raw) => {
             if let Some(line) = raw.line {
@@ -3102,6 +3136,7 @@ mod tests {
                     target: crate::TargetRef::Attr(String::from("href")),
                     counter: String::from("page"),
                     style: crate::CounterStyle::LowerRoman,
+                    custom_style: None,
                 },
             ])
         );

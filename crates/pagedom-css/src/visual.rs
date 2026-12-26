@@ -249,6 +249,8 @@ pub enum ListStyleType {
     UpperRoman,
     LowerAlpha,
     UpperAlpha,
+    /// A predefined international counter style or author-defined `@counter-style` name.
+    Named(String),
     Custom(String),
 }
 
@@ -931,7 +933,7 @@ pub fn parse_list_style_type(input: &mut Parser<'_, '_>) -> Result<ListStyleType
             {
                 Ok(ListStyleType::UpperAlpha)
             } else {
-                Err(CssParseError)
+                Ok(ListStyleType::Named(ident.to_string()))
             }
         }
         _ => Err(CssParseError),

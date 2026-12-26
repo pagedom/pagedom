@@ -522,6 +522,7 @@ fn build_pdf_document_metadata(
         bookmarks: layout.bookmarks.clone(),
         anchors: layout.anchors.clone(),
         svg_fonts: layout.custom_fonts.clone(),
+        svg_font_aliases: layout.custom_font_aliases.clone(),
         svg_disable_system_fonts,
     }
 }

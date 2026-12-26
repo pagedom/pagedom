@@ -5,6 +5,24 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-26
+
+### Added
+- **PDF Image & SVG Deduplication Cache + `@font-face` SVG Family Aliases (`pagedom-pdf-backend`, `pagedom-layout`, `pagedom`):**
+  - Added deterministic per-document content-addressed caches inside PDF emission (`ImageCacheKey` with 128-bit FNV-1a and `interpolate_images` isolation for PDF/A conformance; `SvgCacheKey` caching parsed `Arc<usvg::Tree>`), reusing PDF Image XObjects across repeated logos, icons, backgrounds, and overlays.
+  - Preserved `@font-face` and `Engine::register_font_with_family` CSS family aliases (`custom_font_aliases` / `PdfDocumentMetadata.svg_font_aliases`, deduplicated across `Document::merge` and `Document::overlay`) and added pure-Rust SVG `font-family` attribute / `<style>` / inline `style="..."` alias resolution so inline `<svg><text>` resolves aliased web fonts deterministically without host system fonts.
+- **`display: contents`, Shrink-to-Fit `inline-flex`/`inline-grid`, & Flex/Grid Fragmentation Hardening (`pagedom-css`, `pagedom-layout`):**
+  - Added `Display::Contents` unwrapping across block, inline (preserving `<a>` links, anchors, `string-set`, counters, and `::before`/`::after`), flex/grid, and table containers (`<table>`, `<tbody>`, `<tr>`), while suppressing replaced `<img>`/`<svg>` boxes per CSS Display 3.
+  - Added shrink-to-fit `width: auto` sizing for `display: inline-flex` and `display: inline-grid` via cached intrinsic width measurement.
+  - Hardened `layout_flex_grid_paginated` to honor direct children's `break-before`, `break-after`, named `page` switches (truncating stale leading gaps on fresh pages), `break-inside: avoid` vs. tall splittable band fragmentation with font-metric start heights, and `box-decoration-break: clone`.
+- **CSS Counter Styles Level 3 (`@counter-style` & Predefined International Styles) (`pagedom-css`, `pagedom-layout`, `pagedom-pdf-backend`):**
+  - Implemented `@counter-style` parsing (including inside `@media print`, `@supports`, and `@layer`) and a `BTreeMap`-backed `CounterStyleRegistry` supporting all 7 systems (`cyclic`, `numeric`, `alphabetic`, `symbolic`, `additive`, `fixed`, `extends`), `negative`, `prefix`, `suffix`, `range`, `pad`, `fallback`, `@layer` precedence, forbidden-name guards, and cycle-safe resolution.
+  - Added built-in W3C counter styles (`lower-greek`, `cjk-decimal`, `hiragana`, `katakana`, `arabic-indic`, `persian`, `hebrew`, `armenian`, `georgian`, `disc`, `circle`, `square`, `disclosure-open`, `disclosure-closed`) and wired custom/overridden counter styles across `list-style-type`, `counter()`, `counters()`, `target-counter()`, footnotes, and `@page` margin boxes with safe PDF `/PageLabels` fallback.
+- **Print Typography Polish (`pagedom-css`, `pagedom-layout`):**
+  - Added inherited `text-align-last` (`auto | start | end | left | right | center | justify`, including multi-line/multi-span last-line justification, forced-break lines, `text-indent`, and RTL `start`/`end`), `text-underline-offset` (`auto | <length> | <percentage>`), and `tab-size` (`<number> | <length>` with multi-span column continuity across `<pre>` runs).
+- **End-to-End Integration & Determinism Suite (`crates/pagedom/tests/v06_features.rs`):**
+  - Added 11 end-to-end integration tests covering 15-page PNG XObject deduplication, repeated SVG & `@font-face` SVG alias rendering without system fonts under PDF/UA-1, `display: contents` layout geometry, shrink-to-fit `inline-flex`/`inline-grid`, Flex/Grid child breaks and `box-decoration-break: clone`, `@counter-style` / `counters()` / `target-counter()`, `text-align-last: justify` (single-line and wrapped multi-span), `text-underline-offset`, multi-span `tab-size`, and combined `PDF/UA-1` + `PDF/A-3a+UA-1` determinism.
+
 ## [0.5.0] - 2026-12-26
 
 ### Added

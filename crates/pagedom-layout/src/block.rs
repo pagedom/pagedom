@@ -85,9 +85,37 @@ pub(crate) struct CounterEnv {
     scopes: Vec<HashMap<String, i32>>,
     lists: Vec<ListContext>,
     footnote_ordinal: i32,
+    registry: pagedom_css::CounterStyleRegistry,
 }
 
 impl CounterEnv {
+    fn with_registry(registry: pagedom_css::CounterStyleRegistry) -> Self {
+        Self {
+            scopes: Vec::new(),
+            lists: Vec::new(),
+            footnote_ordinal: 0,
+            registry,
+        }
+    }
+
+    fn format_counter(&self, style: CounterStyle, custom: Option<&str>, value: i32) -> String {
+        let name = custom.unwrap_or_else(|| style.as_css_name());
+        self.registry.format_value(name, value)
+    }
+
+    fn get_all(&self, name: &str) -> Vec<i32> {
+        let key = name.to_ascii_lowercase();
+        let mut values = Vec::new();
+        for scope in &self.scopes {
+            if let Some(&val) = scope.get(&key) {
+                values.push(val);
+            }
+        }
+        if values.is_empty() {
+            values.push(0);
+        }
+        values
+    }
     fn next_footnote_ordinal(&mut self) -> i32 {
         self.footnote_ordinal = self.footnote_ordinal.saturating_add(1);
         self.footnote_ordinal
@@ -239,7 +267,7 @@ fn find_target_text(doc: &Document, anchor: &str) -> String {
 /// Evaluates `::before` / `::after` `ContentValue` into structured [`InlineItem`]s
 /// (supporting literal text, `attr()`, `counter()`, `content()`, `target-text()`,
 /// `target-counter()`, and `leader()`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn evaluate_pseudo_inline_items(
     doc: &Document,
     elem_id: NodeId,
@@ -284,8 +312,30 @@ pub(crate) fn evaluate_pseudo_inline_items(
                     text_buf.push_str(val);
                 }
             }
-            ContentItem::Counter { name, style } => {
-                text_buf.push_str(&style.format(counters.get(name)));
+            ContentItem::Counter {
+                name,
+                style,
+                custom_style,
+            } => {
+                text_buf.push_str(&counters.format_counter(
+                    *style,
+                    custom_style.as_deref(),
+                    counters.get(name),
+                ));
+            }
+            ContentItem::Counters {
+                name,
+                separator,
+                style,
+                custom_style,
+            } => {
+                let vals = counters.get_all(name);
+                let joined = vals
+                    .into_iter()
+                    .map(|v| counters.format_counter(*style, custom_style.as_deref(), v))
+                    .collect::<Vec<_>>()
+                    .join(separator);
+                text_buf.push_str(&joined);
             }
             ContentItem::ContentText => {
                 text_buf.push_str(&collapse_ws(&doc.text_content(elem_id)));
@@ -304,6 +354,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
                 target,
                 counter,
                 style,
+                custom_style,
             } => {
                 flush_buf(&mut text_buf, &mut out_items);
                 let target_anchor = resolve_target_anchor(doc, elem_id, target);
@@ -311,6 +362,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
                     target_anchor,
                     counter: counter.clone(),
                     counter_style: *style,
+                    custom_style: custom_style.clone(),
                     style: pseudo_style.clone(),
                     decorations,
                     inline_opacity,
@@ -402,21 +454,40 @@ pub(crate) fn build_pseudo_block(
     })
 }
 
-fn format_list_marker_text(list_type: &ListStyleType, ordinal: i32) -> Option<String> {
+fn format_list_marker_text(
+    list_type: &ListStyleType,
+    ordinal: i32,
+    registry: &pagedom_css::CounterStyleRegistry,
+) -> Option<String> {
+    let check_override = |name: &str, default_fn: &dyn Fn() -> String| {
+        if registry.get(name).is_some() {
+            registry.format_marker(name, ordinal)
+        } else {
+            default_fn()
+        }
+    };
     match list_type {
         ListStyleType::None => None,
         ListStyleType::Disc => Some(String::from("\u{2022}")),
         ListStyleType::Circle => Some(String::from("\u{25E6}")),
         ListStyleType::Square => Some(String::from("\u{25AA}")),
         ListStyleType::Decimal => Some(format!("{ordinal}.")),
-        ListStyleType::DecimalLeadingZero => Some(format!(
-            "{}.",
-            CounterStyle::DecimalLeadingZero.format(ordinal)
-        )),
-        ListStyleType::LowerRoman => Some(format!("{}.", CounterStyle::LowerRoman.format(ordinal))),
-        ListStyleType::UpperRoman => Some(format!("{}.", CounterStyle::UpperRoman.format(ordinal))),
-        ListStyleType::LowerAlpha => Some(format!("{}.", CounterStyle::LowerAlpha.format(ordinal))),
-        ListStyleType::UpperAlpha => Some(format!("{}.", CounterStyle::UpperAlpha.format(ordinal))),
+        ListStyleType::DecimalLeadingZero => Some(check_override("decimal-leading-zero", &|| {
+            format!("{}.", CounterStyle::DecimalLeadingZero.format(ordinal))
+        })),
+        ListStyleType::LowerRoman => Some(check_override("lower-roman", &|| {
+            format!("{}.", CounterStyle::LowerRoman.format(ordinal))
+        })),
+        ListStyleType::UpperRoman => Some(check_override("upper-roman", &|| {
+            format!("{}.", CounterStyle::UpperRoman.format(ordinal))
+        })),
+        ListStyleType::LowerAlpha => Some(check_override("lower-alpha", &|| {
+            format!("{}.", CounterStyle::LowerAlpha.format(ordinal))
+        })),
+        ListStyleType::UpperAlpha => Some(check_override("upper-alpha", &|| {
+            format!("{}.", CounterStyle::UpperAlpha.format(ordinal))
+        })),
+        ListStyleType::Named(name) => Some(registry.format_marker(name, ordinal)),
         ListStyleType::Custom(s) => Some(s.clone()),
     }
 }
@@ -537,7 +608,7 @@ pub(crate) fn build_block_tree(
     let root_bg_layers = resolve_background_layers(&root_style, assets);
     let root_dec =
         ActiveDecorations::default().merge_with(root_style.text_decoration, root_style.color, 1.0);
-    let mut counters = CounterEnv::default();
+    let mut counters = CounterEnv::with_registry(style_tree.counter_styles().clone());
     if !root_style.counter_reset.is_empty() {
         counters.push_scope(&root_style.counter_reset);
     }
@@ -631,7 +702,7 @@ pub(crate) fn build_block_tree(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit_pseudo_into_block(
     doc: &Document,
     elem_id: NodeId,
@@ -697,7 +768,7 @@ fn emit_pseudo_into_block(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_running_element(
     doc: &Document,
     style_tree: &StyleTree,
@@ -730,7 +801,7 @@ fn push_running_element(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_footnote_call(
     doc: &Document,
     style_tree: &StyleTree,
@@ -810,7 +881,7 @@ fn push_hr_block(el: &pagedom_dom::ElementData, style: &ComputedStyle, out: &mut
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_replaced_element(
     doc: &Document,
     style_tree: &StyleTree,
@@ -854,7 +925,7 @@ fn push_form_control_child(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_flex_grid_child(
     doc: &Document,
     style_tree: &StyleTree,
@@ -878,7 +949,7 @@ fn push_flex_grid_child(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_table_child(
     doc: &Document,
     style_tree: &StyleTree,
@@ -902,7 +973,7 @@ fn push_table_child(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_block_child(
     doc: &Document,
     style_tree: &StyleTree,
@@ -930,7 +1001,7 @@ fn push_block_child(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_text_inline(
     raw: &str,
     node_id: NodeId,
@@ -1054,6 +1125,9 @@ fn collect_node(
                 return;
             }
             if el.tag.eq_ignore_ascii_case("img") || el.tag.eq_ignore_ascii_case("svg") {
+                if style.display == Display::Contents {
+                    return;
+                }
                 flush_inlines(
                     pending_inlines,
                     pending_anchors,
@@ -1099,6 +1173,46 @@ fn collect_node(
             let blockified_by_pos_or_float =
                 matches!(style.position, Position::Absolute | Position::Fixed)
                     || matches!(style.float_mode, FloatMode::Left | FloatMode::Right);
+
+            if style.display == Display::Contents {
+                if let Some(id) = el.id() {
+                    pending_anchors.push(id.to_owned());
+                }
+                if !style.string_set.is_empty() {
+                    pending_string_sets.extend(evaluate_string_sets(doc, node_id, style));
+                }
+                let next_opacity = (inline_opacity * style.opacity).clamp(0.0, 1.0);
+                let next_dec =
+                    active_dec.merge_with(style.text_decoration, style.color, next_opacity);
+                let pushed_counter = !style.counter_reset.is_empty();
+                if pushed_counter {
+                    counters.push_scope(&style.counter_reset);
+                }
+                if !style.counter_increment.is_empty() {
+                    counters.apply_increments(&style.counter_increment);
+                }
+                collect_inline_subtree(
+                    doc,
+                    style_tree,
+                    node_id,
+                    container_tag,
+                    child_preserve,
+                    next_dec,
+                    next_opacity,
+                    assets,
+                    next_href,
+                    tag_map,
+                    counters,
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    out_children,
+                );
+                if pushed_counter {
+                    counters.pop_scope();
+                }
+                return;
+            }
 
             if style.display == Display::Inline && !blockified_by_pos_or_float {
                 if let Some(id) = el.id() {
@@ -1227,7 +1341,7 @@ fn collect_node(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn collect_inline_subtree(
     doc: &Document,
     style_tree: &StyleTree,
@@ -1317,7 +1431,7 @@ pub(crate) fn build_block_element(
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> BlockNode {
-    let mut counters = CounterEnv::default();
+    let mut counters = CounterEnv::with_registry(style_tree.counter_styles().clone());
     build_block_element_with_ctx(
         doc,
         style_tree,
@@ -1409,7 +1523,9 @@ fn build_block_element_with_ctx(
             list_marker = Some(img_marker);
         } else {
             let effective_type = type_override.as_ref().unwrap_or(&style.list_style_type);
-            if let Some(marker_text) = format_list_marker_text(effective_type, ordinal) {
+            if let Some(marker_text) =
+                format_list_marker_text(effective_type, ordinal, &counters.registry)
+            {
                 match style.list_style_position {
                     ListStylePosition::Inside => {
                         if let Some((primary, fallback)) = inside_bullet_marker_pair(effective_type)
@@ -1422,7 +1538,7 @@ fn build_block_element_with_ctx(
                             });
                         } else {
                             let inline_text = match effective_type {
-                                ListStyleType::Custom(_) => marker_text,
+                                ListStyleType::Custom(_) | ListStyleType::Named(_) => marker_text,
                                 _ => format!("{marker_text} "),
                             };
                             pending_inlines.push(InlineItem::Text {
@@ -1658,7 +1774,7 @@ fn inner_padding_clip(rect: Rect, borders: Borders, radii: CornerRadii) -> (Rect
     (clip_rect, clip_radii)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn push_box_fragment_with_cmyk(
     out: &mut Vec<Fragment>,
     rect: Rect,
@@ -4047,10 +4163,16 @@ impl<'a> Paginator<'a> {
                     self.page_footnote_ordinal = self.page_footnote_ordinal.saturating_add(1);
                     let eff_ord = self.page_footnote_ordinal;
                     if eff_ord != fn_item.ordinal {
-                        let old_text =
-                            eval_footnote_pseudo_text(&fn_item.call_style.content, fn_item.ordinal);
-                        let new_text =
-                            eval_footnote_pseudo_text(&fn_item.call_style.content, eff_ord);
+                        let old_text = eval_footnote_pseudo_text(
+                            &fn_item.call_style.content,
+                            fn_item.ordinal,
+                            &pagedom_css::CounterStyleRegistry::default(),
+                        );
+                        let new_text = eval_footnote_pseudo_text(
+                            &fn_item.call_style.content,
+                            eff_ord,
+                            &pagedom_css::CounterStyleRegistry::default(),
+                        );
                         if !old_text.is_empty() && old_text != new_text {
                             patch_footnote_call_run(
                                 &mut entry.line.runs,
@@ -4533,7 +4655,7 @@ impl<'a> Paginator<'a> {
 }
 
 /// Executes full fragmentation-first layout on a parsed DOM and resolved [`StyleTree`].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn layout_tree(
     doc: &Document,
     style_tree: &StyleTree,
@@ -4594,6 +4716,7 @@ pub(crate) fn layout_tree(
             &paginator.deferred_toc,
             &paginator.anchor_map,
             &display_page_numbers,
+            style_tree.counter_styles(),
             paginator.font_cx,
             &mut paginator.layout_cx,
         );
@@ -4644,6 +4767,7 @@ pub(crate) fn layout_tree(
             metadata,
             struct_tree,
             custom_fonts: Vec::new(),
+            custom_font_aliases: Vec::new(),
             diagnostics: Vec::new(),
         },
         timings,

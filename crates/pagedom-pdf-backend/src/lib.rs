@@ -632,6 +632,8 @@ pub struct PdfDocumentMetadata {
     /// Extra in-memory SFNT font binaries (from `Engine::register_font` or `@font-face`)
     /// made available to inline `<svg><text>` rendering.
     pub svg_fonts: Vec<Arc<[u8]>>,
+    /// CSS `font-family` aliases paired with their SFNT binaries for inline `<svg><text>`.
+    pub svg_font_aliases: Vec<(String, Arc<[u8]>)>,
     /// When `true`, inline `<svg>` rendering will not load OS system fonts into `usvg::fontdb`.
     pub svg_disable_system_fonts: bool,
 }
@@ -789,7 +791,9 @@ pub fn emit_pdf_with_metadata(
     let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
     let mut blob_hashes: HashMap<u64, u64> = HashMap::new();
     let mut static_font_cache: HashMap<(u64, u32), Font> = HashMap::new();
-    let mut custom_svg_fontdb: Option<Arc<usvg::fontdb::Database>> = None;
+    let mut custom_svg_fontdb: Option<ResolvedSvgFontDb> = None;
+    let mut image_cache: HashMap<ImageCacheKey, Option<KrillaImage>> = HashMap::new();
+    let mut svg_cache: HashMap<SvgCacheKey, Option<Arc<usvg::Tree>>> = HashMap::new();
     let page_count = pages.len();
 
     let allow_device_cmyk = !metadata.standard.is_pdf_a();
@@ -809,14 +813,17 @@ pub fn emit_pdf_with_metadata(
             })?;
         if emit_page_labels {
             let style = match page_dl.page_counter_style {
-                CounterStyle::Decimal | CounterStyle::DecimalLeadingZero => NumberingStyle::Arabic,
-                CounterStyle::LowerRoman => NumberingStyle::LowerRoman,
-                CounterStyle::UpperRoman => NumberingStyle::UpperRoman,
-                CounterStyle::LowerAlpha => NumberingStyle::LowerAlpha,
-                CounterStyle::UpperAlpha => NumberingStyle::UpperAlpha,
+                CounterStyle::Decimal | CounterStyle::DecimalLeadingZero => {
+                    Some(NumberingStyle::Arabic)
+                }
+                CounterStyle::LowerRoman => Some(NumberingStyle::LowerRoman),
+                CounterStyle::UpperRoman => Some(NumberingStyle::UpperRoman),
+                CounterStyle::LowerAlpha => Some(NumberingStyle::LowerAlpha),
+                CounterStyle::UpperAlpha => Some(NumberingStyle::UpperAlpha),
+                _ => None,
             };
             let start = NonZeroU32::new(u32::try_from(page_dl.display_page_number).unwrap_or(1));
-            page_settings = page_settings.with_page_label(PageLabel::new(Some(style), None, start));
+            page_settings = page_settings.with_page_label(PageLabel::new(style, None, start));
         }
         if let Some(tb) = page_dl.trim_box
             && let Some(krect) =
@@ -1316,37 +1323,65 @@ pub fn emit_pdf_with_metadata(
 
                     match source {
                         ImageSource::Png(bytes) => {
-                            if let Ok(image) = KrillaImage::from_png(
-                                Data::from(Arc::clone(bytes)),
-                                interpolate_images,
-                            ) {
-                                surface.draw_image(image, size);
+                            let key =
+                                ImageCacheKey::new(ImageCacheKind::Png, bytes, interpolate_images);
+                            let cached = image_cache.entry(key).or_insert_with(|| {
+                                KrillaImage::from_png(
+                                    Data::from(Arc::clone(bytes)),
+                                    interpolate_images,
+                                )
+                                .ok()
+                            });
+                            if let Some(image) = cached {
+                                surface.draw_image(image.clone(), size);
                             }
                         }
                         ImageSource::Jpeg(bytes) => {
-                            if let Ok(image) = KrillaImage::from_jpeg(
-                                Data::from(Arc::clone(bytes)),
-                                interpolate_images,
-                            ) {
-                                surface.draw_image(image, size);
+                            let key =
+                                ImageCacheKey::new(ImageCacheKind::Jpeg, bytes, interpolate_images);
+                            let cached = image_cache.entry(key).or_insert_with(|| {
+                                KrillaImage::from_jpeg(
+                                    Data::from(Arc::clone(bytes)),
+                                    interpolate_images,
+                                )
+                                .ok()
+                            });
+                            if let Some(image) = cached {
+                                surface.draw_image(image.clone(), size);
                             }
                         }
                         ImageSource::Webp(bytes) => {
-                            if let Ok(image) = KrillaImage::from_webp(
-                                Data::from(Arc::clone(bytes)),
-                                interpolate_images,
-                            ) {
-                                surface.draw_image(image, size);
+                            let key =
+                                ImageCacheKey::new(ImageCacheKind::Webp, bytes, interpolate_images);
+                            let cached = image_cache.entry(key).or_insert_with(|| {
+                                KrillaImage::from_webp(
+                                    Data::from(Arc::clone(bytes)),
+                                    interpolate_images,
+                                )
+                                .ok()
+                            });
+                            if let Some(image) = cached {
+                                surface.draw_image(image.clone(), size);
                             }
                         }
                         ImageSource::Svg(bytes) => {
-                            let fontdb = resolve_svg_fontdb(metadata, &mut custom_svg_fontdb);
-                            let opts = usvg::Options {
-                                fontdb,
-                                ..usvg::Options::default()
-                            };
-                            if let Ok(tree) = usvg::Tree::from_data(bytes, &opts) {
-                                let _ = surface.draw_svg(&tree, size, SvgSettings::default());
+                            let resolved = resolve_svg_fontdb(metadata, &mut custom_svg_fontdb);
+                            let key = SvgCacheKey::new(bytes, resolved.identity);
+                            let cached = svg_cache.entry(key).or_insert_with(|| {
+                                let opts = usvg::Options {
+                                    fontdb: Arc::clone(&resolved.db),
+                                    ..usvg::Options::default()
+                                };
+                                let rewritten = if resolved.aliases.is_empty() {
+                                    None
+                                } else {
+                                    rewrite_svg_font_family_aliases(bytes, &resolved.aliases)
+                                };
+                                let parse_bytes = rewritten.as_deref().unwrap_or(bytes);
+                                usvg::Tree::from_data(parse_bytes, &opts).ok().map(Arc::new)
+                            });
+                            if let Some(tree) = cached {
+                                let _ = surface.draw_svg(tree, size, SvgSettings::default());
                             }
                         }
                     }
@@ -2266,6 +2301,77 @@ fn resolve_krilla_font(
     Ok(font)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ImageCacheKind {
+    Png,
+    Jpeg,
+    Webp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ImageCacheKey {
+    kind: ImageCacheKind,
+    len: usize,
+    hash: u128,
+    interpolate: bool,
+}
+
+impl ImageCacheKey {
+    fn new(kind: ImageCacheKind, bytes: &[u8], interpolate: bool) -> Self {
+        Self {
+            kind,
+            len: bytes.len(),
+            hash: fnv1a_128(bytes),
+            interpolate,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SvgCacheKey {
+    len: usize,
+    hash: u128,
+    db_identity: u64,
+}
+
+impl SvgCacheKey {
+    fn new(bytes: &[u8], db_identity: u64) -> Self {
+        Self {
+            len: bytes.len(),
+            hash: fnv1a_128(bytes),
+            db_identity,
+        }
+    }
+}
+
+/// Deterministic 128-bit FNV-1a hash (platform-independent, zero-unsafe).
+fn fnv1a_128(bytes: &[u8]) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u128::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn fnv1a_64_blob(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Clone)]
+struct ResolvedSvgFontDb {
+    db: Arc<usvg::fontdb::Database>,
+    aliases: Vec<(String, String)>,
+    identity: u64,
+}
+
 fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     static FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTDB.get_or_init(|| {
@@ -2283,38 +2389,311 @@ fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
 
 fn resolve_svg_fontdb(
     metadata: &PdfDocumentMetadata,
-    cache: &mut Option<Arc<usvg::fontdb::Database>>,
-) -> Arc<usvg::fontdb::Database> {
-    if metadata.svg_fonts.is_empty() && !metadata.svg_disable_system_fonts {
-        return Arc::clone(shared_svg_fontdb());
+    cache: &mut Option<ResolvedSvgFontDb>,
+) -> ResolvedSvgFontDb {
+    if metadata.svg_fonts.is_empty()
+        && metadata.svg_font_aliases.is_empty()
+        && !metadata.svg_disable_system_fonts
+    {
+        return ResolvedSvgFontDb {
+            db: Arc::clone(shared_svg_fontdb()),
+            aliases: Vec::new(),
+            identity: 0,
+        };
     }
-    Arc::clone(cache.get_or_insert_with(|| {
-        let mut db = usvg::fontdb::Database::new();
-        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
-        if !metadata.svg_disable_system_fonts {
-            db.load_system_fonts();
-        }
-        let mut first_family: Option<String> = None;
-        for blob in &metadata.svg_fonts {
-            let ids = db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(blob.to_vec())));
-            if first_family.is_none()
-                && let Some(face) = ids.first().and_then(|id| db.face(*id))
-                && let Some((name, _)) = face.families.first()
-            {
-                first_family = Some(name.clone());
+    cache
+        .get_or_insert_with(|| {
+            let mut db = usvg::fontdb::Database::new();
+            #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+            if !metadata.svg_disable_system_fonts {
+                db.load_system_fonts();
             }
-        }
-        if let Some(fam) = first_family {
-            if metadata.svg_disable_system_fonts
-                || !cfg!(all(feature = "system-fonts", not(target_arch = "wasm32")))
+            let mut first_family: Option<String> = None;
+            let mut loaded_families: HashMap<(usize, u64), String> = HashMap::new();
+            for blob in &metadata.svg_fonts {
+                let blob_key = (blob.len(), fnv1a_64_blob(blob));
+                if loaded_families.contains_key(&blob_key) {
+                    continue;
+                }
+                let ids =
+                    db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(blob.to_vec())));
+                if let Some(face) = ids.first().and_then(|id| db.face(*id))
+                    && let Some((name, _)) = face.families.first()
+                {
+                    if first_family.is_none() {
+                        first_family = Some(name.clone());
+                    }
+                    loaded_families.insert(blob_key, name.clone());
+                }
+            }
+            let mut aliases: Vec<(String, String)> = Vec::new();
+            for (alias, blob) in &metadata.svg_font_aliases {
+                let trimmed = alias.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let blob_key = (blob.len(), fnv1a_64_blob(blob));
+                let real_name = if let Some(name) = loaded_families.get(&blob_key) {
+                    Some(name.clone())
+                } else {
+                    let ids =
+                        db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(blob.to_vec())));
+                    ids.first()
+                        .and_then(|id| db.face(*id))
+                        .and_then(|face| face.families.first())
+                        .map(|(name, _)| {
+                            if first_family.is_none() {
+                                first_family = Some(name.clone());
+                            }
+                            loaded_families.insert(blob_key, name.clone());
+                            name.clone()
+                        })
+                };
+                if let Some(real) = real_name
+                    && !trimmed.eq_ignore_ascii_case(&real)
+                    && !aliases
+                        .iter()
+                        .any(|(existing, _)| existing.eq_ignore_ascii_case(trimmed))
+                {
+                    aliases.push((trimmed.to_string(), real));
+                }
+            }
+            if let Some(fam) = first_family
+                && (metadata.svg_disable_system_fonts
+                    || !cfg!(all(feature = "system-fonts", not(target_arch = "wasm32"))))
             {
                 db.set_sans_serif_family(fam.clone());
                 db.set_serif_family(fam.clone());
                 db.set_monospace_family(fam);
             }
+            ResolvedSvgFontDb {
+                db: Arc::new(db),
+                aliases,
+                identity: 1,
+            }
+        })
+        .clone()
+}
+
+/// Rewrites CSS `font-family` attributes and `<style>` declarations inside an SVG
+/// document so author `@font-face` / `register_font_with_family` aliases resolve to
+/// the real SFNT family names inside `usvg::fontdb`. Returns `None` if nothing changed.
+#[allow(clippy::too_many_lines)]
+fn rewrite_svg_font_family_aliases(
+    svg_bytes: &[u8],
+    aliases: &[(String, String)],
+) -> Option<Vec<u8>> {
+    if aliases.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(svg_bytes).ok()?;
+    let mut changed = false;
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0;
+    let bytes = text.as_bytes();
+    let mut in_style_element = false;
+    let mut in_style_open_tag = false;
+    let mut in_style_attr: Option<char> = None;
+
+    while pos < bytes.len() {
+        let rest = &text[pos..];
+
+        // Track entering/exiting `<style>...</style>` elements.
+        if in_style_element {
+            if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("</style") {
+                in_style_element = false;
+            }
+        } else if in_style_attr.is_none() {
+            if rest.len() >= 6
+                && rest[..6].eq_ignore_ascii_case("<style")
+                && rest
+                    .as_bytes()
+                    .get(6)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+            {
+                in_style_open_tag = true;
+            } else if in_style_open_tag && rest.starts_with('>') {
+                in_style_open_tag = false;
+                in_style_element = true;
+            } else if in_style_open_tag && rest.starts_with("/>") {
+                in_style_open_tag = false;
+            } else if rest.len() >= 5
+                && rest[..5].eq_ignore_ascii_case("style")
+                && (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+            {
+                let after = &rest[5..];
+                let ws_len = after.bytes().take_while(u8::is_ascii_whitespace).count();
+                if let Some(after_eq) = after[ws_len..].strip_prefix('=') {
+                    let eq_ws = after_eq.bytes().take_while(u8::is_ascii_whitespace).count();
+                    let val_start = &after_eq[eq_ws..];
+                    if let Some(q) = val_start.chars().next()
+                        && (q == '"' || q == '\'')
+                    {
+                        let prefix_len = 5 + ws_len + 1 + eq_ws + 1;
+                        out.push_str(&rest[..prefix_len]);
+                        pos += prefix_len;
+                        in_style_attr = Some(q);
+                        continue;
+                    }
+                }
+            }
+        } else if let Some(q) = in_style_attr
+            && rest.starts_with(q)
+        {
+            in_style_attr = None;
+            out.push(q);
+            pos += 1;
+            continue;
         }
-        Arc::new(db)
-    }))
+
+        if rest.len() >= 11 && rest[..11].eq_ignore_ascii_case("font-family") {
+            let after_name = &rest[11..];
+            let ws_len = after_name
+                .bytes()
+                .take_while(u8::is_ascii_whitespace)
+                .count();
+            let after_ws = &after_name[ws_len..];
+
+            if in_style_attr.is_none()
+                && !in_style_element
+                && let Some(after_eq) = after_ws.strip_prefix('=')
+            {
+                // XML attribute: font-family="value" or font-family='value'
+                let eq_ws = after_eq.bytes().take_while(u8::is_ascii_whitespace).count();
+                let val_start = &after_eq[eq_ws..];
+                if let Some(quote) = val_start.chars().next()
+                    && (quote == '"' || quote == '\'')
+                    && let Some(end_idx) = val_start[1..].find(quote)
+                {
+                    let inner = &val_start[1..=end_idx];
+                    if let Some(replaced) = rewrite_font_family_list(inner, aliases, Some(quote)) {
+                        out.push_str(&rest[..11 + ws_len + 1 + eq_ws]);
+                        out.push(quote);
+                        out.push_str(&replaced);
+                        out.push(quote);
+                        pos += 11 + ws_len + 1 + eq_ws + 1 + end_idx + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            } else if let Some(after_colon) = after_ws.strip_prefix(':') {
+                if let Some(attr_q) = in_style_attr {
+                    // Inside XML `style="..."` or `style='...'`: stop at `;`, closing `attr_q`, `<`, or `>`.
+                    let end_idx = after_colon
+                        .find([';', attr_q, '<', '>'])
+                        .unwrap_or(after_colon.len());
+                    let raw_val = &after_colon[..end_idx];
+                    if let Some(replaced) = rewrite_font_family_list(raw_val, aliases, Some(attr_q))
+                    {
+                        out.push_str(&rest[..=(11 + ws_len)]);
+                        out.push_str(&replaced);
+                        pos += 11 + ws_len + 1 + end_idx;
+                        changed = true;
+                        continue;
+                    }
+                } else if in_style_element {
+                    // Inside `<style>...</style>`: quote-aware scan stopping on `;`, `}`, or `</style`.
+                    let mut end_idx = after_colon.len();
+                    let mut in_q: Option<char> = None;
+                    for (i, ch) in after_colon.char_indices() {
+                        match in_q {
+                            Some(q) if ch == q => in_q = None,
+                            None if ch == '\'' || ch == '"' => in_q = Some(ch),
+                            None if ch == ';' || ch == '}' => {
+                                end_idx = i;
+                                break;
+                            }
+                            None if ch == '<'
+                                && after_colon[i..].len() >= 7
+                                && after_colon[i..i + 7].eq_ignore_ascii_case("</style") =>
+                            {
+                                end_idx = i;
+                                break;
+                            }
+                            Some(_) | None => {}
+                        }
+                    }
+                    let raw_val = &after_colon[..end_idx];
+                    if let Some(replaced) = rewrite_font_family_list(raw_val, aliases, None) {
+                        out.push_str(&rest[..=(11 + ws_len)]);
+                        out.push_str(&replaced);
+                        pos += 11 + ws_len + 1 + end_idx;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = rest.chars().next()?;
+        out.push(ch);
+        pos += ch.len_utf8();
+    }
+
+    if changed {
+        Some(out.into_bytes())
+    } else {
+        None
+    }
+}
+
+fn rewrite_font_family_list(
+    value: &str,
+    aliases: &[(String, String)],
+    outer_attr_quote: Option<char>,
+) -> Option<String> {
+    let mut changed = false;
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+
+    for ch in value.chars() {
+        match in_quote {
+            Some(q) if ch == q => {
+                in_quote = None;
+                current.push(ch);
+            }
+            None if ch == '\'' || ch == '"' => {
+                in_quote = Some(ch);
+                current.push(ch);
+            }
+            None if ch == ',' => {
+                parts.push(std::mem::take(&mut current));
+            }
+            Some(_) | None => current.push(ch),
+        }
+    }
+    parts.push(current);
+
+    for part in &mut parts {
+        let leading_ws = part.len() - part.trim_start().len();
+        let trailing_ws = part.len() - part.trim_end().len();
+        let core = part.trim();
+        let unquoted = core
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| core.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(core);
+        if let Some((_, real)) = aliases
+            .iter()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(unquoted.trim()))
+        {
+            let lead = &part[..leading_ws];
+            let trail = &part[part.len() - trailing_ws..];
+            let needs_quotes = real.contains(' ') || real.contains(',');
+            let formatted = if needs_quotes {
+                match outer_attr_quote {
+                    Some('\'') => real.clone(),
+                    _ => format!("'{real}'"),
+                }
+            } else {
+                real.clone()
+            };
+            *part = format!("{lead}{formatted}{trail}");
+            changed = true;
+        }
+    }
+
+    if changed { Some(parts.join(",")) } else { None }
 }
 
 fn make_gradient_stops(stops: &[(f32, Color)]) -> Vec<Stop> {
@@ -2768,6 +3147,67 @@ mod tests {
         assert_eq!(
             first, second,
             "PDF output must be byte-for-byte deterministic"
+        );
+    }
+
+    #[test]
+    fn fnv1a_128_is_deterministic_and_distinct() {
+        let a = fnv1a_128(b"pagedom-image-a");
+        let b = fnv1a_128(b"pagedom-image-b");
+        assert_eq!(a, fnv1a_128(b"pagedom-image-a"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn image_cache_key_isolates_interpolate_flag() {
+        let k_std = ImageCacheKey::new(ImageCacheKind::Png, b"same-bytes", true);
+        let k_pdfa = ImageCacheKey::new(ImageCacheKind::Png, b"same-bytes", false);
+        assert_ne!(k_std, k_pdfa);
+        assert_eq!(
+            k_std,
+            ImageCacheKey::new(ImageCacheKind::Png, b"same-bytes", true)
+        );
+    }
+
+    #[test]
+    fn svg_font_alias_rewrites_attr_and_style() {
+        let svg = br#"<svg><style>.t { font-family: "CustomAlias", sans-serif; }</style><text font-family='customalias, serif'>Hi</text></svg>"#;
+        let aliases = vec![(String::from("CustomAlias"), String::from("Noto Sans"))];
+        let rewritten = rewrite_svg_font_family_aliases(svg, &aliases).expect("should rewrite");
+        let s = std::str::from_utf8(&rewritten).expect("utf8");
+        assert!(
+            s.contains(r"font-family: 'Noto Sans', sans-serif"),
+            "got: {s}"
+        );
+        assert!(s.contains(r"font-family='Noto Sans, serif'"), "got: {s}");
+        assert!(
+            rewrite_svg_font_family_aliases(
+                br#"<svg><text font-family="Other">Hi</text></svg>"#,
+                &aliases
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn svg_font_alias_rewrites_inline_style_without_semicolon() {
+        let aliases = vec![(String::from("CustomAlias"), String::from("Noto Sans"))];
+        let double_svg = br#"<svg><text style="font-family: CustomAlias">Hi</text><text id="next">Ok</text></svg>"#;
+        let double_out =
+            rewrite_svg_font_family_aliases(double_svg, &aliases).expect("rewrite double quote");
+        let double_str = std::str::from_utf8(&double_out).expect("utf8");
+        assert_eq!(
+            double_str,
+            r#"<svg><text style="font-family: 'Noto Sans'">Hi</text><text id="next">Ok</text></svg>"#
+        );
+
+        let single_svg = br"<svg><text style='font-family: CustomAlias'>Hi</text></svg>";
+        let single_out =
+            rewrite_svg_font_family_aliases(single_svg, &aliases).expect("rewrite single quote");
+        let single_str = std::str::from_utf8(&single_out).expect("utf8");
+        assert_eq!(
+            single_str,
+            r"<svg><text style='font-family: Noto Sans'>Hi</text></svg>"
         );
     }
 

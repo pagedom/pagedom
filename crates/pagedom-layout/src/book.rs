@@ -86,6 +86,7 @@ pub(crate) fn resolve_deferred_toc_lines(
     deferred: &[DeferredInlineBlock],
     anchor_map: &HashMap<String, (usize, Pt, Pt)>,
     display_page_numbers: &[i32],
+    counter_styles: &pagedom_css::CounterStyleRegistry,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) {
@@ -110,6 +111,7 @@ pub(crate) fn resolve_deferred_toc_lines(
                     target_anchor,
                     counter,
                     counter_style,
+                    custom_style,
                     style,
                     decorations,
                     inline_opacity,
@@ -127,7 +129,11 @@ pub(crate) fn resolve_deferred_toc_lines(
                     } else {
                         0
                     };
-                    let formatted = counter_style.format(val);
+                    let formatted = if let Some(name) = custom_style.as_deref() {
+                        counter_styles.format_value(name, val)
+                    } else {
+                        counter_styles.format_value(counter_style.as_css_name(), val)
+                    };
                     resolved_items.push(InlineItem::Text {
                         text: formatted,
                         style: style.clone(),
@@ -444,6 +450,7 @@ pub(crate) fn default_footnote_call_style(parent: &ComputedStyle) -> ComputedSty
     st.content = ContentValue::Items(vec![ContentItem::Counter {
         name: String::from("footnote"),
         style: pagedom_css::CounterStyle::Decimal,
+        custom_style: None,
     }]);
     st
 }
@@ -457,6 +464,7 @@ pub(crate) fn default_footnote_marker_style(fn_style: &ComputedStyle) -> Compute
         ContentItem::Counter {
             name: String::from("footnote"),
             style: pagedom_css::CounterStyle::Decimal,
+            custom_style: None,
         },
         ContentItem::Literal(String::from(". ")),
     ]);
@@ -465,7 +473,11 @@ pub(crate) fn default_footnote_marker_style(fn_style: &ComputedStyle) -> Compute
 
 /// Evaluates `::footnote-call` or `::footnote-marker` `ContentValue` using the active `footnote` counter.
 #[must_use]
-pub(crate) fn eval_footnote_pseudo_text(content: &ContentValue, ordinal: i32) -> String {
+pub(crate) fn eval_footnote_pseudo_text(
+    content: &ContentValue,
+    ordinal: i32,
+    counter_styles: &pagedom_css::CounterStyleRegistry,
+) -> String {
     match content {
         ContentValue::None => String::new(),
         ContentValue::Normal => ordinal.to_string(),
@@ -474,13 +486,15 @@ pub(crate) fn eval_footnote_pseudo_text(content: &ContentValue, ordinal: i32) ->
             for item in items {
                 match item {
                     ContentItem::Literal(s) => out.push_str(s),
-                    ContentItem::Counter { name, style }
-                        if name.eq_ignore_ascii_case("footnote") =>
-                    {
-                        out.push_str(&style.format(ordinal));
-                    }
-                    ContentItem::Counter { style, .. } => {
-                        out.push_str(&style.format(ordinal));
+                    ContentItem::Counter {
+                        style,
+                        custom_style,
+                        ..
+                    } => {
+                        let name = custom_style
+                            .as_deref()
+                            .unwrap_or_else(|| style.as_css_name());
+                        out.push_str(&counter_styles.format_value(name, ordinal));
                     }
                     _ => {}
                 }
@@ -506,7 +520,11 @@ pub(crate) fn layout_footnote_entry(
         apply_default_footnote_font_size(&mut body, area_style.font_size);
     }
 
-    let marker_text = eval_footnote_pseudo_text(&item.marker_style.content, effective_ordinal);
+    let marker_text = eval_footnote_pseudo_text(
+        &item.marker_style.content,
+        effective_ordinal,
+        &pagedom_css::CounterStyleRegistry::default(),
+    );
     if !marker_text.is_empty() {
         let mut marker_style = item.marker_style.clone();
         if (marker_style.font_size.raw() - 12.0).abs() < 0.01 && area_style.font_size.raw() < 11.9 {

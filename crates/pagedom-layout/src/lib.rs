@@ -263,6 +263,20 @@ impl FontContext {
             .collect()
     }
 
+    /// Returns `(css_family_alias, sfnt_bytes)` pairs for custom / `@font-face` fonts
+    /// registered with an explicit family name override, so inline `<svg><text>`
+    /// rendering can resolve CSS family aliases to the embedded SFNT face.
+    #[must_use]
+    pub fn custom_font_aliases(&self) -> Vec<(String, Arc<[u8]>)> {
+        self.custom_fonts
+            .iter()
+            .filter_map(|(blob, ov)| {
+                let name = ov.as_ref()?.family_name.as_ref()?;
+                Some((name.clone(), Arc::<[u8]>::from(blob.data())))
+            })
+            .collect()
+    }
+
     /// Registers an in-memory OpenType/TrueType/WOFF/WOFF2 font file (`.ttf`, `.otf`, `.ttc`,
     /// `.woff`, `.woff2`) so it can be matched by CSS `font-family` rules.
     pub fn register_font(&mut self, data: Vec<u8>) {
@@ -679,6 +693,8 @@ pub struct LayoutDocument {
     /// Decoded SFNT binaries of custom & `@font-face` fonts active during layout
     /// (forwarded to the PDF backend so inline `<svg><text>` can render without system fonts).
     pub custom_fonts: Vec<Arc<[u8]>>,
+    /// CSS `font-family` aliases paired with their SFNT binaries for custom / `@font-face` fonts.
+    pub custom_font_aliases: Vec<(String, Arc<[u8]>)>,
     /// Deterministic, sorted, deduplicated non-fatal diagnostics collected during layout.
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -863,6 +879,7 @@ pub fn layout_document_profiled_with_diagnostics(
         collect_missing_font_family_diagnostics(doc, style_tree, active_font_cx, diag);
     }
     let custom_fonts = active_font_cx.custom_font_bytes();
+    let custom_font_aliases = active_font_cx.custom_font_aliases();
     let worker_sync = active_font_cx.worker_sync();
     let (mut layout, timings) = block::layout_tree(
         doc,
@@ -879,6 +896,7 @@ pub fn layout_document_profiled_with_diagnostics(
         collect_box_overflow_diagnostics(&layout, diag);
     }
     layout.custom_fonts = custom_fonts;
+    layout.custom_font_aliases = custom_font_aliases;
     Ok((layout, timings))
 }
 

@@ -344,6 +344,7 @@ impl Document {
         let mut merged_anchors = Vec::new();
         let mut merged_attachments: Vec<PdfAttachment> = Vec::new();
         let mut merged_svg_fonts: Vec<Arc<[u8]>> = Vec::new();
+        let mut merged_svg_font_aliases: Vec<(String, Arc<[u8]>)> = Vec::new();
         let mut merged_diagnostics: Vec<Diagnostic> = Vec::new();
 
         let mut seen_anchors: HashSet<String> = HashSet::new();
@@ -351,6 +352,7 @@ impl Document {
         let mut seen_attachments: HashMap<String, (Vec<u8>, Option<String>)> = HashMap::new();
         let mut seen_attachment_names: HashSet<String> = HashSet::new();
         let mut seen_font_keys: HashSet<(usize, u64)> = HashSet::new();
+        let mut seen_alias_keys: HashSet<(String, usize, u64)> = HashSet::new();
 
         for (doc_idx, doc) in docs.iter().enumerate() {
             let page_offset = merged_display_lists.len();
@@ -460,6 +462,12 @@ impl Document {
                     merged_svg_fonts.push(Arc::clone(font));
                 }
             }
+            for (alias, font) in &doc.pdf_metadata.svg_font_aliases {
+                let key = (alias.to_ascii_lowercase(), font.len(), fnv1a_64(font));
+                if seen_alias_keys.insert(key) {
+                    merged_svg_font_aliases.push((alias.clone(), Arc::clone(font)));
+                }
+            }
 
             // Preserve and offset page-scoped diagnostics.
             for diag in &doc.diagnostics {
@@ -483,6 +491,7 @@ impl Document {
             bookmarks: merged_bookmarks,
             anchors: merged_anchors,
             svg_fonts: merged_svg_fonts,
+            svg_font_aliases: merged_svg_font_aliases,
             svg_disable_system_fonts: merged_svg_disable_system_fonts,
         };
 
@@ -587,6 +596,19 @@ impl Document {
             let key = (font.len(), fnv1a_64(font));
             if seen_font_keys.insert(key) {
                 new_meta.svg_fonts.push(Arc::clone(font));
+            }
+        }
+        let mut seen_alias_keys: HashSet<(String, usize, u64)> = new_meta
+            .svg_font_aliases
+            .iter()
+            .map(|(a, f)| (a.to_ascii_lowercase(), f.len(), fnv1a_64(f)))
+            .collect();
+        for (alias, font) in &overlay.pdf_metadata.svg_font_aliases {
+            let key = (alias.to_ascii_lowercase(), font.len(), fnv1a_64(font));
+            if seen_alias_keys.insert(key) {
+                new_meta
+                    .svg_font_aliases
+                    .push((alias.clone(), Arc::clone(font)));
             }
         }
 

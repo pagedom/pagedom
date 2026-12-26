@@ -86,6 +86,7 @@ pub(crate) const fn is_flex_or_grid(display: CssDisplay) -> bool {
 
 /// Builds a [`FlexGridNode`] from a DOM element with `display: flex | inline-flex | grid | inline-grid`.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 pub(crate) fn build_flex_grid_node(
     doc: &Document,
     style_tree: &StyleTree,
@@ -121,93 +122,144 @@ pub(crate) fn build_flex_grid_node(
         children.push(FlexGridItem::Block(block));
     }
 
-    for child_id in doc.children(elem_id) {
-        match &doc.get(child_id).data {
-            NodeData::Element(el) => {
-                let child_style = style_tree.get(child_id);
-                if child_style.display == CssDisplay::None {
-                    continue;
-                }
-                flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
-                let child_preserve = preserve_ws || el.tag.eq_ignore_ascii_case("pre");
-                let child_href = if el.tag.eq_ignore_ascii_case("a") {
-                    el.attr("href").or(next_href)
-                } else {
-                    next_href
-                };
+    #[allow(clippy::too_many_arguments)]
+    fn collect_flex_grid_children(
+        doc: &Document,
+        style_tree: &StyleTree,
+        parent_id: NodeId,
+        parent_style: &ComputedStyle,
+        container_tag: FragmentTag,
+        preserve_ws: bool,
+        assets: AssetContext<'_>,
+        next_href: Option<&str>,
+        tag_map: &DomTagMap,
+        pending_text: &mut Vec<InlineItem>,
+        children: &mut Vec<FlexGridItem>,
+        contents_depth: usize,
+    ) {
+        for child_id in doc.children(parent_id) {
+            match &doc.get(child_id).data {
+                NodeData::Element(el) => {
+                    let child_style = style_tree.get(child_id);
+                    if child_style.display == CssDisplay::None {
+                        continue;
+                    }
+                    let child_preserve = preserve_ws || el.tag.eq_ignore_ascii_case("pre");
+                    let child_href = if el.tag.eq_ignore_ascii_case("a") {
+                        el.attr("href").or(next_href)
+                    } else {
+                        next_href
+                    };
+                    if child_style.display == CssDisplay::Contents {
+                        if contents_depth < 128 {
+                            collect_flex_grid_children(
+                                doc,
+                                style_tree,
+                                child_id,
+                                child_style,
+                                container_tag,
+                                child_preserve,
+                                assets,
+                                child_href,
+                                tag_map,
+                                pending_text,
+                                children,
+                                contents_depth + 1,
+                            );
+                        }
+                        continue;
+                    }
+                    flush_anonymous_text_item(pending_text, parent_style, container_tag, children);
 
-                if el.tag.eq_ignore_ascii_case("img") {
-                    if let Some(replaced) =
-                        build_img_node(doc, style_tree, child_id, assets, child_href, tag_map)
-                    {
-                        children.push(FlexGridItem::Replaced(replaced));
+                    if el.tag.eq_ignore_ascii_case("img") {
+                        if let Some(replaced) =
+                            build_img_node(doc, style_tree, child_id, assets, child_href, tag_map)
+                        {
+                            children.push(FlexGridItem::Replaced(replaced));
+                        }
+                    } else if el.tag.eq_ignore_ascii_case("svg") {
+                        if let Some(replaced) =
+                            build_svg_node(doc, style_tree, child_id, assets, child_href, tag_map)
+                        {
+                            children.push(FlexGridItem::Replaced(replaced));
+                        }
+                    } else if is_flex_or_grid(child_style.display) {
+                        let nested = build_flex_grid_node(
+                            doc,
+                            style_tree,
+                            child_id,
+                            child_preserve,
+                            assets,
+                            child_href,
+                            tag_map,
+                        );
+                        children.push(FlexGridItem::FlexGrid(Box::new(nested)));
+                    } else if child_style.display == CssDisplay::Table {
+                        let table = build_table_node(
+                            doc,
+                            style_tree,
+                            child_id,
+                            child_preserve,
+                            assets,
+                            child_href,
+                            tag_map,
+                        );
+                        children.push(FlexGridItem::Table(table));
+                    } else {
+                        // Per CSS Flexbox §4 & Grid §4, direct children (including `<span>`) are blockified.
+                        let block = build_block_element(
+                            doc,
+                            style_tree,
+                            child_id,
+                            child_preserve,
+                            assets,
+                            child_href,
+                            tag_map,
+                        );
+                        children.push(FlexGridItem::Block(block));
                     }
-                } else if el.tag.eq_ignore_ascii_case("svg") {
-                    if let Some(replaced) =
-                        build_svg_node(doc, style_tree, child_id, assets, child_href, tag_map)
-                    {
-                        children.push(FlexGridItem::Replaced(replaced));
-                    }
-                } else if is_flex_or_grid(child_style.display) {
-                    let nested = build_flex_grid_node(
-                        doc,
-                        style_tree,
-                        child_id,
-                        child_preserve,
-                        assets,
-                        child_href,
-                        tag_map,
-                    );
-                    children.push(FlexGridItem::FlexGrid(Box::new(nested)));
-                } else if child_style.display == CssDisplay::Table {
-                    let table = build_table_node(
-                        doc,
-                        style_tree,
-                        child_id,
-                        child_preserve,
-                        assets,
-                        child_href,
-                        tag_map,
-                    );
-                    children.push(FlexGridItem::Table(table));
-                } else {
-                    // Per CSS Flexbox §4 & Grid §4, direct children (including `<span>`) are blockified.
-                    let block = build_block_element(
-                        doc,
-                        style_tree,
-                        child_id,
-                        child_preserve,
-                        assets,
-                        child_href,
-                        tag_map,
-                    );
-                    children.push(FlexGridItem::Block(block));
                 }
+                NodeData::Text(raw) if preserve_ws || !raw.trim().is_empty() => {
+                    let text_style = style_tree.get(child_id).clone();
+                    let struct_node = match tag_map.tag_for(child_id) {
+                        FragmentTag::Struct(sid) => Some(sid),
+                        _ => None,
+                    };
+                    pending_text.push(InlineItem::Text {
+                        text: raw.clone(),
+                        style: text_style,
+                        preserve_whitespace: preserve_ws
+                            || parent_style.white_space.preserves_spaces(),
+                        decorations: ActiveDecorations::default().merge_with(
+                            parent_style.text_decoration,
+                            parent_style.color,
+                            1.0,
+                        ),
+                        inline_opacity: 1.0,
+                        link_href: next_href.map(ToString::to_string),
+                        struct_node,
+                        link_struct_node: tag_map.link_node_for(child_id),
+                    });
+                }
+                _ => {}
             }
-            NodeData::Text(raw) if preserve_ws || !raw.trim().is_empty() => {
-                let text_style = style_tree.get(child_id).clone();
-                let struct_node = match tag_map.tag_for(child_id) {
-                    FragmentTag::Struct(sid) => Some(sid),
-                    _ => None,
-                };
-                pending_text.push(InlineItem::Text {
-                    text: raw.clone(),
-                    style: text_style,
-                    preserve_whitespace: preserve_ws || style.white_space.preserves_spaces(),
-                    decorations: ActiveDecorations::default().merge_with(
-                        style.text_decoration,
-                        style.color,
-                        1.0,
-                    ),
-                    inline_opacity: 1.0,
-                    link_href: next_href.map(ToString::to_string),
-                    struct_node,
-                    link_struct_node: tag_map.link_node_for(child_id),
-                });
-            }
-            _ => {}
         }
     }
+
+    collect_flex_grid_children(
+        doc,
+        style_tree,
+        elem_id,
+        &style,
+        container_tag,
+        preserve_ws,
+        assets,
+        next_href,
+        tag_map,
+        &mut pending_text,
+        &mut children,
+        0,
+    );
     flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
 
     if let Some(after) = style_tree.after_style(elem_id)
@@ -1414,8 +1466,52 @@ pub(crate) fn layout_flex_grid_paginated(
     }
     paginator.record_element_counter_reset(style);
 
-    let (border_box_w, border_box_x) =
+    let (mut border_box_w, mut border_box_x) =
         resolve_outer_flex_grid_box(style, container_x, container_width);
+
+    // Per CSS Flexbox §3 / Grid §3: `inline-flex` / `inline-grid` with `width: auto`
+    // shrink-to-fit their content clamped to the available width.
+    if matches!(
+        style.display,
+        CssDisplay::InlineFlex | CssDisplay::InlineGrid
+    ) && matches!(style.width, SizeValue::Auto)
+    {
+        let mut measure_session = TaffySession::new();
+        let (_, max_w) = measure_flex_grid_intrinsic_widths_cached(
+            node,
+            &mut measure_session,
+            paginator.font_cx,
+            &mut paginator.layout_cx,
+        );
+        let avail = (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
+        border_box_w = Pt(max_w.min(avail).max(1.0));
+        if let Some(max_lim) = style.max_width.resolve(container_width) {
+            let bw = style.borders.widths();
+            let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
+            let cap = match style.box_sizing {
+                CssBoxSizing::BorderBox => max_lim.raw(),
+                CssBoxSizing::ContentBox => max_lim.raw() + h_chrome,
+            };
+            border_box_w = Pt(border_box_w.raw().min(cap.max(1.0)));
+        }
+        if let Some(min_lim) = style.min_width.resolve(container_width) {
+            let bw = style.borders.widths();
+            let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
+            let floor = match style.box_sizing {
+                CssBoxSizing::BorderBox => min_lim.raw(),
+                CssBoxSizing::ContentBox => min_lim.raw() + h_chrome,
+            };
+            border_box_w = Pt(border_box_w.raw().max(floor.min(avail)));
+        }
+        if style.margin_left_auto && style.margin_right_auto {
+            border_box_x =
+                Pt(container_x.raw()
+                    + ((container_width.raw() - border_box_w.raw()).max(0.0)) * 0.5);
+        } else if style.margin_left_auto {
+            let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
+            border_box_x = Pt((right_edge - border_box_w.raw()).max(container_x.raw()));
+        }
+    }
 
     let mut session = TaffySession::new();
     let computed = compute_taffy_tree(
@@ -1492,13 +1588,69 @@ pub(crate) fn layout_flex_grid_paginated(
     let page_h = paginator.base_page.content_height().raw();
     let mut prev_band_bottom = top_chrome;
 
-    for band in &bands {
+    for (band_idx, band) in bands.iter().enumerate() {
         let band_h = (band.bottom - band.top).max(0.0);
         let inter_gap = (band.top - prev_band_bottom).max(0.0);
 
-        if inter_gap + band_h <= paginator.remaining_height() + 0.05 {
+        // Inspect direct children in this band for pagination rules.
+        let mut band_avoid_inside = false;
+        let mut band_break_before = BreakRule::Auto;
+        let mut band_break_after = BreakRule::Auto;
+        let mut band_page_name: Option<&str> = None;
+        let mut min_start_h: f32 = 14.0;
+        let mut has_font_metric = false;
+        for &child_id in &band.items {
+            if let Some(ctx) = computed.tree.get_node_context(child_id) {
+                let cs = match ctx {
+                    TaffyItemCtx::Container(n) => &n.style,
+                    TaffyItemCtx::Block(n) => &n.style,
+                    TaffyItemCtx::Table(n) => &n.style,
+                    TaffyItemCtx::Replaced(n) => &n.style,
+                };
+                if cs.break_inside == BreakRule::Avoid {
+                    band_avoid_inside = true;
+                }
+                if cs.break_before.is_forced() {
+                    band_break_before = cs.break_before;
+                }
+                if cs.break_after.is_forced() {
+                    band_break_after = cs.break_after;
+                }
+                if band_page_name.is_none() && cs.page.is_some() {
+                    band_page_name = cs.page.as_deref();
+                }
+                let lh = (cs.font_size.raw() * cs.line_height).max(1.0);
+                if !has_font_metric || lh < min_start_h {
+                    min_start_h = lh;
+                    has_font_metric = true;
+                }
+            }
+        }
+        let page_before_break = paginator.current_page_index();
+        let mut forced_new_page = false;
+        if let Some(pname) = band_page_name {
+            if paginator.switch_page_name(Some(pname))? {
+                forced_new_page = true;
+            }
+        }
+        if band_break_before.is_forced() && (band_idx > 0 || paginator.page_has_content) {
+            paginator.apply_forced_break(band_break_before)?;
+            if paginator.current_page_index() > page_before_break {
+                forced_new_page = true;
+            }
+        }
+        let effective_gap = if forced_new_page { 0.0 } else { inter_gap };
+        let band_splittable = !band_avoid_inside
+            && band.items.iter().any(|&id| {
+                !matches!(
+                    computed.tree.get_node_context(id),
+                    Some(TaffyItemCtx::Replaced(_))
+                )
+            });
+
+        if effective_gap + band_h <= paginator.remaining_height() + 0.05 {
             // Whole band fits on the current page.
-            paginator.cursor_y = Pt(paginator.cursor_y.raw() + inter_gap);
+            paginator.cursor_y = Pt(paginator.cursor_y.raw() + effective_gap);
             emit_band_unsplit(
                 paginator,
                 &computed.tree,
@@ -1508,8 +1660,11 @@ pub(crate) fn layout_flex_grid_paginated(
             );
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + band_h);
             paginator.page_has_content = true;
-        } else if band_h <= page_h + 0.05 && paginator.page_has_content {
-            // Whole band fits cleanly on a fresh page (inter-band gap truncates at break).
+        } else if (!band_splittable || paginator.remaining_height() < min_start_h)
+            && band_h <= page_h + 0.05
+            && paginator.page_has_content
+        {
+            // Atomic / avoid band or insufficient room for first line: move whole band to next page.
             paginator.new_page()?;
             emit_band_unsplit(
                 paginator,
@@ -1521,12 +1676,11 @@ pub(crate) fn layout_flex_grid_paginated(
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + band_h);
             paginator.page_has_content = true;
         } else {
-            // Single band exceeds remaining height AND exceeds a page (e.g., 2-column multi-page
-            // flex layout or a tall column item): fragment each item across synchronized pages!
-            if paginator.page_has_content && paginator.remaining_height() < 24.0 {
+            // Tall splittable band (or band taller than a full page): fragment items across pages!
+            if paginator.page_has_content && paginator.remaining_height() < min_start_h {
                 paginator.new_page()?;
             } else {
-                paginator.cursor_y = Pt(paginator.cursor_y.raw() + inter_gap);
+                paginator.cursor_y = Pt(paginator.cursor_y.raw() + effective_gap);
             }
 
             let start_page_idx = paginator.current_page_index();
@@ -1563,6 +1717,10 @@ pub(crate) fn layout_flex_grid_paginated(
 
             paginator.restore_boxes_after_band(saved_boxes, start_page_idx, max_end_page);
             paginator.set_cursor(max_end_page, max_end_y, true);
+        }
+
+        if band_break_after.is_forced() && paginator.page_has_content {
+            paginator.apply_forced_break(band_break_after)?;
         }
 
         prev_band_bottom = band.bottom;

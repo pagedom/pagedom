@@ -101,6 +101,7 @@ struct RawCell {
 
 /// Builds a [`TableNode`] from a `display: table` DOM element.
 #[allow(clippy::too_many_lines)]
+#[allow(clippy::items_after_statements)]
 pub(crate) fn build_table_node(
     doc: &Document,
     style_tree: &StyleTree,
@@ -125,109 +126,126 @@ pub(crate) fn build_table_node(
     let mut footer_sections = Vec::new();
     let mut loose_rows: Vec<RawRow> = Vec::new();
 
-    for child_id in doc.children(table_id) {
-        let Some(el) = doc.element(child_id) else {
-            continue;
-        };
-        let child_style = style_tree.get(child_id);
-        match child_style.display {
-            Display::None => {}
-            Display::TableCaption => {
-                let caption = build_block_element(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    assets,
-                    active_href,
-                    tag_map,
-                );
-                match caption.style.caption_side {
-                    CaptionSide::Top => top_captions.push(caption),
-                    CaptionSide::Bottom => bottom_captions.push(caption),
+    const MAX_CONTENTS_DEPTH: usize = 128;
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_table_children(
+        doc: &Document,
+        style_tree: &StyleTree,
+        parent_id: NodeId,
+        preserve_ws: bool,
+        assets: AssetContext<'_>,
+        active_href: Option<&str>,
+        tag_map: &DomTagMap,
+        top_captions: &mut Vec<BlockNode>,
+        bottom_captions: &mut Vec<BlockNode>,
+        cols: &mut Vec<TableCol>,
+        header_sections: &mut Vec<TableSection>,
+        body_sections: &mut Vec<TableSection>,
+        footer_sections: &mut Vec<TableSection>,
+        loose_rows: &mut Vec<RawRow>,
+        contents_depth: usize,
+    ) {
+        for child_id in doc.children(parent_id) {
+            let Some(el) = doc.element(child_id) else {
+                continue;
+            };
+            let child_style = style_tree.get(child_id);
+            match child_style.display {
+                Display::None => {}
+                Display::Contents => {
+                    if contents_depth < MAX_CONTENTS_DEPTH {
+                        let next_href = if el.tag.eq_ignore_ascii_case("a") {
+                            el.attr("href").or(active_href)
+                        } else {
+                            active_href
+                        };
+                        collect_table_children(
+                            doc,
+                            style_tree,
+                            child_id,
+                            preserve_ws,
+                            assets,
+                            next_href,
+                            tag_map,
+                            top_captions,
+                            bottom_captions,
+                            cols,
+                            header_sections,
+                            body_sections,
+                            footer_sections,
+                            loose_rows,
+                            contents_depth + 1,
+                        );
+                    }
                 }
-            }
-            Display::TableColumnGroup => {
-                collect_colgroup(doc, style_tree, child_id, &mut cols);
-            }
-            Display::TableColumn => {
-                collect_col(doc, style_tree, child_id, None, &mut cols);
-            }
-            Display::TableHeaderGroup => {
-                flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    assets,
-                    active_href,
-                    tag_map,
-                );
-                if !sec.rows.is_empty() {
-                    header_sections.push(sec);
+                Display::TableCaption => {
+                    let caption = build_block_element(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        assets,
+                        active_href,
+                        tag_map,
+                    );
+                    match caption.style.caption_side {
+                        CaptionSide::Top => top_captions.push(caption),
+                        CaptionSide::Bottom => bottom_captions.push(caption),
+                    }
                 }
-            }
-            Display::TableFooterGroup => {
-                flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    assets,
-                    active_href,
-                    tag_map,
-                );
-                if !sec.rows.is_empty() {
-                    footer_sections.push(sec);
+                Display::TableColumnGroup => {
+                    collect_colgroup(doc, style_tree, child_id, cols);
                 }
-            }
-            Display::TableRowGroup => {
-                flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    assets,
-                    active_href,
-                    tag_map,
-                );
-                if !sec.rows.is_empty() {
-                    body_sections.push(sec);
+                Display::TableColumn => {
+                    collect_col(doc, style_tree, child_id, None, cols);
                 }
-            }
-            Display::TableRow => {
-                loose_rows.push(build_raw_row(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    assets,
-                    active_href,
-                    tag_map,
-                ));
-            }
-            Display::TableCell => {
-                let cell = build_raw_cell(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    assets,
-                    active_href,
-                    tag_map,
-                );
-                loose_rows.push(RawRow {
-                    style: ComputedStyle::default(),
-                    cells: vec![cell],
-                });
-            }
-            _ => {
-                // Fallback: treat direct `tr`-like elements if author overrode display weirdly,
-                // otherwise ignore stray non-table children inside <table>.
-                if el.tag.eq_ignore_ascii_case("tr") {
+                Display::TableHeaderGroup => {
+                    flush_loose_rows(loose_rows, body_sections);
+                    let sec = build_section(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        assets,
+                        active_href,
+                        tag_map,
+                    );
+                    if !sec.rows.is_empty() {
+                        header_sections.push(sec);
+                    }
+                }
+                Display::TableFooterGroup => {
+                    flush_loose_rows(loose_rows, body_sections);
+                    let sec = build_section(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        assets,
+                        active_href,
+                        tag_map,
+                    );
+                    if !sec.rows.is_empty() {
+                        footer_sections.push(sec);
+                    }
+                }
+                Display::TableRowGroup => {
+                    flush_loose_rows(loose_rows, body_sections);
+                    let sec = build_section(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        assets,
+                        active_href,
+                        tag_map,
+                    );
+                    if !sec.rows.is_empty() {
+                        body_sections.push(sec);
+                    }
+                }
+                Display::TableRow => {
                     loose_rows.push(build_raw_row(
                         doc,
                         style_tree,
@@ -238,9 +256,57 @@ pub(crate) fn build_table_node(
                         tag_map,
                     ));
                 }
+                Display::TableCell => {
+                    let cell = build_raw_cell(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        assets,
+                        active_href,
+                        tag_map,
+                    );
+                    loose_rows.push(RawRow {
+                        style: ComputedStyle::default(),
+                        cells: vec![cell],
+                    });
+                }
+                _ => {
+                    // Fallback: treat direct `tr`-like elements if author overrode display weirdly,
+                    // otherwise ignore stray non-table children inside <table>.
+                    if el.tag.eq_ignore_ascii_case("tr") {
+                        loose_rows.push(build_raw_row(
+                            doc,
+                            style_tree,
+                            child_id,
+                            preserve_ws,
+                            assets,
+                            active_href,
+                            tag_map,
+                        ));
+                    }
+                }
             }
         }
     }
+
+    collect_table_children(
+        doc,
+        style_tree,
+        table_id,
+        preserve_ws,
+        assets,
+        active_href,
+        tag_map,
+        &mut top_captions,
+        &mut bottom_captions,
+        &mut cols,
+        &mut header_sections,
+        &mut body_sections,
+        &mut footer_sections,
+        &mut loose_rows,
+        0,
+    );
     flush_loose_rows(&mut loose_rows, &mut body_sections);
 
     let mut num_cols = cols.len();
@@ -345,6 +411,7 @@ const PARALLEL_ROWS_THRESHOLD: usize = 64;
 #[cfg(feature = "parallel")]
 const PARALLEL_CELLS_THRESHOLD: usize = 32;
 
+#[allow(clippy::items_after_statements, clippy::too_many_lines)]
 fn build_section(
     doc: &Document,
     style_tree: &StyleTree,
@@ -354,29 +421,65 @@ fn build_section(
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> TableSection {
-    enum SectionItem {
-        Row(NodeId),
-        LooseCell(NodeId),
+    enum SectionItem<'a> {
+        Row(NodeId, Option<&'a str>),
+        LooseCell(NodeId, Option<&'a str>),
     }
 
     let section_style = style_tree.get(section_id).clone();
 
+    fn collect_section_items<'a>(
+        doc: &'a Document,
+        style_tree: &StyleTree,
+        parent_id: NodeId,
+        active_href: Option<&'a str>,
+        items: &mut Vec<SectionItem<'a>>,
+        has_loose: &mut bool,
+        contents_depth: usize,
+    ) {
+        for child_id in doc.children(parent_id) {
+            let Some(el) = doc.element(child_id) else {
+                continue;
+            };
+            match style_tree.get(child_id).display {
+                Display::Contents if contents_depth < 128 => {
+                    let next_href = if el.tag.eq_ignore_ascii_case("a") {
+                        el.attr("href").or(active_href)
+                    } else {
+                        active_href
+                    };
+                    collect_section_items(
+                        doc,
+                        style_tree,
+                        child_id,
+                        next_href,
+                        items,
+                        has_loose,
+                        contents_depth + 1,
+                    );
+                }
+                Display::TableRow => items.push(SectionItem::Row(child_id, active_href)),
+                Display::TableCell => {
+                    *has_loose = true;
+                    items.push(SectionItem::LooseCell(child_id, active_href));
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Fast path: collect direct row/cell children first so large sections can build rows in parallel.
     let mut items = Vec::new();
     let mut has_loose = false;
-    for child_id in doc.children(section_id) {
-        if doc.element(child_id).is_none() {
-            continue;
-        }
-        match style_tree.get(child_id).display {
-            Display::TableRow => items.push(SectionItem::Row(child_id)),
-            Display::TableCell => {
-                has_loose = true;
-                items.push(SectionItem::LooseCell(child_id));
-            }
-            _ => {}
-        }
-    }
+    collect_section_items(
+        doc,
+        style_tree,
+        section_id,
+        active_href,
+        &mut items,
+        &mut has_loose,
+        0,
+    );
 
     #[cfg(feature = "parallel")]
     let use_parallel_rows = !has_loose && items.len() >= PARALLEL_ROWS_THRESHOLD;
@@ -389,23 +492,23 @@ fn build_section(
     let raw_rows = if use_parallel_rows {
         #[cfg(feature = "parallel")]
         {
-            let row_ids: Vec<NodeId> = items
+            let row_ids: Vec<(NodeId, Option<&str>)> = items
                 .into_iter()
                 .filter_map(|it| match it {
-                    SectionItem::Row(id) => Some(id),
-                    SectionItem::LooseCell(_) => None,
+                    SectionItem::Row(id, href) => Some((id, href)),
+                    SectionItem::LooseCell(..) => None,
                 })
                 .collect();
             row_ids
                 .par_iter()
-                .map(|&row_id| {
+                .map(|&(row_id, row_href)| {
                     build_raw_row(
                         doc,
                         style_tree,
                         row_id,
                         preserve_ws,
                         assets,
-                        active_href,
+                        row_href,
                         tag_map,
                     )
                 })
@@ -420,7 +523,7 @@ fn build_section(
         let mut loose_cells = Vec::new();
         for item in items {
             match item {
-                SectionItem::Row(child_id) => {
+                SectionItem::Row(child_id, row_href) => {
                     if !loose_cells.is_empty() {
                         raw_rows.push(RawRow {
                             style: ComputedStyle::default(),
@@ -433,18 +536,18 @@ fn build_section(
                         child_id,
                         preserve_ws,
                         assets,
-                        active_href,
+                        row_href,
                         tag_map,
                     ));
                 }
-                SectionItem::LooseCell(child_id) => {
+                SectionItem::LooseCell(child_id, cell_href) => {
                     loose_cells.push(build_raw_cell(
                         doc,
                         style_tree,
                         child_id,
                         preserve_ws,
                         assets,
-                        active_href,
+                        cell_href,
                         tag_map,
                     ));
                 }
@@ -470,6 +573,7 @@ fn flush_loose_rows(loose_rows: &mut Vec<RawRow>, body_sections: &mut Vec<TableS
     body_sections.push(assign_section_grid(ComputedStyle::default(), rows));
 }
 
+#[allow(clippy::items_after_statements)]
 fn build_raw_row(
     doc: &Document,
     style_tree: &StyleTree,
@@ -481,24 +585,70 @@ fn build_raw_row(
 ) -> RawRow {
     let style = style_tree.get(row_id).clone();
     let mut cells = Vec::new();
-    for child_id in doc.children(row_id) {
-        if doc.element(child_id).is_none() {
-            continue;
+    #[allow(clippy::too_many_arguments)]
+    fn collect_row_cells(
+        doc: &Document,
+        style_tree: &StyleTree,
+        parent_id: NodeId,
+        preserve_ws: bool,
+        assets: AssetContext<'_>,
+        active_href: Option<&str>,
+        tag_map: &DomTagMap,
+        cells: &mut Vec<RawCell>,
+        contents_depth: usize,
+    ) {
+        for child_id in doc.children(parent_id) {
+            let Some(el) = doc.element(child_id) else {
+                continue;
+            };
+            let child_style = style_tree.get(child_id);
+            if child_style.display == Display::None {
+                continue;
+            }
+            if child_style.display == Display::Contents {
+                if contents_depth < 128 {
+                    let next_href = if el.tag.eq_ignore_ascii_case("a") {
+                        el.attr("href").or(active_href)
+                    } else {
+                        active_href
+                    };
+                    collect_row_cells(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        assets,
+                        next_href,
+                        tag_map,
+                        cells,
+                        contents_depth + 1,
+                    );
+                }
+                continue;
+            }
+            cells.push(build_raw_cell(
+                doc,
+                style_tree,
+                child_id,
+                preserve_ws,
+                assets,
+                active_href,
+                tag_map,
+            ));
         }
-        let child_style = style_tree.get(child_id);
-        if child_style.display == Display::None {
-            continue;
-        }
-        cells.push(build_raw_cell(
-            doc,
-            style_tree,
-            child_id,
-            preserve_ws,
-            assets,
-            active_href,
-            tag_map,
-        ));
     }
+
+    collect_row_cells(
+        doc,
+        style_tree,
+        row_id,
+        preserve_ws,
+        assets,
+        active_href,
+        tag_map,
+        &mut cells,
+        0,
+    );
     RawRow { style, cells }
 }
 

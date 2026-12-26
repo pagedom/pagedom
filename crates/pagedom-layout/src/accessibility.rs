@@ -854,6 +854,17 @@ fn map_css_list_type(ty: &ListStyleType) -> ListNumbering {
         ListStyleType::UpperRoman => ListNumbering::UpperRoman,
         ListStyleType::LowerAlpha => ListNumbering::LowerAlpha,
         ListStyleType::UpperAlpha => ListNumbering::UpperAlpha,
+        ListStyleType::Named(name) => match name.to_ascii_lowercase().as_str() {
+            "disc" => ListNumbering::Disc,
+            "circle" => ListNumbering::Circle,
+            "square" => ListNumbering::Square,
+            "decimal" | "decimal-leading-zero" => ListNumbering::Decimal,
+            "lower-roman" => ListNumbering::LowerRoman,
+            "upper-roman" => ListNumbering::UpperRoman,
+            "lower-alpha" | "lower-latin" => ListNumbering::LowerAlpha,
+            "upper-alpha" | "upper-latin" => ListNumbering::UpperAlpha,
+            _ => ListNumbering::None,
+        },
     }
 }
 

@@ -715,6 +715,8 @@ pub fn parse_display(input: &mut Parser<'_, '_>) -> Result<Display, CssParseErro
         Ok(Display::TableCaption)
     } else if ident.eq_ignore_ascii_case("list-item") {
         Ok(Display::ListItem)
+    } else if ident.eq_ignore_ascii_case("contents") {
+        Ok(Display::Contents)
     } else if ident.eq_ignore_ascii_case("none") {
         Ok(Display::None)
     } else {
@@ -1961,8 +1963,8 @@ fn parse_target_ref(input: &mut Parser<'_, '_>) -> Result<TargetRef, CssParseErr
     }
 }
 
-fn parse_counter_style(ident: &str) -> Option<CounterStyle> {
-    if ident.eq_ignore_ascii_case("decimal") {
+fn parse_counter_style(ident: &str) -> (CounterStyle, Option<String>) {
+    let builtin = if ident.eq_ignore_ascii_case("decimal") {
         Some(CounterStyle::Decimal)
     } else if ident.eq_ignore_ascii_case("decimal-leading-zero") {
         Some(CounterStyle::DecimalLeadingZero)
@@ -1976,8 +1978,41 @@ fn parse_counter_style(ident: &str) -> Option<CounterStyle> {
     } else if ident.eq_ignore_ascii_case("upper-alpha") || ident.eq_ignore_ascii_case("upper-latin")
     {
         Some(CounterStyle::UpperAlpha)
+    } else if ident.eq_ignore_ascii_case("lower-greek") {
+        Some(CounterStyle::LowerGreek)
+    } else if ident.eq_ignore_ascii_case("cjk-decimal") {
+        Some(CounterStyle::CjkDecimal)
+    } else if ident.eq_ignore_ascii_case("hiragana") {
+        Some(CounterStyle::Hiragana)
+    } else if ident.eq_ignore_ascii_case("katakana") {
+        Some(CounterStyle::Katakana)
+    } else if ident.eq_ignore_ascii_case("arabic-indic") {
+        Some(CounterStyle::ArabicIndic)
+    } else if ident.eq_ignore_ascii_case("persian") {
+        Some(CounterStyle::Persian)
+    } else if ident.eq_ignore_ascii_case("hebrew") {
+        Some(CounterStyle::Hebrew)
+    } else if ident.eq_ignore_ascii_case("armenian") {
+        Some(CounterStyle::Armenian)
+    } else if ident.eq_ignore_ascii_case("georgian") {
+        Some(CounterStyle::Georgian)
+    } else if ident.eq_ignore_ascii_case("disc") {
+        Some(CounterStyle::Disc)
+    } else if ident.eq_ignore_ascii_case("circle") {
+        Some(CounterStyle::Circle)
+    } else if ident.eq_ignore_ascii_case("square") {
+        Some(CounterStyle::Square)
+    } else if ident.eq_ignore_ascii_case("disclosure-open") {
+        Some(CounterStyle::DisclosureOpen)
+    } else if ident.eq_ignore_ascii_case("disclosure-closed") {
+        Some(CounterStyle::DisclosureClosed)
     } else {
         None
+    };
+    if let Some(cs) = builtin {
+        (cs, None)
+    } else {
+        (CounterStyle::Decimal, Some(ident.to_string()))
     }
 }
 
@@ -2006,17 +2041,47 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                 input
                     .parse_nested_block(|args| {
                         let name = args.expect_ident_cloned()?.to_string();
-                        let style = if args.try_parse(Parser::expect_comma).is_ok() {
+                        let (style, custom_style) = if args.try_parse(Parser::expect_comma).is_ok()
+                        {
                             let s = args.expect_ident_cloned()?;
-                            parse_counter_style(&s).ok_or_else(|| args.new_custom_error(()))?
+                            parse_counter_style(&s)
                         } else {
-                            CounterStyle::Decimal
+                            (CounterStyle::Decimal, None)
                         };
                         args.skip_whitespace();
                         if !args.is_exhausted() {
                             return Err(args.new_custom_error(()));
                         }
-                        Ok(ContentItem::Counter { name, style })
+                        Ok(ContentItem::Counter {
+                            name,
+                            style,
+                            custom_style,
+                        })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("counters") {
+                input
+                    .parse_nested_block(|args| {
+                        let name = args.expect_ident_cloned()?.to_string();
+                        args.expect_comma()?;
+                        let separator = args.expect_string_cloned()?.to_string();
+                        let (style, custom_style) = if args.try_parse(Parser::expect_comma).is_ok()
+                        {
+                            let s = args.expect_ident_cloned()?;
+                            parse_counter_style(&s)
+                        } else {
+                            (CounterStyle::Decimal, None)
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::Counters {
+                            name,
+                            separator,
+                            style,
+                            custom_style,
+                        })
                     })
                     .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
             } else if fn_name.eq_ignore_ascii_case("string") {
@@ -2093,11 +2158,12 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                             parse_target_ref(args).map_err(|_| args.new_custom_error(()))?;
                         args.expect_comma()?;
                         let counter = args.expect_ident_cloned()?.to_string();
-                        let style = if args.try_parse(Parser::expect_comma).is_ok() {
+                        let (style, custom_style) = if args.try_parse(Parser::expect_comma).is_ok()
+                        {
                             let s = args.expect_ident_cloned()?;
-                            parse_counter_style(&s).ok_or_else(|| args.new_custom_error(()))?
+                            parse_counter_style(&s)
                         } else {
-                            CounterStyle::Decimal
+                            (CounterStyle::Decimal, None)
                         };
                         args.skip_whitespace();
                         if !args.is_exhausted() {
@@ -2107,6 +2173,7 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                             target,
                             counter,
                             style,
+                            custom_style,
                         })
                     })
                     .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
@@ -2119,11 +2186,12 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                         let counter = args.expect_ident_cloned()?.to_string();
                         args.expect_comma()?;
                         let _sep = args.expect_string_cloned()?;
-                        let style = if args.try_parse(Parser::expect_comma).is_ok() {
+                        let (style, custom_style) = if args.try_parse(Parser::expect_comma).is_ok()
+                        {
                             let s = args.expect_ident_cloned()?;
-                            parse_counter_style(&s).ok_or_else(|| args.new_custom_error(()))?
+                            parse_counter_style(&s)
                         } else {
-                            CounterStyle::Decimal
+                            (CounterStyle::Decimal, None)
                         };
                         args.skip_whitespace();
                         if !args.is_exhausted() {
@@ -2133,6 +2201,7 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                             target,
                             counter,
                             style,
+                            custom_style,
                         })
                     })
                     .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
