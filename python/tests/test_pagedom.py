@@ -9,7 +9,17 @@ from pathlib import Path
 
 import pytest
 
-from pagedom import CSS, HTML, PagedomError, Engine, RenderProfile, __version__, render, render_batch
+from pagedom import (
+    CSS,
+    HTML,
+    Attachment,
+    Engine,
+    PagedomError,
+    RenderProfile,
+    __version__,
+    render,
+    render_batch,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS_DIR = ROOT / "benchmarks" / "corpus"
