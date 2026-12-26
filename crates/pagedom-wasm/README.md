@@ -87,6 +87,6 @@ cargo build --manifest-path crates/pagedom-wasm/Cargo.toml --target wasm32-unkno
 
 ## Examples
 
-- [`examples/browser.html`](examples/browser.html) — Live client-side HTML-to-PDF preview and download.
-- [`examples/cloudflare-worker.js`](examples/cloudflare-worker.js) — Edge PDF generation on Cloudflare Workers.
-- [`tests/verify_wasm.py`](tests/verify_wasm.py) — End-to-end `wasmtime` execution & determinism suite.
+- [`examples/browser.html`](https://github.com/pagedom/pagedom/blob/main/crates/pagedom-wasm/examples/browser.html) — Live client-side HTML-to-PDF preview and download.
+- [`examples/cloudflare-worker.js`](https://github.com/pagedom/pagedom/blob/main/crates/pagedom-wasm/examples/cloudflare-worker.js) — Edge PDF generation on Cloudflare Workers.
+- [`tests/verify_wasm.py`](https://github.com/pagedom/pagedom/blob/main/crates/pagedom-wasm/tests/verify_wasm.py) — End-to-end `wasmtime` execution & determinism suite.

@@ -6,13 +6,13 @@
 [![docs.rs](https://docs.rs/pagedom/badge.svg)](https://docs.rs/pagedom)
 [![PyPI](https://img.shields.io/pypi/v/pagedom.svg)](https://pypi.org/project/pagedom/)
 [![npm](https://img.shields.io/npm/v/pagedom.svg)](https://www.npmjs.com/package/pagedom)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](https://github.com/pagedom/pagedom/blob/main/LICENSE-MIT)
 
 **Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.**
 
 > **Pagedom** (*CSS `@page` + DOM*) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, ISO 19005 PDF/A-2a/2b/3a/3b (Factur-X) & PDF/A-4/4f/4e archival conformance, opt-in `ResourceLoader`/`url_fetcher` asset resolution, multi-page `Document` slicing/merging/overlay stamping, and strict untrusted-input resource budgets.
 
-**[Try the Live WASM Playground](https://pagedom.github.io/pagedom/)** · **[WeasyPrint Migration Guide & Benchmarks](docs/weasyprint-migration.md)** · **[Real-World Templates](templates/README.md)**
+**[Try the Live WASM Playground](https://pagedom.github.io/pagedom/)** · **[WeasyPrint Migration Guide & Benchmarks](https://github.com/pagedom/pagedom/blob/main/docs/weasyprint-migration.md)** · **[Real-World Templates](https://github.com/pagedom/pagedom/blob/main/templates/README.md)**
 
 ## Packages
 
@@ -116,13 +116,13 @@ const pdfBytes = engine.renderHtml(
 ```
 - **Bundlers (Vite / Webpack / Cloudflare Workers):** `import { PagedomEngine } from "pagedom/bundler";`
 - **Node.js (CommonJS):** `const { PagedomEngine } = require("pagedom");`
-- See [`crates/pagedom-wasm/README.md`](crates/pagedom-wasm/README.md) for browser, Cloudflare Worker, and zero-import `raw-abi` examples.
+- See [`crates/pagedom-wasm/README.md`](https://github.com/pagedom/pagedom/blob/main/crates/pagedom-wasm/README.md) for browser, Cloudflare Worker, and zero-import `raw-abi` examples.
 
 ## Guides, Templates & Live Playground
 
 - **[Interactive WASM Playground](https://pagedom.github.io/pagedom/):** Edit HTML, extra CSS, and Factur-X XML directly in your browser with zero server round-trips, toggle `PDF/UA-1` / `PDF/A-2b` / `PDF/A-3b`, register custom fonts, and verify 2x SHA-256 determinism locally via `python scripts/build_playground.py`.
-- **[WeasyPrint Migration Guide & Benchmarks](docs/weasyprint-migration.md):** Drop-in Python API parity table, CSS Paged Media compatibility matrix, safe remote-asset patterns, and reproducible head-to-head benchmarks (`benchmarks/weasyprint_compare.py`).
-- **[Real-World Templates](templates/README.md):** Production HTML+CSS Paged Media templates for Factur-X/PDF/A-3b invoices, multi-page reports (ToC leaders, footnotes, repeating tables, SVG charts), CSS Grid resumes, and RTL/i18n documents.
+- **[WeasyPrint Migration Guide & Benchmarks](https://github.com/pagedom/pagedom/blob/main/docs/weasyprint-migration.md):** Drop-in Python API parity table, CSS Paged Media compatibility matrix, safe remote-asset patterns, and reproducible head-to-head benchmarks (`benchmarks/weasyprint_compare.py`).
+- **[Real-World Templates](https://github.com/pagedom/pagedom/blob/main/templates/README.md):** Production HTML+CSS Paged Media templates for Factur-X/PDF/A-3b invoices, multi-page reports (ToC leaders, footnotes, repeating tables, SVG charts), CSS Grid resumes, and RTL/i18n documents.
 
 ## Design Pillars
 
@@ -135,16 +135,16 @@ const pdfBytes = engine.renderHtml(
 
 | Crate | Role |
 | :--- | :--- |
-| [`pagedom-dom`](crates/pagedom-dom) | Flat-arena HTML5 DOM (`html5ever`) with iterative depth & node budgets |
-| [`pagedom-css`](crates/pagedom-css) | Indexed & parallel CSS Paged Media cascade, `var(--*)`, and dimensional `calc()`/`min()`/`max()`/`clamp()` |
-| [`pagedom-layout`](crates/pagedom-layout) | Fragmentation-first layout (`parley`, `taffy`), tables, `@font-face` (`wuff`), and PDF/UA `StructTree` |
-| [`pagedom-paint`](crates/pagedom-paint) | Parallel per-page display list builder with semantic & artifact tags |
-| [`pagedom-pdf-backend`](crates/pagedom-pdf-backend) | Deterministic `krilla` + `krilla-svg` PDF, links, outlines, XMP, and PDF/UA-1 emitter |
-| [`pagedom`](crates/pagedom) | Public Rust facade (`Engine`, `RenderOptions`, `RenderProfile`, `PdfStandard`) |
-| [`pagedom-cli`](crates/pagedom-cli) | `pagedom` CLI binary with PDF/UA-1, profiling, and interactive SVG flamegraphs |
-| [`pagedom-py`](crates/pagedom-py) | PyO3 `abi3-py39` native extension (`pagedom` on PyPI, `from pagedom import HTML`) |
-| [`pagedom-wasm`](crates/pagedom-wasm) | `wasm32-unknown-unknown` bindings (`pagedom` on npm + zero-import `raw-abi`) |
+| [`pagedom-dom`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-dom) | Flat-arena HTML5 DOM (`html5ever`) with iterative depth & node budgets |
+| [`pagedom-css`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-css) | Indexed & parallel CSS Paged Media cascade, `var(--*)`, and dimensional `calc()`/`min()`/`max()`/`clamp()` |
+| [`pagedom-layout`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-layout) | Fragmentation-first layout (`parley`, `taffy`), tables, `@font-face` (`wuff`), and PDF/UA `StructTree` |
+| [`pagedom-paint`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-paint) | Parallel per-page display list builder with semantic & artifact tags |
+| [`pagedom-pdf-backend`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-pdf-backend) | Deterministic `krilla` + `krilla-svg` PDF, links, outlines, XMP, and PDF/UA-1 emitter |
+| [`pagedom`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom) | Public Rust facade (`Engine`, `RenderOptions`, `RenderProfile`, `PdfStandard`) |
+| [`pagedom-cli`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-cli) | `pagedom` CLI binary with PDF/UA-1, profiling, and interactive SVG flamegraphs |
+| [`pagedom-py`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-py) | PyO3 `abi3-py39` native extension (`pagedom` on PyPI, `from pagedom import HTML`) |
+| [`pagedom-wasm`](https://github.com/pagedom/pagedom/tree/main/crates/pagedom-wasm) | `wasm32-unknown-unknown` bindings (`pagedom` on npm + zero-import `raw-abi`) |
 
 ## License
 
-Dual-licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT License](LICENSE-MIT) at your option.
+Dual-licensed under either of [Apache License, Version 2.0](https://github.com/pagedom/pagedom/blob/main/LICENSE-APACHE) or [MIT License](https://github.com/pagedom/pagedom/blob/main/LICENSE-MIT) at your option.
