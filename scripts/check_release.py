@@ -1,7 +1,7 @@
-"""Release preflight validator for Charta.
+"""Release preflight validator for Pagedom.
 
 Verifies:
-1. Version consistency across Cargo.toml, pyproject.toml, charta-py, charta-wasm,
+1. Version consistency across Cargo.toml, pyproject.toml, pagedom-py, pagedom-wasm,
    internal workspace dependency pins, and an optional git tag (--tag vX.Y.Z).
 2. Required legal and documentation files (LICENSE-MIT, LICENSE-APACHE, README.md,
    CHANGELOG.md with an entry for the active version).
@@ -22,13 +22,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 PUBLISH_ORDER = [
-    ("charta-dom", "crates/charta-dom/Cargo.toml"),
-    ("charta-css", "crates/charta-css/Cargo.toml"),
-    ("charta-layout", "crates/charta-layout/Cargo.toml"),
-    ("charta-paint", "crates/charta-paint/Cargo.toml"),
-    ("charta-pdf-backend", "crates/charta-pdf-backend/Cargo.toml"),
-    ("charta-pdf", "crates/charta/Cargo.toml"),
-    ("charta-cli", "crates/charta-cli/Cargo.toml"),
+    ("pagedom-dom", "crates/pagedom-dom/Cargo.toml"),
+    ("pagedom-css", "crates/pagedom-css/Cargo.toml"),
+    ("pagedom-layout", "crates/pagedom-layout/Cargo.toml"),
+    ("pagedom-paint", "crates/pagedom-paint/Cargo.toml"),
+    ("pagedom-pdf-backend", "crates/pagedom-pdf-backend/Cargo.toml"),
+    ("pagedom", "crates/pagedom/Cargo.toml"),
+    ("pagedom-cli", "crates/pagedom-cli/Cargo.toml"),
 ]
 
 REQUIRED_ROOT_FILES = [
@@ -64,24 +64,24 @@ def check_versions(expected_tag: str | None) -> tuple[str, list[str]]:
     if py_version != ws_version:
         errors.append(f"pyproject.toml version {py_version!r} != workspace version {ws_version!r}")
 
-    py_cargo = load_toml("crates/charta-py/Cargo.toml")
+    py_cargo = load_toml("crates/pagedom-py/Cargo.toml")
     if py_cargo.get("package", {}).get("version") != ws_version:
         errors.append(
-            f"crates/charta-py/Cargo.toml version {py_cargo.get('package', {}).get('version')!r} != {ws_version!r}"
+            f"crates/pagedom-py/Cargo.toml version {py_cargo.get('package', {}).get('version')!r} != {ws_version!r}"
         )
     if py_cargo.get("package", {}).get("publish") is not False:
-        errors.append("crates/charta-py/Cargo.toml must set `publish = false`")
+        errors.append("crates/pagedom-py/Cargo.toml must set `publish = false`")
 
-    wasm_cargo = load_toml("crates/charta-wasm/Cargo.toml")
+    wasm_cargo = load_toml("crates/pagedom-wasm/Cargo.toml")
     if wasm_cargo.get("package", {}).get("version") != ws_version:
         errors.append(
-            f"crates/charta-wasm/Cargo.toml version {wasm_cargo.get('package', {}).get('version')!r} != {ws_version!r}"
+            f"crates/pagedom-wasm/Cargo.toml version {wasm_cargo.get('package', {}).get('version')!r} != {ws_version!r}"
         )
-    for dep_name in ("charta-pdf", "charta-css"):
+    for dep_name in ("pagedom", "pagedom-css"):
         dep_spec = wasm_cargo.get("dependencies", {}).get(dep_name, {})
         if not isinstance(dep_spec, dict) or dep_spec.get("version") != ws_version:
             errors.append(
-                f"crates/charta-wasm/Cargo.toml dependency `{dep_name}` must pin version = {ws_version!r}"
+                f"crates/pagedom-wasm/Cargo.toml dependency `{dep_name}` must pin version = {ws_version!r}"
             )
 
     ws_deps = root_cargo.get("workspace", {}).get("dependencies", {})
@@ -168,7 +168,7 @@ def check_cargo_package_lists(allow_dirty: bool) -> list[str]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Validate Charta release metadata and packaging")
+    parser = argparse.ArgumentParser(description="Validate Pagedom release metadata and packaging")
     parser.add_argument("--tag", help="Expected git tag (e.g. v0.1.0)")
     parser.add_argument(
         "--verify-packaging",
@@ -194,7 +194,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(f"Release preflight OK for Charta v{version}")
+    print(f"Release preflight OK for Pagedom v{version}")
     print("Publish order:", " -> ".join(name for name, _ in PUBLISH_ORDER))
     return 0
 

@@ -1,0 +1,21 @@
+[package]
+name = "pagedom-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing", "rendering"]
+description = "Command-line interface and flamegraph profiler for the Pagedom HTML+CSS to PDF engine"
+readme = "../../README.md"
+
+[[bin]]
+name = "pagedom"
+path = "src/main.rs"
+
+[dependencies]
+pagedom.workspace = true
+
+[lints]
+workspace = true

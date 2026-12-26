@@ -1,21 +1,21 @@
-# Charta — Agent Instructions
+# Pagedom — Agent Instructions
 
-Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`charta-pdf` on crates.io/PyPI/npm, `charta-cli`, `charta-wasm` raw-abi). For release history and public API overview, see `CHANGELOG.md` and `README.md`.
+Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`pagedom` on crates.io/PyPI/npm, `pagedom-cli`, `pagedom-wasm` raw-abi). For release history and public API overview, see `CHANGELOG.md` and `README.md`.
 
 ## Non-Negotiable Invariants
-- `#![forbid(unsafe_code)]` across all 7 workspace crates (`charta-dom`, `charta-css`, `charta-layout`, `charta-paint`, `charta-pdf-backend`, `charta-pdf`, `charta-cli`).
+- `#![forbid(unsafe_code)]` across all 7 workspace crates (`pagedom-dom`, `pagedom-css`, `pagedom-layout`, `pagedom-paint`, `pagedom-pdf-backend`, `pagedom`, `pagedom-cli`).
 - Zero C/browser dependencies; pure-Rust stack (`html5ever`, `cssparser`, `parley`, `taffy`, `wuff`, `krilla`, `krilla-svg`).
 - Flat arena storage (`NodeId`, `StructNodeId`, etc.), byte-for-byte deterministic PDF output (verified identical across `x86_64` and `wasm32`), and explicit untrusted-input budgets (`max_dom_nodes`, `max_pages`, `max_nesting_depth`).
 - Zero warnings under `cargo test`, `cargo clippy --workspace --all-targets` (pedantic workspace lints), `cargo fmt --check`, and `wasm32-unknown-unknown` builds.
 
 ## Workspace Layout
-- `crates/charta-dom` — Arena DOM (`html5ever`) + node/depth budgets.
-- `crates/charta-css` — Indexed/Rayon-parallel CSS cascade, `@page`, `var(--*)`, `calc()`/`min()`/`max()`/`clamp()`.
-- `crates/charta-layout` — Fragmentation-first block/inline/table/flex/grid/media/paged layout, `@font-face`, PDF/UA `StructTree`.
-- `crates/charta-paint` — Parallel per-page `PageDisplayList` with semantic & artifact tags.
-- `crates/charta-pdf-backend` — Deterministic `krilla` + `krilla-svg` emitter, links, outlines, XMP, PDF/UA-1.
-- `crates/charta` (`charta-pdf`) & `crates/charta-cli` — Public `Engine`, profiler/flamegraphs, CLI binary.
-- `crates/charta-py` (`python/`) & `crates/charta-wasm` — Excluded from root workspace; PyO3 `abi3-py39` wheel and `wasm32` (`js` + zero-import `raw-abi`) packages.
+- `crates/pagedom-dom` — Arena DOM (`html5ever`) + node/depth budgets.
+- `crates/pagedom-css` — Indexed/Rayon-parallel CSS cascade, `@page`, `var(--*)`, `calc()`/`min()`/`max()`/`clamp()`.
+- `crates/pagedom-layout` — Fragmentation-first block/inline/table/flex/grid/media/paged layout, `@font-face`, PDF/UA `StructTree`.
+- `crates/pagedom-paint` — Parallel per-page `PageDisplayList` with semantic & artifact tags.
+- `crates/pagedom-pdf-backend` — Deterministic `krilla` + `krilla-svg` emitter, links, outlines, XMP, PDF/UA-1.
+- `crates/pagedom` (`pagedom`) & `crates/pagedom-cli` — Public `Engine`, profiler/flamegraphs, CLI binary.
+- `crates/pagedom-py` (`python/`) & `crates/pagedom-wasm` — Excluded from root workspace; PyO3 `abi3-py39` wheel and `wasm32` (`js` + zero-import `raw-abi`) packages.
 
 ## Build, Test & Workflow
 - **Dependency hygiene:** Run `cargo fetch` once per milestone (outside sandbox), then build/test offline inside sandbox.

@@ -1,0 +1,27 @@
+[package]
+name = "pagedom-pdf-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust deterministic PDF, XMP, and PDF/UA-1 accessibility backend for the Pagedom engine"
+readme = "../../README.md"
+
+[features]
+default = ["system-fonts"]
+system-fonts = ["usvg/system-fonts", "usvg/memmap-fonts"]
+
+[dependencies]
+pagedom-css = { workspace = true, default-features = false }
+pagedom-layout = { workspace = true, default-features = false }
+pagedom-paint = { workspace = true, default-features = false }
+krilla.workspace = true
+krilla-svg.workspace = true
+thiserror.workspace = true
+usvg = { workspace = true, default-features = false, features = ["text"] }
+
+[lints]
+workspace = true

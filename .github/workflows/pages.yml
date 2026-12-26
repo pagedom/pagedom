@@ -6,13 +6,13 @@ on:
     paths:
       - "playground/**"
       - "templates/**"
-      - "crates/charta-wasm/**"
-      - "crates/charta/**"
-      - "crates/charta-dom/**"
-      - "crates/charta-css/**"
-      - "crates/charta-layout/**"
-      - "crates/charta-paint/**"
-      - "crates/charta-pdf-backend/**"
+      - "crates/pagedom-wasm/**"
+      - "crates/pagedom/**"
+      - "crates/pagedom-dom/**"
+      - "crates/pagedom-css/**"
+      - "crates/pagedom-layout/**"
+      - "crates/pagedom-paint/**"
+      - "crates/pagedom-pdf-backend/**"
       - "scripts/build_playground.py"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -28,7 +28,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Charta WASM Playground
+    name: Build Pagedom WASM Playground
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/charta-wasm
+          workspaces: crates/pagedom-wasm
 
       - uses: actions/setup-python@v5
         with:

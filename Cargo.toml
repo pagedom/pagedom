@@ -1,17 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/charta-dom",
-    "crates/charta-css",
-    "crates/charta-layout",
-    "crates/charta-paint",
-    "crates/charta-pdf-backend",
-    "crates/charta",
-    "crates/charta-cli",
+    "crates/pagedom-dom",
+    "crates/pagedom-css",
+    "crates/pagedom-layout",
+    "crates/pagedom-paint",
+    "crates/pagedom-pdf-backend",
+    "crates/pagedom",
+    "crates/pagedom-cli",
 ]
 exclude = [
-    "crates/charta-py",
-    "crates/charta-wasm",
+    "crates/pagedom-py",
+    "crates/pagedom-wasm",
     "fuzz",
 ]
 
@@ -20,18 +20,18 @@ version = "0.4.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
-repository = "https://github.com/charta-rs/charta"
+repository = "https://github.com/pagedom/pagedom"
 keywords = ["pdf", "html", "css", "paged-media", "typesetting"]
 categories = ["text-processing", "rendering"]
 
 [workspace.dependencies]
 # Internal crates
-charta-dom = { version = "0.4.0", path = "crates/charta-dom" }
-charta-css = { version = "0.4.0", path = "crates/charta-css" }
-charta-layout = { version = "0.4.0", path = "crates/charta-layout" }
-charta-paint = { version = "0.4.0", path = "crates/charta-paint" }
-charta-pdf-backend = { version = "0.4.0", path = "crates/charta-pdf-backend" }
-charta-pdf = { version = "0.4.0", path = "crates/charta" }
+pagedom-dom = { version = "0.4.0", path = "crates/pagedom-dom" }
+pagedom-css = { version = "0.4.0", path = "crates/pagedom-css" }
+pagedom-layout = { version = "0.4.0", path = "crates/pagedom-layout" }
+pagedom-paint = { version = "0.4.0", path = "crates/pagedom-paint" }
+pagedom-pdf-backend = { version = "0.4.0", path = "crates/pagedom-pdf-backend" }
+pagedom = { version = "0.4.0", path = "crates/pagedom" }
 
 # Shared external dependencies
 base64 = "0.22"

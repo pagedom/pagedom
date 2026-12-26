@@ -1,4 +1,4 @@
-import init, { ChartaEngine, version } from "./pkg/charta_wasm.js";
+import init, { PagedomEngine, version } from "./pkg/pagedom_wasm.js";
 import { DEFAULT_EXTRA_CSS, PRESETS } from "./presets.js";
 
 const els = {
@@ -425,7 +425,7 @@ async function loadBundledFonts() {
 }
 
 function setupTheme() {
-  const saved = localStorage.getItem("charta-playground-theme");
+  const saved = localStorage.getItem("pagedom-playground-theme");
   const initial = saved ?? "light";
   document.documentElement.dataset.theme = initial;
   els.themeIcon.textContent = initial === "dark" ? "☀" : "☾";
@@ -434,7 +434,7 @@ function setupTheme() {
     const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
     els.themeIcon.textContent = next === "dark" ? "☀" : "☾";
-    localStorage.setItem("charta-playground-theme", next);
+    localStorage.setItem("pagedom-playground-theme", next);
   });
 }
 
@@ -572,7 +572,7 @@ function setupEventListeners() {
   els.downloadBtn.addEventListener("click", () => {
     if (!state.lastPdfBytes) return;
     const preset = PRESETS.find((p) => p.id === state.currentPresetId);
-    const filename = preset?.filename ?? "charta-output.pdf";
+    const filename = preset?.filename ?? "pagedom-output.pdf";
     const blob = new Blob([state.lastPdfBytes], { type: "application/pdf" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -606,7 +606,7 @@ async function bootstrap() {
   try {
     setStatus("Loading WASM...", "loading");
     await init();
-    state.engine = new ChartaEngine();
+    state.engine = new PagedomEngine();
     state.engine.setLimits(200_000, 250, 64);
 
     els.wasmVersionBadge.textContent = `v${version()} WASM`;
@@ -619,7 +619,7 @@ async function bootstrap() {
     updateProfileBadges();
     await renderCurrentDocument();
   } catch (err) {
-    showError(`Failed to initialize Charta WASM engine: ${err?.message ?? err}`);
+    showError(`Failed to initialize Pagedom WASM engine: ${err?.message ?? err}`);
   }
 }
 

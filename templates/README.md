@@ -1,6 +1,6 @@
-# Charta Real-World Templates
+# Pagedom Real-World Templates
 
-Production-ready HTML + CSS Paged Media templates verified in Charta's end-to-end integration test suite (`crates/charta/tests/real_world_templates.rs`) and shipped as live presets in the interactive WebAssembly playground.
+Production-ready HTML + CSS Paged Media templates verified in Pagedom's end-to-end integration test suite (`crates/pagedom/tests/real_world_templates.rs`) and shipped as live presets in the interactive WebAssembly playground.
 
 | Template | Features Exercised | Conformance Profiles |
 | :--- | :--- | :--- |
@@ -13,23 +13,23 @@ Production-ready HTML + CSS Paged Media templates verified in Charta's end-to-en
 
 ```bash
 # Commercial invoice as PDF/A-3b with Factur-X XML attached
-charta templates/invoice-factur-x.html -o invoice.pdf --pdf-a3b
+pagedom templates/invoice-factur-x.html -o invoice.pdf --pdf-a3b
 
 # Multi-page report as accessible PDF/UA-1
-charta templates/multipage-report.html -o report.pdf --pdf-ua
+pagedom templates/multipage-report.html -o report.pdf --pdf-ua
 
 # Modern resume as archival PDF/A-2b
-charta templates/resume.html -o resume.pdf --pdf-a2b
+pagedom templates/resume.html -o resume.pdf --pdf-a2b
 
 # Multilingual RTL/i18n notice
-charta templates/rtl-i18n-document.html -o rtl-notice.pdf --pdf-ua
+pagedom templates/rtl-i18n-document.html -o rtl-notice.pdf --pdf-ua
 ```
 
 ## Rendering with Python
 
 ```python
 from pathlib import Path
-from charta import Attachment, HTML
+from pagedom import Attachment, HTML
 
 # Factur-X / PDF/A-3b invoice (auto-loads <link rel="attachment"> via base_url, or pass explicit Attachment)
 HTML("templates/invoice-factur-x.html").write_pdf(

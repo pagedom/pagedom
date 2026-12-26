@@ -1,0 +1,22 @@
+[package]
+name = "pagedom-py"
+version = "0.4.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+publish = false
+repository = "https://github.com/pagedom/pagedom"
+description = "PyO3 abi3 Python bindings for the Pagedom HTML+CSS Paged Media to PDF engine"
+
+[lib]
+name = "_pagedom"
+crate-type = ["cdylib"]
+
+[dependencies]
+pagedom = { path = "../pagedom" }
+pyo3 = { version = "0.28", features = ["extension-module", "abi3-py39"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -2,8 +2,8 @@
 
 use std::sync::OnceLock;
 
-use charta_pdf::{Engine, RenderOptions, ResourceLimits};
 use libfuzzer_sys::fuzz_target;
+use pagedom::{Engine, RenderOptions, ResourceLimits};
 
 fn engine() -> &'static Engine {
     static ENGINE: OnceLock<Engine> = OnceLock::new();

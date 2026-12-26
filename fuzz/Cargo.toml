@@ -1,5 +1,5 @@
 [package]
-name = "charta-fuzz"
+name = "pagedom-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2024"
@@ -9,9 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-charta-pdf = { path = "../crates/charta" }
-charta-css = { path = "../crates/charta-css" }
-charta-dom = { path = "../crates/charta-dom" }
+pagedom = { path = "../crates/pagedom" }
+pagedom-css = { path = "../crates/pagedom-css" }
+pagedom-dom = { path = "../crates/pagedom-dom" }
 
 [[bin]]
 name = "fuzz_html_render"

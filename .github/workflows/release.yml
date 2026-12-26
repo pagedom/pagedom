@@ -70,22 +70,22 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             archive: tar.gz
-            bin: charta
+            bin: pagedom
             native_smoke: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             archive: tar.gz
-            bin: charta
+            bin: pagedom
             native_smoke: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
-            bin: charta.exe
+            bin: pagedom.exe
             native_smoke: true
           - target: aarch64-pc-windows-msvc
             os: windows-latest
             archive: zip
-            bin: charta.exe
+            bin: pagedom.exe
             native_smoke: false
     steps:
       - uses: actions/checkout@v4
@@ -98,8 +98,8 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build charta-cli (${{ matrix.target }})
-        run: cargo build --release -p charta-cli --target ${{ matrix.target }}
+      - name: Build pagedom-cli (${{ matrix.target }})
+        run: cargo build --release -p pagedom-cli --target ${{ matrix.target }}
       - name: Smoke test binary
         if: matrix.native_smoke
         shell: bash
@@ -108,7 +108,7 @@ jobs:
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
-          NAME="charta-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
+          NAME="pagedom-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
           mkdir -p "dist/${NAME}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${NAME}/"
           cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
@@ -117,7 +117,7 @@ jobs:
         if: matrix.archive == 'zip'
         shell: pwsh
         run: |
-          $name = "charta-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
+          $name = "pagedom-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$name/"
           Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
@@ -144,13 +144,13 @@ jobs:
         run: |
           TAG="${{ needs.preflight.outputs.tag }}"
           for TARGET in x86_64-apple-darwin aarch64-apple-darwin; do
-            cargo build --release -p charta-cli --target "$TARGET"
+            cargo build --release -p pagedom-cli --target "$TARGET"
             if [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
-              "target/${TARGET}/release/charta" --version
+              "target/${TARGET}/release/pagedom" --version
             fi
-            NAME="charta-${TAG}-${TARGET}"
+            NAME="pagedom-${TAG}-${TARGET}"
             mkdir -p "dist-cli/${NAME}"
-            cp "target/${TARGET}/release/charta" "dist-cli/${NAME}/"
+            cp "target/${TARGET}/release/pagedom" "dist-cli/${NAME}/"
             cp README.md LICENSE-MIT LICENSE-APACHE "dist-cli/${NAME}/"
             tar -C dist-cli -czf "dist-cli/${NAME}.tar.gz" "${NAME}"
           done
@@ -268,7 +268,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/charta-pdf
+      url: https://pypi.org/p/pagedom
     permissions:
       id-token: write
     steps:
@@ -305,7 +305,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: crates/charta-wasm
+          workspaces: crates/pagedom-wasm
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -317,31 +317,31 @@ jobs:
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: Build multi-target wasm-pack bundles (web, bundler, nodejs)
         run: |
-          wasm-pack build crates/charta-wasm --target web --release --out-dir pkg-web
-          wasm-pack build crates/charta-wasm --target bundler --release --out-dir pkg-bundler
-          wasm-pack build crates/charta-wasm --target nodejs --release --out-dir pkg-nodejs
+          wasm-pack build crates/pagedom-wasm --target web --release --out-dir pkg-web
+          wasm-pack build crates/pagedom-wasm --target bundler --release --out-dir pkg-bundler
+          wasm-pack build crates/pagedom-wasm --target nodejs --release --out-dir pkg-nodejs
           python scripts/build_npm_package.py \
-            --web crates/charta-wasm/pkg-web \
-            --bundler crates/charta-wasm/pkg-bundler \
-            --nodejs crates/charta-wasm/pkg-nodejs \
+            --web crates/pagedom-wasm/pkg-web \
+            --bundler crates/pagedom-wasm/pkg-bundler \
+            --nodejs crates/pagedom-wasm/pkg-nodejs \
             --out dist/npm
           mkdir -p dist/release
           npm pack ./dist/npm --pack-destination dist/release
       - name: Build & verify standalone zero-import raw-abi WASM
         run: |
-          cargo build --manifest-path crates/charta-wasm/Cargo.toml --target wasm32-unknown-unknown --release --no-default-features --features raw-abi
+          cargo build --manifest-path crates/pagedom-wasm/Cargo.toml --target wasm32-unknown-unknown --release --no-default-features --features raw-abi
           pip install --no-cache-dir wasmtime
-          python crates/charta-wasm/tests/verify_wasm.py
-          cp crates/charta-wasm/target/wasm32-unknown-unknown/release/charta_wasm.wasm \
-             "dist/release/charta-wasm-${{ needs.preflight.outputs.tag }}-raw-abi.wasm"
+          python crates/pagedom-wasm/tests/verify_wasm.py
+          cp crates/pagedom-wasm/target/wasm32-unknown-unknown/release/pagedom_wasm.wasm \
+             "dist/release/pagedom-wasm-${{ needs.preflight.outputs.tag }}-raw-abi.wasm"
       - name: Publish npm package
         if: needs.preflight.outputs.is_dry_run == 'false'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           VERSION="${{ needs.preflight.outputs.version }}"
-          if npm view "charta-pdf@${VERSION}" version >/dev/null 2>&1; then
-            echo "charta-pdf@${VERSION} is already published on npm; skipping."
+          if npm view "pagedom@${VERSION}" version >/dev/null 2>&1; then
+            echo "pagedom@${VERSION} is already published on npm; skipping."
           elif [[ "${{ github.event.repository.private }}" == "true" ]]; then
             npm publish ./dist/npm --access public
           else
@@ -358,7 +358,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: crates-io
-      url: https://crates.io/crates/charta-pdf
+      url: https://crates.io/crates/pagedom
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux fontconfig headers
@@ -371,16 +371,16 @@ jobs:
         if: needs.preflight.outputs.is_dry_run == 'true'
         run: |
           cargo package --workspace --no-verify
-          cargo publish --dry-run -p charta-dom
+          cargo publish --dry-run -p pagedom-dom
       - name: Publish 7 crates in topological order
         if: needs.preflight.outputs.is_dry_run == 'false'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           VERSION="${{ needs.preflight.outputs.version }}"
-          for crate in charta-dom charta-css charta-layout charta-paint charta-pdf-backend charta-pdf charta-cli; do
+          for crate in pagedom-dom pagedom-css pagedom-layout pagedom-paint pagedom-pdf-backend pagedom pagedom-cli; do
             echo "::group::Publishing $crate v$VERSION"
-            if curl -sf -A "charta-release-ci" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
+            if curl -sf -A "pagedom-release-ci" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
               echo "$crate v$VERSION already published on crates.io; skipping."
               echo "::endgroup::"
               continue
@@ -408,7 +408,7 @@ jobs:
               fi
             done
             echo "::endgroup::"
-            if [[ "$crate" != "charta-cli" ]]; then
+            if [[ "$crate" != "pagedom-cli" ]]; then
               sleep 25
             fi
           done
@@ -447,6 +447,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.preflight.outputs.tag }}
-          name: Charta ${{ needs.preflight.outputs.tag }}
+          name: Pagedom ${{ needs.preflight.outputs.tag }}
           body_path: release_notes.md
           files: release-assets/*

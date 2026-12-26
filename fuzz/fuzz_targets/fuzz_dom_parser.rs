@@ -1,7 +1,7 @@
 #![no_main]
 
-use charta_dom::Document;
 use libfuzzer_sys::fuzz_target;
+use pagedom_dom::Document;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(html) = std::str::from_utf8(data) else {

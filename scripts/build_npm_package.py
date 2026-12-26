@@ -1,4 +1,4 @@
-"""Assemble a unified multi-target npm package for `charta-wasm`.
+"""Assemble a unified multi-target npm package for `pagedom-wasm`.
 
 Expects three `wasm-pack build` directories (web, bundler, nodejs) and produces
 a single npm-publishable directory with:
@@ -38,15 +38,15 @@ def copy_target_dir(src: Path, dst: Path) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Assemble unified multi-target charta-wasm npm package")
+    parser = argparse.ArgumentParser(description="Assemble unified multi-target pagedom-wasm npm package")
     parser.add_argument("--web", type=Path, required=True, help="wasm-pack --target web output dir")
     parser.add_argument("--bundler", type=Path, required=True, help="wasm-pack --target bundler output dir")
     parser.add_argument("--nodejs", type=Path, required=True, help="wasm-pack --target nodejs output dir")
     parser.add_argument("--out", type=Path, required=True, help="Destination npm package directory")
-    parser.add_argument("--name", default="charta-pdf", help="npm package name")
+    parser.add_argument("--name", default="pagedom", help="npm package name")
     args = parser.parse_args()
 
-    with (ROOT / "crates" / "charta-wasm" / "Cargo.toml").open("rb") as fh:
+    with (ROOT / "crates" / "pagedom-wasm" / "Cargo.toml").open("rb") as fh:
         wasm_cargo = tomllib.load(fh)["package"]
 
     version = wasm_cargo["version"]
@@ -68,7 +68,7 @@ def main() -> int:
     (out_dir / "bundler" / "package.json").write_text(json.dumps({"type": "module"}, indent=2) + "\n", encoding="utf-8")
     (out_dir / "nodejs" / "package.json").write_text(json.dumps({"type": "commonjs"}, indent=2) + "\n", encoding="utf-8")
 
-    shutil.copy2(ROOT / "crates" / "charta-wasm" / "README.md", out_dir / "README.md")
+    shutil.copy2(ROOT / "crates" / "pagedom-wasm" / "README.md", out_dir / "README.md")
     shutil.copy2(ROOT / "LICENSE-MIT", out_dir / "LICENSE-MIT")
     shutil.copy2(ROOT / "LICENSE-APACHE", out_dir / "LICENSE-APACHE")
 
@@ -80,7 +80,7 @@ def main() -> int:
         "repository": {
             "type": "git",
             "url": f"git+{repository}.git",
-            "directory": "crates/charta-wasm",
+            "directory": "crates/pagedom-wasm",
         },
         "homepage": homepage,
         "bugs": {"url": f"{repository}/issues"},
@@ -94,34 +94,34 @@ def main() -> int:
             "rust",
             "cloudflare-workers",
         ],
-        "sideEffects": ["./bundler/charta_wasm.js"],
-        "main": "./nodejs/charta_wasm.js",
-        "module": "./bundler/charta_wasm.js",
-        "types": "./web/charta_wasm.d.ts",
+        "sideEffects": ["./bundler/pagedom_wasm.js"],
+        "main": "./nodejs/pagedom_wasm.js",
+        "module": "./bundler/pagedom_wasm.js",
+        "types": "./web/pagedom_wasm.d.ts",
         "exports": {
             ".": {
-                "types": "./web/charta_wasm.d.ts",
+                "types": "./web/pagedom_wasm.d.ts",
                 "node": {
-                    "require": "./nodejs/charta_wasm.js",
-                    "default": "./nodejs/charta_wasm.js",
+                    "require": "./nodejs/pagedom_wasm.js",
+                    "default": "./nodejs/pagedom_wasm.js",
                 },
-                "browser": "./web/charta_wasm.js",
-                "import": "./web/charta_wasm.js",
-                "default": "./web/charta_wasm.js",
+                "browser": "./web/pagedom_wasm.js",
+                "import": "./web/pagedom_wasm.js",
+                "default": "./web/pagedom_wasm.js",
             },
             "./web": {
-                "types": "./web/charta_wasm.d.ts",
-                "default": "./web/charta_wasm.js",
+                "types": "./web/pagedom_wasm.d.ts",
+                "default": "./web/pagedom_wasm.js",
             },
             "./bundler": {
-                "types": "./bundler/charta_wasm.d.ts",
-                "default": "./bundler/charta_wasm.js",
+                "types": "./bundler/pagedom_wasm.d.ts",
+                "default": "./bundler/pagedom_wasm.js",
             },
             "./nodejs": {
-                "types": "./nodejs/charta_wasm.d.ts",
-                "default": "./nodejs/charta_wasm.js",
+                "types": "./nodejs/pagedom_wasm.d.ts",
+                "default": "./nodejs/pagedom_wasm.js",
             },
-            "./charta_wasm_bg.wasm": "./web/charta_wasm_bg.wasm",
+            "./pagedom_wasm_bg.wasm": "./web/pagedom_wasm_bg.wasm",
         },
         "files": [
             "web/",

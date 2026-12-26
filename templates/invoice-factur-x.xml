@@ -21,7 +21,7 @@
         <ram:LineID>1</ram:LineID>
       </ram:AssociatedDocumentLineDocument>
       <ram:SpecifiedTradeProduct>
-        <ram:Name>Charta Enterprise PDF Engine License (Annual)</ram:Name>
+        <ram:Name>Pagedom Enterprise PDF Engine License (Annual)</ram:Name>
       </ram:SpecifiedTradeProduct>
       <ram:SpecifiedLineTradeAgreement>
         <ram:NetPriceProductTradePrice>
@@ -97,7 +97,7 @@
     <ram:ApplicableHeaderTradeAgreement>
       <ram:BuyerReference>PO-NW-2026-991</ram:BuyerReference>
       <ram:SellerTradeParty>
-        <ram:Name>Charta Document Systems GmbH</ram:Name>
+        <ram:Name>Pagedom Document Systems GmbH</ram:Name>
         <ram:PostalTradeAddress>
           <ram:PostcodeCode>10117</ram:PostcodeCode>
           <ram:LineOne>Friedrichstrasse 114A</ram:LineOne>

@@ -8,7 +8,7 @@ export const PRESETS = [
     xmlPath: "./templates/invoice-factur-x.xml",
     defaultStandard: "pdf/a-3b",
     defaultAttachFacturX: true,
-    filename: "charta-invoice-factur-x.pdf",
+    filename: "pagedom-invoice-factur-x.pdf",
   },
   {
     id: "multipage-report",
@@ -19,7 +19,7 @@ export const PRESETS = [
     xmlPath: null,
     defaultStandard: "pdf/ua-1",
     defaultAttachFacturX: false,
-    filename: "charta-annual-report.pdf",
+    filename: "pagedom-annual-report.pdf",
   },
   {
     id: "resume",
@@ -30,7 +30,7 @@ export const PRESETS = [
     xmlPath: null,
     defaultStandard: "pdf/ua-1",
     defaultAttachFacturX: false,
-    filename: "charta-resume.pdf",
+    filename: "pagedom-resume.pdf",
   },
   {
     id: "rtl-i18n",
@@ -41,7 +41,7 @@ export const PRESETS = [
     xmlPath: null,
     defaultStandard: "standard",
     defaultAttachFacturX: false,
-    filename: "charta-rtl-notice.pdf",
+    filename: "pagedom-rtl-notice.pdf",
   },
   {
     id: "starter",
@@ -52,13 +52,13 @@ export const PRESETS = [
     xmlPath: null,
     defaultStandard: "standard",
     defaultAttachFacturX: false,
-    filename: "charta-starter.pdf",
+    filename: "pagedom-starter.pdf",
     inlineHtml: `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Charta WASM Playground Starter</title>
-  <meta name="author" content="Charta Playground" />
+  <title>Pagedom WASM Playground Starter</title>
+  <meta name="author" content="Pagedom Playground" />
   <meta name="dcterms.created" content="2026-12-22T10:00:00Z" />
   <style>
     :root {
@@ -72,7 +72,7 @@ export const PRESETS = [
       size: A4;
       margin: 22mm 20mm;
       @top-left {
-        content: "Charta WASM Playground";
+        content: "Pagedom WASM Playground";
         font-family: "DejaVu Sans", sans-serif;
         font-size: 8pt;
         color: #64748b;
@@ -136,13 +136,13 @@ export const PRESETS = [
     xmlPath: null,
     defaultStandard: "standard",
     defaultAttachFacturX: false,
-    filename: "charta-editorial-showcase.pdf",
+    filename: "pagedom-editorial-showcase.pdf",
     inlineHtml: `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>Charta v0.4 Editorial & Pre-Press Showcase</title>
-  <meta name="author" content="Charta Design Systems" />
+  <title>Pagedom v0.4 Editorial & Pre-Press Showcase</title>
+  <meta name="author" content="Pagedom Design Systems" />
   <meta name="dcterms.created" content="2026-12-22T10:00:00Z" />
   <style>
     :root {
@@ -158,7 +158,7 @@ export const PRESETS = [
       bleed: 3mm;
       marks: crop cross;
       @top-left {
-        content: "CHARTA v0.4 EDITORIAL";
+        content: "PAGEDOM v0.4 EDITORIAL";
         font-family: "DejaVu Sans", sans-serif;
         font-size: 7.5pt;
         letter-spacing: 0.8pt;

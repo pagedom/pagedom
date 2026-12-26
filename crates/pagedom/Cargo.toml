@@ -1,0 +1,37 @@
+[package]
+name = "pagedom"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine with PDF/UA-1 accessibility"
+readme = "../../README.md"
+
+[features]
+default = ["parallel", "system-fonts"]
+parallel = [
+    "dep:rayon",
+    "pagedom-css/parallel",
+    "pagedom-layout/parallel",
+    "pagedom-paint/parallel",
+]
+system-fonts = [
+    "pagedom-layout/system-fonts",
+    "pagedom-pdf-backend/system-fonts",
+]
+
+[dependencies]
+base64.workspace = true
+pagedom-css = { workspace = true, default-features = false }
+pagedom-dom.workspace = true
+pagedom-layout = { workspace = true, default-features = false }
+pagedom-paint = { workspace = true, default-features = false }
+pagedom-pdf-backend = { workspace = true, default-features = false }
+rayon = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[lints]
+workspace = true

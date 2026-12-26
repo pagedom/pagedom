@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "charta-pdf"
+name = "pagedom"
 version = "0.4.0"
 description = "Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (drop-in WeasyPrint alternative)"
 readme = "README.md"
@@ -28,15 +28,15 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/charta-rs/charta"
-Repository = "https://github.com/charta-rs/charta"
-Issues = "https://github.com/charta-rs/charta/issues"
-Changelog = "https://github.com/charta-rs/charta/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/pagedom/pagedom"
+Repository = "https://github.com/pagedom/pagedom"
+Issues = "https://github.com/pagedom/pagedom/issues"
+Changelog = "https://github.com/pagedom/pagedom/blob/main/CHANGELOG.md"
 
 [tool.maturin]
-manifest-path = "crates/charta-py/Cargo.toml"
+manifest-path = "crates/pagedom-py/Cargo.toml"
 python-source = "python"
-module-name = "charta._charta"
+module-name = "pagedom._pagedom"
 strip = true
 include = [
     { path = "LICENSE-MIT", format = ["sdist", "wheel"] },

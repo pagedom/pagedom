@@ -1,0 +1,23 @@
+[package]
+name = "pagedom-paint"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Per-page display list builder with PDF/UA semantic tagging for the Pagedom PDF engine"
+readme = "../../README.md"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "pagedom-css/parallel", "pagedom-layout/parallel"]
+
+[dependencies]
+pagedom-css = { workspace = true, default-features = false }
+pagedom-layout = { workspace = true, default-features = false }
+rayon = { workspace = true, optional = true }
+
+[lints]
+workspace = true

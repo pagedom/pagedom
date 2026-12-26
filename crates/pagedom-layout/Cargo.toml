@@ -1,0 +1,30 @@
+[package]
+name = "pagedom-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Fragmentation-first HTML+CSS Paged Media layout, tables, Flex/Grid, fonts, and PDF/UA structure tree for Pagedom"
+readme = "../../README.md"
+
+[features]
+default = ["parallel", "system-fonts"]
+parallel = ["dep:rayon", "pagedom-css/parallel"]
+system-fonts = ["parley/system"]
+
+[dependencies]
+base64.workspace = true
+pagedom-css = { workspace = true, default-features = false }
+pagedom-dom.workspace = true
+imagesize.workspace = true
+parley = { workspace = true, default-features = false, features = ["std"] }
+rayon = { workspace = true, optional = true }
+taffy.workspace = true
+thiserror.workspace = true
+wuff.workspace = true
+
+[lints]
+workspace = true

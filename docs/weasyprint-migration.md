@@ -1,6 +1,6 @@
-# Migrating from WeasyPrint to Charta
+# Migrating from WeasyPrint to Pagedom
 
-Charta ships a **drop-in WeasyPrint-compatible Python API** (`from charta import HTML, CSS`) backed by a pure-Rust, fragmentation-first HTML+CSS Paged Media engine (`charta-pdf` PyO3 `abi3-py39` wheel).
+Pagedom ships a **drop-in WeasyPrint-compatible Python API** (`from pagedom import HTML, CSS`) backed by a pure-Rust, fragmentation-first HTML+CSS Paged Media engine (`pagedom` PyO3 `abi3-py39` wheel).
 
 Migrating replaces WeasyPrint's native GTK / Pango / Cairo / GLib / HarfBuzz / GDK-Pixbuf stack with a single self-contained wheel—eliminating container OS package drift while adding deterministic byte-for-byte PDFs, explicit untrusted-HTML budgets, GIL-released parallelism, and built-in PDF/UA-1 & PDF/A-2b/3b (Factur-X) conformance.
 
@@ -15,7 +15,7 @@ Migrating replaces WeasyPrint's native GTK / Pango / Cairo / GLib / HarfBuzz / G
 # pip install weasyprint
 
 # After (zero OS graphics libraries required)
-pip install charta-pdf
+pip install pagedom
 ```
 
 ### Code Change
@@ -24,8 +24,8 @@ pip install charta-pdf
 # Before (WeasyPrint)
 # from weasyprint import HTML, CSS
 
-# After (Charta)
-from charta import HTML, CSS
+# After (Pagedom)
+from pagedom import HTML, CSS
 
 # Render an HTML string to PDF bytes (e.g. FastAPI / Django / Flask HTTP response)
 pdf_bytes = HTML(string="<h1>Invoice #1042</h1><p>Total: €1,250.00</p>").write_pdf()
@@ -42,7 +42,7 @@ HTML("invoice.html").write_pdf(
 For web services (FastAPI, Gunicorn, Celery) or high-volume invoice pipelines, instantiate a single `Engine` once per worker process so the font database and Rayon worker pool are reused across requests with the Python GIL released:
 
 ```python
-from charta import Attachment, Engine, HTML
+from pagedom import Attachment, Engine, HTML
 
 engine = Engine(max_dom_nodes=100_000, max_pages=500, max_nesting_depth=64)
 
@@ -66,7 +66,7 @@ pdfs: list[bytes] = engine.render_batch(
 
 ## 2. Python API Parity Reference
 
-| Feature / Call | WeasyPrint | Charta (`charta-pdf`) | Notes |
+| Feature / Call | WeasyPrint | Pagedom (`pagedom`) | Notes |
 | :--- | :--- | :--- | :--- |
 | HTML from file path | `HTML("doc.html")` / `HTML(filename=...)` | `HTML("doc.html")` / `HTML(filename=...)` | Drop-in compatible; sets `base_dir` from file parent automatically |
 | HTML from string / bytes | `HTML(string=...)` | `HTML(string=...)` | Accepts `str` or `bytes` with `encoding="utf-8"` |
@@ -79,13 +79,13 @@ pdfs: list[bytes] = engine.render_batch(
 | Document metadata | HTML `<meta>` / `<title>` | HTML `<meta>` + explicit `title=`, `language=`, `author=`, `description=`, `creation_date=` | Deterministic `creation_date` (or `<meta name="dcterms.created">`) |
 | Multi-tenant resource limits | Not built-in | `max_dom_nodes`, `max_pages`, `max_nesting_depth` | Hard budgets prevent untrusted HTML DoS |
 | Parallel batch rendering | External multiprocessing | `engine.render_batch(htmls, ...)` | Lock-free Rayon parallelism with GIL released |
-| Stage timing & profiling | External profiling | `HTML(...).render_profiled(...)` / `charta --profile --flamegraph` | Microsecond breakdown + interactive SVG flamegraphs |
+| Stage timing & profiling | External profiling | `HTML(...).render_profiled(...)` / `pagedom --profile --flamegraph` | Microsecond breakdown + interactive SVG flamegraphs |
 | Custom `url_fetcher` / in-memory resources | Fetches `http://` & `https://` by default | **Offline-by-default**, with opt-in `resources={...}` and WeasyPrint-compatible `url_fetcher=` callback | SSRF-safe by default; accepts `bytes`, `str`, `dict` (`string`/`file_obj`), or file-like objects |
 | Intermediate `Document` object | `doc = HTML(...).render(); doc.pages` | `doc = HTML(...).render()` → `Document` (`pages`, `bookmarks`, `copy(pages=...)`, `overlay(other, background=...)`, `write_pdf()`, `Document.merge(docs)`) | Supports page slicing, reordering, multi-document merging, and background/foreground stamping |
 
 ### Handling Remote Assets
 
-Unlike WeasyPrint, Charta **never makes implicit outbound HTTP/HTTPS requests** during rendering—preventing Server-Side Request Forgery (SSRF) when rendering user-supplied templates.
+Unlike WeasyPrint, Pagedom **never makes implicit outbound HTTP/HTTPS requests** during rendering—preventing Server-Side Request Forgery (SSRF) when rendering user-supplied templates.
 
 If your WeasyPrint templates reference external images, stylesheets, `@import`, `@font-face` fonts, or `<link rel="attachment">` assets, choose one of four safe opt-in patterns:
 
@@ -98,7 +98,7 @@ If your WeasyPrint templates reference external images, stylesheets, `@import`, 
 
 ## 3. CSS Paged Media & Layout Compatibility
 
-| Capability | Status in Charta | Migration Notes |
+| Capability | Status in Pagedom | Migration Notes |
 | :--- | :---: | :--- |
 | `@page` size, orientation, margins, `:first`, `:left`, `:right`, `:blank`, named pages | Full | Works directly with WeasyPrint `@page` stylesheets |
 | All 16 `@page` margin boxes (`@top-left` .. `@bottom-right-corner`) | Full | Supports `counter(page)`, `counter(pages)`, `string()`, `element()` |
@@ -125,9 +125,9 @@ If your WeasyPrint templates reference external images, stylesheets, `@import`, 
 ### Key Differences to Check During Migration
 
 1. **`pdf_variant` → `pdf_standard`:** Rename `write_pdf(pdf_variant="pdf/a-3b")` to `write_pdf(pdf_standard="pdf/a-3b")`.
-2. **Deterministic Dates for PDF/A:** Under `pdf/a-2a`, `pdf/a-2b`, `pdf/a-3a`, `pdf/a-3b`, and `pdf/a-4*`, pass `creation_date="2026-12-22T10:00:00Z"` or include `<meta name="dcterms.created" content="...">` so generated PDFs remain byte-for-byte deterministic (if omitted, Charta falls back to a deterministic epoch timestamp).
+2. **Deterministic Dates for PDF/A:** Under `pdf/a-2a`, `pdf/a-2b`, `pdf/a-3a`, `pdf/a-3b`, and `pdf/a-4*`, pass `creation_date="2026-12-22T10:00:00Z"` or include `<meta name="dcterms.created" content="...">` so generated PDFs remain byte-for-byte deterministic (if omitted, Pagedom falls back to a deterministic epoch timestamp).
 3. **Font Availability Across OSes:** For guaranteed identical rendering across developer laptops, Linux containers, and WebAssembly, register explicit `.ttf`/`.otf`/`.woff2` fonts via `Engine.register_font(...)` or embed `@font-face` rules instead of relying on host OS defaults.
-4. **Strict PDF/UA-1 Validation:** When `pdf_standard="pdf/ua-1"` (or `pdf/a-2a` / `pdf/a-3a`) is enabled, Charta enforces ISO 14289-1 requirements (e.g., `<html lang="...">`, non-empty `<title>`, `alt` text on informative images / `<title>` on inline `<svg>`, non-skipped heading hierarchy).
+4. **Strict PDF/UA-1 Validation:** When `pdf_standard="pdf/ua-1"` (or `pdf/a-2a` / `pdf/a-3a`) is enabled, Pagedom enforces ISO 14289-1 requirements (e.g., `<html lang="...">`, non-empty `<title>`, `alt` text on informative images / `<title>` on inline `<svg>`, non-skipped heading hierarchy).
 
 ---
 
@@ -136,12 +136,12 @@ If your WeasyPrint templates reference external images, stylesheets, `@import`, 
 All measurements below were collected on the same machine using [`benchmarks/weasyprint_compare.py`](../benchmarks/weasyprint_compare.py):
 
 - **Environment:** Linux 6.18.65 (`x86_64`), 4 vCPUs (Intel Xeon @ 2.00 GHz), Python 3.12.16
-- **Versions:** Charta `0.1.1` (PyO3 release wheel, reused `Engine()`) vs. WeasyPrint `70.0`
+- **Versions:** Pagedom `0.1.1` (PyO3 release wheel, reused `Engine()`) vs. WeasyPrint `70.0`
 - **Methodology:** 1 warm-up render followed by 3 measured wall-clock runs (median reported; 1 measured run for the 416 KiB / 114-page ledger `02_financial_report.html`). Python-heap peak memory (`tracemalloc`) is measured in a **separate pass** after timing so allocation tracing never distorts wall-clock latency.
 
 ### Single-Document Warm Latency
 
-| Document | Charta (ms) | WeasyPrint (ms) | Speedup | Charta Py Heap* | WeasyPrint Py Heap* | Pages (C / W) | Charta Deterministic |
+| Document | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap* | WeasyPrint Py Heap* | Pages (C / W) | Pagedom Deterministic |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
 | `corpus/01_invoice.html` | 25.83 | 534.96 | **20.71x** | 29.2 KiB | 10,364.9 KiB | 1 / 1 | yes |
 | `corpus/02_financial_report.html` (2,600 rows) | 2,533.89 | 30,303.50 | **11.96x** | 407.5 KiB | 297,536.3 KiB | 114 / 105 | yes |
@@ -153,10 +153,10 @@ All measurements below were collected on the same machine using [`benchmarks/wea
 | `templates/resume.html` | 277.55 | 747.74 | **2.69x** | 38.1 KiB | 10,550.2 KiB | 1 / 1 | yes |
 | `templates/rtl-i18n-document.html`† | 71.27 | 19,457.86 | **273.02x** | 65.0 KiB | 206,438.1 KiB | 1 / 1 | yes |
 
-\* *`tracemalloc` measures CPython-managed heap allocations. Charta performs DOM parsing, layout, shaping, and PDF emission inside Rust with the GIL detached, keeping Python heap pressure near the size of the returned `bytes` buffer and eliminating CPython GC pauses in worker processes.*  
+\* *`tracemalloc` measures CPython-managed heap allocations. Pagedom performs DOM parsing, layout, shaping, and PDF emission inside Rust with the GIL detached, keeping Python heap pressure near the size of the returned `bytes` buffer and eliminating CPython GC pauses in worker processes.*  
 † *`rtl-i18n-document.html` includes Arabic, Hebrew, and CJK paragraphs; WeasyPrint's Python `fontTools` subsetting of large system CJK `.ttc` font collections dominates its runtime on this fixture.*
 
-> **Note (`v0.4.0` performance pass):** Standalone `charta-cli --runs 3 --profile` release benchmarks on the same 4-vCPU Xeon host (byte-for-byte identical SHA-256 PDFs) measured further major gains from `fontique` script-fallback pre-warming and single-text-item shaping optimization on top of `v0.3.0`'s `TaffySession` cache:
+> **Note (`v0.4.0` performance pass):** Standalone `pagedom-cli --runs 3 --profile` release benchmarks on the same 4-vCPU Xeon host (byte-for-byte identical SHA-256 PDFs) measured further major gains from `fontique` script-fallback pre-warming and single-text-item shaping optimization on top of `v0.3.0`'s `TaffySession` cache:
 > - `corpus/02_financial_report.html` (114 pages / 2,600 rows): `2,533.89 ms` → **`522.23 ms`** (**4.9x faster** vs. `v0.1.1`; `table sizing` down from `1,788 ms` to `45.6 ms`)
 > - `templates/multipage-report.html` (6 pages): `140.58 ms` → **`39.76 ms`** (**3.5x faster**)
 > - `templates/invoice-factur-x.html` (1 page): `90.94 ms` → **`15.87 ms`** (**5.7x faster**)
@@ -169,22 +169,22 @@ All measurements below were collected on the same machine using [`benchmarks/wea
 
 | Pipeline | Total Time | Throughput | Speedup |
 | :--- | ---: | ---: | ---: |
-| **Charta `Engine.render_batch()` (Rayon, 4 vCPUs)** | **4,436.66 ms** | **9.0 docs/sec** | **7.11x** |
+| **Pagedom `Engine.render_batch()` (Rayon, 4 vCPUs)** | **4,436.66 ms** | **9.0 docs/sec** | **7.11x** |
 | WeasyPrint sequential Python loop | 31,533.49 ms | 1.3 docs/sec | 1.00x |
 
 ### Reproduce on Your Own Hardware
 
 ```bash
-# 1. Build the local release PyO3 wheel (or `pip install charta-pdf`)
+# 1. Build the local release PyO3 wheel (or `pip install pagedom`)
 uvx maturin build --release --out target/wheels
 
-# 2. Run the head-to-head WeasyPrint vs. Charta benchmark suite
-uv run --no-project --with weasyprint --with target/wheels/charta_pdf-*.whl \
+# 2. Run the head-to-head WeasyPrint vs. Pagedom benchmark suite
+uv run --no-project --with weasyprint --with target/wheels/pagedom-*.whl \
   python benchmarks/weasyprint_compare.py --runs 3 --large-runs 1 --batch-size 40 \
   --json benchmarks/out/weasyprint_compare.json
 
-# 3. Optional: generate side-by-side 3-up visual diff sheets (Charta | WeasyPrint | 4x Diff)
-cargo build --release -p charta-cli
+# 3. Optional: generate side-by-side 3-up visual diff sheets (Pagedom | WeasyPrint | 4x Diff)
+cargo build --release -p pagedom-cli
 uv run --with weasyprint --with pypdfium2 --with pillow \
   python benchmarks/bench.py --engine both --suite all --visual-diff --max-pages 3
 ```
@@ -193,8 +193,8 @@ uv run --with weasyprint --with pypdfium2 --with pillow \
 
 ## 5. Recommended Cutover Checklist
 
-1. **Swap the import in a staging branch:** Replace `from weasyprint import HTML, CSS` with `from charta import HTML, CSS`.
+1. **Swap the import in a staging branch:** Replace `from weasyprint import HTML, CSS` with `from pagedom import HTML, CSS`.
 2. **Audit external URLs:** Verify that any remote `https://` logos, stylesheets, or web fonts are moved to `base_url` local directories, `data:` URIs, or pre-fetched stylesheets.
 3. **Run visual diffs on critical templates:** Use `benchmarks/bench.py --engine both --visual-diff` to inspect side-by-side PNG comparisons at 150 DPI.
-4. **Lock in golden & determinism checks in CI:** Run `benchmarks/bench.py --engine charta --check-determinism --save-golden` and verify `--check-golden` on every template PR.
+4. **Lock in golden & determinism checks in CI:** Run `benchmarks/bench.py --engine pagedom --check-determinism --save-golden` and verify `--check-golden` on every template PR.
 5. **Strip native OS graphics packages from your Dockerfile:** Remove `libpango-1.0-0`, `libpangocairo-1.0-0`, `libgdk-pixbuf-2.0-0`, `libcairo2`, and `libffi-dev`, leaving only the minimal fonts you actually use.

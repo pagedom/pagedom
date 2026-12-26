@@ -1,13 +1,13 @@
-"""Benchmark, determinism, and multi-page visual-diff regression harness for Charta.
+"""Benchmark, determinism, and multi-page visual-diff regression harness for Pagedom.
 
 Usage:
     python benchmarks/bench.py --engine weasyprint
-    python benchmarks/bench.py --engine charta
-    python benchmarks/bench.py --engine charta --check-determinism --pdf-ua
+    python benchmarks/bench.py --engine pagedom
+    python benchmarks/bench.py --engine pagedom --check-determinism --pdf-ua
     python benchmarks/bench.py --engine both --visual-diff --max-pages 3
-    python benchmarks/bench.py --engine charta --save-golden benchmarks/golden
-    python benchmarks/bench.py --engine charta --check-golden benchmarks/golden --min-match 99.5
-    uv run --with pypdfium2 --with pillow benchmarks/bench.py --engine charta --rasterize
+    python benchmarks/bench.py --engine pagedom --save-golden benchmarks/golden
+    python benchmarks/bench.py --engine pagedom --check-golden benchmarks/golden --min-match 99.5
+    uv run --with pypdfium2 --with pillow benchmarks/bench.py --engine pagedom --rasterize
     uv run --with weasyprint --with pypdfium2 --with pillow benchmarks/bench.py --engine both --visual-diff
 """
 
@@ -95,28 +95,28 @@ def bench_weasyprint(html_path: Path, out_pdf: Path, runs: int) -> tuple[float, 
     return median_ms, peak_bytes / (1024 * 1024)
 
 
-def bench_charta_py(
+def bench_pagedom_py(
     html_path: Path,
     out_pdf: Path,
     runs: int,
     pdf_ua: bool = False,
 ) -> tuple[float, int, str, bool]:
-    import charta  # type: ignore[import-not-found]
+    import pagedom  # type: ignore[import-not-found]
 
-    engine = charta.Engine()
+    engine = pagedom.Engine()
     html_text = html_path.read_text(encoding="utf-8")
     kwargs = {"engine": engine}
     if pdf_ua:
         kwargs["pdf_standard"] = "pdf/ua-1"
     # Warm-up (populates font/worker pools)
-    charta.HTML(string=html_text, base_url=html_path.parent).write_pdf(out_pdf, **kwargs)
+    pagedom.HTML(string=html_text, base_url=html_path.parent).write_pdf(out_pdf, **kwargs)
     first_sha = sha256_file(out_pdf)
 
     timings: list[float] = []
     deterministic = True
     for _ in range(runs):
         t0 = time.perf_counter()
-        charta.HTML(string=html_text, base_url=html_path.parent).write_pdf(out_pdf, **kwargs)
+        pagedom.HTML(string=html_text, base_url=html_path.parent).write_pdf(out_pdf, **kwargs)
         timings.append((time.perf_counter() - t0) * 1000.0)
         if sha256_file(out_pdf) != first_sha:
             deterministic = False
@@ -124,15 +124,15 @@ def bench_charta_py(
     return median_ms, out_pdf.stat().st_size, first_sha, deterministic
 
 
-def bench_charta(
+def bench_pagedom(
     html_path: Path,
     out_pdf: Path,
     runs: int,
-    charta_bin: Path,
+    pagedom_bin: Path,
     pdf_ua: bool = False,
     check_determinism: bool = False,
 ) -> tuple[float, int, str, bool]:
-    cmd = [str(charta_bin), str(html_path), "-o", str(out_pdf)]
+    cmd = [str(pagedom_bin), str(html_path), "-o", str(out_pdf)]
     if pdf_ua:
         cmd.append("--pdf-ua")
 
@@ -213,7 +213,7 @@ def render_pdf_pages_to_pil(pdf_path: Path, dpi: int = 150, max_pages: int = 3):
 
 
 def compare_pil_pages(c_img, w_img, diff_out: Path | None = None) -> tuple[float, float]:
-    """Compare two RGB PIL images; optionally save a 3-up (Charta | Reference | 4x Diff) sheet."""
+    """Compare two RGB PIL images; optionally save a 3-up (Pagedom | Reference | 4x Diff) sheet."""
     from PIL import Image, ImageChops  # type: ignore[import-not-found]
 
     width = max(c_img.width, w_img.width)
@@ -249,7 +249,7 @@ def compare_pil_pages(c_img, w_img, diff_out: Path | None = None) -> tuple[float
     return match_pct, mean_abs
 
 
-def rasterize_charta_previews(fixtures: list[Path], dpi: int = 150, max_pages: int = 2) -> None:
+def rasterize_pagedom_previews(fixtures: list[Path], dpi: int = 150, max_pages: int = 2) -> None:
     if not has_raster_deps():
         print("note: install `pypdfium2` and `pillow` (e.g. `uv run --with pypdfium2 --with pillow ...`) to rasterize previews.")
         return
@@ -257,7 +257,7 @@ def rasterize_charta_previews(fixtures: list[Path], dpi: int = 150, max_pages: i
     preview_dir = OUT_DIR / "previews"
     preview_dir.mkdir(parents=True, exist_ok=True)
     for fixture in fixtures:
-        pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
+        pdf = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
         if not pdf.exists():
             continue
         total_pages, imgs = render_pdf_pages_to_pil(pdf, dpi=dpi, max_pages=max_pages)
@@ -279,20 +279,20 @@ def run_visual_diff(
         return []
 
     DIFF_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"\n### Visual Diff (Charta vs. {ref_label} @ {dpi} DPI, up to {max_pages} page(s))")
+    print(f"\n### Visual Diff (Pagedom vs. {ref_label} @ {dpi} DPI, up to {max_pages} page(s))")
     print(
-        f"| Document | Charta Pages | {ref_label} Pages | Compared | Min Match (%) | Mean Match (%) | Max Mean Diff | Diff Sheet |"
+        f"| Document | Pagedom Pages | {ref_label} Pages | Compared | Min Match (%) | Mean Match (%) | Max Mean Diff | Diff Sheet |"
     )
     print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
 
     results: list[dict] = []
     for fixture in fixtures:
-        charta_pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
+        pagedom = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
         ref_pdf = OUT_DIR / f"{fixture.stem}.{ref_suffix}.pdf"
-        if not charta_pdf.exists() or not ref_pdf.exists():
+        if not pagedom.exists() or not ref_pdf.exists():
             continue
 
-        c_pages, c_imgs = render_pdf_pages_to_pil(charta_pdf, dpi=dpi, max_pages=max_pages)
+        c_pages, c_imgs = render_pdf_pages_to_pil(pagedom, dpi=dpi, max_pages=max_pages)
         w_pages, w_imgs = render_pdf_pages_to_pil(ref_pdf, dpi=dpi, max_pages=max_pages)
         compared = min(len(c_imgs), len(w_imgs))
         if compared == 0:
@@ -319,7 +319,7 @@ def run_visual_diff(
             {
                 "document": fixture.name,
                 "reference": ref_label,
-                "charta_pages": c_pages,
+                "pagedom_pages": c_pages,
                 "ref_pages": w_pages,
                 "compared_pages": compared,
                 "min_match_pct": round(min_match, 3),
@@ -336,7 +336,7 @@ def save_golden_baseline(fixtures: list[Path], golden_dir: Path, dpi: int, max_p
     can_raster = has_raster_deps()
 
     for fixture in fixtures:
-        pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
+        pdf = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
         if not pdf.exists():
             continue
         dst_pdf = golden_dir / f"{fixture.stem}.pdf"
@@ -386,7 +386,7 @@ def check_golden_baseline(
         expected = manifest.get(fixture.name)
         if expected is None:
             continue
-        cur_pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
+        cur_pdf = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
         if not cur_pdf.exists():
             print(f"| {fixture.name} | - | no | - | - | FAIL (missing PDF) |")
             all_ok = False
@@ -449,10 +449,10 @@ def check_golden_baseline(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Benchmark & visual-diff regression harness for Charta")
+    parser = argparse.ArgumentParser(description="Benchmark & visual-diff regression harness for Pagedom")
     parser.add_argument(
         "--engine",
-        choices=["weasyprint", "charta", "charta-py", "chromium", "both", "all"],
+        choices=["weasyprint", "pagedom", "pagedom-py", "chromium", "both", "all"],
         default="both",
     )
     parser.add_argument(
@@ -462,25 +462,25 @@ def main() -> int:
         help="Document set to benchmark: benchmarks/corpus (default), templates/, or both",
     )
     parser.add_argument("--runs", type=int, default=3)
-    parser.add_argument("--pdf-ua", action="store_true", help="Render Charta PDFs with ISO 14289-1 PDF/UA-1 tagging")
+    parser.add_argument("--pdf-ua", action="store_true", help="Render Pagedom PDFs with ISO 14289-1 PDF/UA-1 tagging")
     parser.add_argument(
         "--check-determinism",
         action="store_true",
         help="Verify 2x byte-for-byte SHA-256 identity and PDF/UA invariants across every fixture",
     )
-    parser.add_argument("--visual-diff", action="store_true", help="Compute multi-page pixel diff between Charta & reference PDFs")
-    parser.add_argument("--rasterize", action="store_true", help="Rasterize Charta PDF previews to PNG")
+    parser.add_argument("--visual-diff", action="store_true", help="Compute multi-page pixel diff between Pagedom & reference PDFs")
+    parser.add_argument("--rasterize", action="store_true", help="Rasterize Pagedom PDF previews to PNG")
     parser.add_argument("--dpi", type=int, default=150)
     parser.add_argument("--max-pages", type=int, default=3, help="Max pages per document for visual diff / golden checks")
-    parser.add_argument("--save-golden", type=Path, help="Save Charta PDFs and golden manifest/PNGs to this directory")
-    parser.add_argument("--check-golden", type=Path, help="Compare Charta output against a saved golden baseline directory")
+    parser.add_argument("--save-golden", type=Path, help="Save Pagedom PDFs and golden manifest/PNGs to this directory")
+    parser.add_argument("--check-golden", type=Path, help="Compare Pagedom output against a saved golden baseline directory")
     parser.add_argument("--min-match", type=float, default=99.5, help="Minimum pixel match %% for --check-golden")
     parser.add_argument("--max-mean-diff", type=float, default=1.0, help="Max mean channel diff (0-255) for --check-golden")
     parser.add_argument("--json-report", type=Path, help="Write structured benchmark/regression JSON report to this path")
     parser.add_argument(
-        "--charta-bin",
+        "--pagedom-bin",
         type=Path,
-        default=ROOT / "target" / "release" / ("charta.exe" if sys.platform == "win32" else "charta"),
+        default=ROOT / "target" / "release" / ("pagedom.exe" if sys.platform == "win32" else "pagedom"),
     )
     args = parser.parse_args()
 
@@ -488,14 +488,14 @@ def main() -> int:
     fixtures = ensure_generated_fixtures(args.suite)
 
     run_wp = args.engine in ("weasyprint", "both", "all")
-    run_charta = args.engine in ("charta", "both", "all")
-    run_charta_py = args.engine in ("charta-py", "all")
+    run_pagedom = args.engine in ("pagedom", "both", "all")
+    run_pagedom_py = args.engine in ("pagedom-py", "all")
     run_chromium = args.engine in ("chromium", "all")
     chromium_bin = find_chromium_bin() if run_chromium else None
 
-    if run_charta_py and importlib.util.find_spec("charta") is None:
-        print("note: `charta` Python wheel is not installed. Build via `uvx maturin build --release`.")
-        run_charta_py = False
+    if run_pagedom_py and importlib.util.find_spec("pagedom") is None:
+        print("note: `pagedom` Python wheel is not installed. Build via `uvx maturin build --release`.")
+        run_pagedom_py = False
 
     if run_wp:
         if importlib.util.find_spec("weasyprint") is None:
@@ -512,13 +512,13 @@ def main() -> int:
         print("note: no Chromium/Edge binary found for headless PDF comparison.")
         run_chromium = False
 
-    if run_charta and not args.charta_bin.exists():
-        print(f"note: `{args.charta_bin}` not found. Build first with `cargo build --release -p charta-cli`.")
+    if run_pagedom and not args.pagedom_bin.exists():
+        print(f"note: `{args.pagedom_bin}` not found. Build first with `cargo build --release -p pagedom-cli`.")
         if args.check_determinism or args.check_golden:
             return 1
-        run_charta = False
+        run_pagedom = False
 
-    if not run_wp and not run_charta and not run_charta_py and not run_chromium:
+    if not run_wp and not run_pagedom and not run_pagedom_py and not run_chromium:
         print("Generated all 5 benchmark fixtures in benchmarks/corpus/. Ready to benchmark once an engine is available.")
         return 0
 
@@ -547,18 +547,18 @@ def main() -> int:
             pages = count_pdf_pages_fast(pdf.read_bytes())
             sha = sha256_file(pdf)
             print(f"| {fixture.name} | Chromium | {ms:.2f} | {pages} | {size:,} B | `{sha[:12]}` |")
-        if run_charta:
-            pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
-            ms, size, sha, det = bench_charta(
+        if run_pagedom:
+            pdf = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
+            ms, size, sha, det = bench_pagedom(
                 fixture,
                 pdf,
                 args.runs,
-                args.charta_bin,
+                args.pagedom_bin,
                 pdf_ua=args.pdf_ua,
                 check_determinism=args.check_determinism,
             )
             inv_ok, pages, errs = verify_pdf_invariants(pdf, pdf_ua=args.pdf_ua)
-            label = "Charta (PDF/UA-1)" if args.pdf_ua else "Charta"
+            label = "Pagedom (PDF/UA-1)" if args.pdf_ua else "Pagedom"
             print(f"| {fixture.name} | {label} | {ms:.2f} | {pages} | {size:,} B | `{sha[:12]}` |")
             report["benchmarks"].append(
                 {
@@ -577,11 +577,11 @@ def main() -> int:
                 report["determinism_ok"] = False
                 exit_code = 1
                 print(f"ERROR: {fixture.name} failed checks (deterministic={det}, errors={errs})", file=sys.stderr)
-        if run_charta_py:
-            pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
-            ms, size, sha, det = bench_charta_py(fixture, pdf, args.runs, pdf_ua=args.pdf_ua)
+        if run_pagedom_py:
+            pdf = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
+            ms, size, sha, det = bench_pagedom_py(fixture, pdf, args.runs, pdf_ua=args.pdf_ua)
             inv_ok, pages, errs = verify_pdf_invariants(pdf, pdf_ua=args.pdf_ua)
-            label = "Charta PyO3 (PDF/UA-1)" if args.pdf_ua else "Charta (PyO3)"
+            label = "Pagedom PyO3 (PDF/UA-1)" if args.pdf_ua else "Pagedom (PyO3)"
             print(f"| {fixture.name} | {label} | {ms:.2f} | {pages} | {size:,} B | `{sha[:12]}` |")
             report["benchmarks"].append(
                 {
@@ -602,7 +602,7 @@ def main() -> int:
                 print(f"ERROR: {fixture.name} (PyO3) failed checks (deterministic={det}, errors={errs})", file=sys.stderr)
 
     if args.rasterize:
-        rasterize_charta_previews(fixtures, dpi=args.dpi, max_pages=min(args.max_pages, 2))
+        rasterize_pagedom_previews(fixtures, dpi=args.dpi, max_pages=min(args.max_pages, 2))
 
     if args.visual_diff:
         if run_wp:

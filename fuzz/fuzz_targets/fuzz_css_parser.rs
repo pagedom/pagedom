@@ -1,8 +1,8 @@
 #![no_main]
 
-use charta_css::{parse_inline_declarations, parse_selector_list, parse_stylesheet};
 use cssparser::{Parser, ParserInput};
 use libfuzzer_sys::fuzz_target;
+use pagedom_css::{parse_inline_declarations, parse_selector_list, parse_stylesheet};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(css) = std::str::from_utf8(data) else {

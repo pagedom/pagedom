@@ -1,18 +1,18 @@
-"""Reproducible WeasyPrint vs. Charta migration benchmark suite.
+"""Reproducible WeasyPrint vs. Pagedom migration benchmark suite.
 
 Measures:
-  1. Single-document warm latency (median ms across N runs) for Charta (PyO3 reused
+  1. Single-document warm latency (median ms across N runs) for Pagedom (PyO3 reused
      Engine, plus optional CLI) vs. WeasyPrint across `benchmarks/corpus/` and `templates/`.
   2. Byte-for-byte SHA-256 determinism verification across repeated renders.
-  3. Batch invoice throughput (`charta.render_batch` Rayon-parallel vs. sequential WeasyPrint).
+  3. Batch invoice throughput (`pagedom.render_batch` Rayon-parallel vs. sequential WeasyPrint).
   4. Peak traced Python heap allocation (`tracemalloc`).
 
 Usage:
-    # Run inside a virtualenv containing `charta-pdf` and `weasyprint`:
+    # Run inside a virtualenv containing `pagedom` and `weasyprint`:
     python benchmarks/weasyprint_compare.py --runs 5 --batch-size 40
 
     # Or with uv (after building the local wheel via `uvx maturin build --release`):
-    uv run --with weasyprint --with target/wheels/charta_pdf-*.whl \
+    uv run --with weasyprint --with target/wheels/pagedom-*.whl \
         python benchmarks/weasyprint_compare.py --runs 5 --batch-size 40 --json benchmarks/out/weasyprint_compare.json
 """
 
@@ -59,10 +59,10 @@ def load_documents(suite: str) -> list[tuple[str, Path]]:
     return docs
 
 
-def measure_charta_py(html_text: str, base_dir: Path, runs: int, engine) -> dict:
-    import charta  # type: ignore[import-not-found]
+def measure_pagedom_py(html_text: str, base_dir: Path, runs: int, engine) -> dict:
+    import pagedom  # type: ignore[import-not-found]
 
-    doc = charta.HTML(string=html_text, base_url=base_dir)
+    doc = pagedom.HTML(string=html_text, base_url=base_dir)
     # Warm-up
     first_pdf = doc.write_pdf(engine=engine)
     first_sha = sha256_bytes(first_pdf)
@@ -130,23 +130,23 @@ def measure_weasyprint(html_text: str, base_dir: Path, runs: int) -> dict:
     }
 
 
-def measure_batch_throughput(invoice_path: Path, batch_size: int, has_charta: bool, has_wp: bool) -> dict:
+def measure_batch_throughput(invoice_path: Path, batch_size: int, has_pagedom: bool, has_wp: bool) -> dict:
     template = invoice_path.read_text(encoding="utf-8")
     docs = [template.replace("INV-2026-0842", f"INV-2026-{1000 + i:04d}") for i in range(batch_size)]
     result: dict = {"batch_size": batch_size, "document": invoice_path.name}
 
-    if has_charta:
-        import charta  # type: ignore[import-not-found]
+    if has_pagedom:
+        import pagedom  # type: ignore[import-not-found]
 
-        engine = charta.Engine()
+        engine = pagedom.Engine()
         # Warm-up
         engine.render_batch(docs[:2])
         t0 = time.perf_counter()
         pdfs = engine.render_batch(docs)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        result["charta_batch_ms"] = round(elapsed_ms, 2)
-        result["charta_docs_per_sec"] = round(batch_size / (elapsed_ms / 1000.0), 1)
-        result["charta_total_bytes"] = sum(len(p) for p in pdfs)
+        result["pagedom_batch_ms"] = round(elapsed_ms, 2)
+        result["pagedom_docs_per_sec"] = round(batch_size / (elapsed_ms / 1000.0), 1)
+        result["pagedom_total_bytes"] = sum(len(p) for p in pdfs)
 
     if has_wp:
         import weasyprint  # type: ignore[import-not-found]
@@ -159,14 +159,14 @@ def measure_batch_throughput(invoice_path: Path, batch_size: int, has_charta: bo
         result["weasyprint_docs_per_sec"] = round(batch_size / (elapsed_ms / 1000.0), 1)
         result["weasyprint_total_bytes"] = sum(len(p) for p in pdfs)
 
-    if has_charta and has_wp and result.get("charta_batch_ms", 0) > 0:
-        result["batch_speedup"] = round(result["weasyprint_batch_ms"] / result["charta_batch_ms"], 2)
+    if has_pagedom and has_wp and result.get("pagedom_batch_ms", 0) > 0:
+        result["batch_speedup"] = round(result["weasyprint_batch_ms"] / result["pagedom_batch_ms"], 2)
 
     return result
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Head-to-head WeasyPrint vs. Charta Python benchmark")
+    parser = argparse.ArgumentParser(description="Head-to-head WeasyPrint vs. Pagedom Python benchmark")
     parser.add_argument("--suite", choices=["corpus", "templates", "all"], default="all")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
@@ -179,7 +179,7 @@ def main() -> int:
     parser.add_argument("--json", type=Path, help="Write JSON results to this path")
     args = parser.parse_args()
 
-    has_charta = importlib.util.find_spec("charta") is not None
+    has_pagedom = importlib.util.find_spec("pagedom") is not None
     has_wp = False
     if importlib.util.find_spec("weasyprint") is not None:
         try:
@@ -189,8 +189,8 @@ def main() -> int:
         except OSError as exc:
             print(f"warning: weasyprint import failed ({exc})", file=sys.stderr)
 
-    if not has_charta and not has_wp:
-        print("ERROR: neither `charta` nor `weasyprint` is installed in this Python environment.", file=sys.stderr)
+    if not has_pagedom and not has_wp:
+        print("ERROR: neither `pagedom` nor `weasyprint` is installed in this Python environment.", file=sys.stderr)
         return 1
 
     env_info = {
@@ -200,12 +200,12 @@ def main() -> int:
         "runs": args.runs,
         "large_runs": args.large_runs,
     }
-    charta_engine = None
-    if has_charta:
-        import charta  # type: ignore[import-not-found]
+    pagedom_engine = None
+    if has_pagedom:
+        import pagedom  # type: ignore[import-not-found]
 
-        env_info["charta_version"] = charta.__version__
-        charta_engine = charta.Engine()
+        env_info["pagedom_version"] = pagedom.__version__
+        pagedom_engine = pagedom.Engine()
     if has_wp:
         import weasyprint  # type: ignore[import-not-found]
 
@@ -218,9 +218,9 @@ def main() -> int:
         f"### Single-Document Warm Latency (Median of {args.runs} runs; {args.large_runs} run(s) for >100 KiB docs)",
         flush=True,
     )
-    if has_charta and has_wp:
+    if has_pagedom and has_wp:
         print(
-            "| Document | Charta (ms) | WeasyPrint (ms) | Speedup | Charta Py Heap | WeasyPrint Py Heap | Pages (C / W) | Charta Deterministic |",
+            "| Document | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap | WeasyPrint Py Heap | Pages (C / W) | Pagedom Deterministic |",
             flush=True,
         )
         print("| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |", flush=True)
@@ -231,11 +231,11 @@ def main() -> int:
     for label, path in docs:
         html_text = path.read_text(encoding="utf-8")
         doc_runs = args.large_runs if len(html_text) > 100_000 else args.runs
-        c_res = measure_charta_py(html_text, path.parent, doc_runs, charta_engine) if has_charta else None
+        c_res = measure_pagedom_py(html_text, path.parent, doc_runs, pagedom_engine) if has_pagedom else None
         w_res = measure_weasyprint(html_text, path.parent, doc_runs) if has_wp else None
         entry: dict = {"document": label, "runs": doc_runs}
         if c_res:
-            entry["charta"] = c_res
+            entry["pagedom"] = c_res
         if w_res:
             entry["weasyprint"] = w_res
         if c_res and w_res and c_res["median_ms"] > 0:
@@ -249,7 +249,7 @@ def main() -> int:
             )
         elif c_res:
             print(
-                f"| `{label}` | Charta PyO3 | {c_res['median_ms']:.2f} | {c_res['pages']} | {c_res['bytes']:,} B "
+                f"| `{label}` | Pagedom PyO3 | {c_res['median_ms']:.2f} | {c_res['pages']} | {c_res['bytes']:,} B "
                 f"| {c_res['peak_py_kib']:.1f} KiB | {'yes' if c_res['deterministic'] else 'no'} |",
                 flush=True,
             )
@@ -264,11 +264,11 @@ def main() -> int:
     invoice_fixture = TEMPLATES_DIR / "invoice-factur-x.html"
     if not invoice_fixture.exists():
         invoice_fixture = CORPUS_DIR / "01_invoice.html"
-    batch = measure_batch_throughput(invoice_fixture, args.batch_size, has_charta, has_wp)
+    batch = measure_batch_throughput(invoice_fixture, args.batch_size, has_pagedom, has_wp)
 
     print(f"\n### Batch Throughput ({batch['batch_size']} x `{batch['document']}`)")
-    if has_charta:
-        print(f"- **Charta `Engine.render_batch()` (Rayon):** {batch['charta_batch_ms']:.2f} ms ({batch['charta_docs_per_sec']:.1f} docs/sec)")
+    if has_pagedom:
+        print(f"- **Pagedom `Engine.render_batch()` (Rayon):** {batch['pagedom_batch_ms']:.2f} ms ({batch['pagedom_docs_per_sec']:.1f} docs/sec)")
     if has_wp:
         print(f"- **WeasyPrint sequential loop:** {batch['weasyprint_batch_ms']:.2f} ms ({batch['weasyprint_docs_per_sec']:.1f} docs/sec)")
     if "batch_speedup" in batch:

@@ -1,16 +1,16 @@
-"""Build the static GitHub Pages WebAssembly playground for Charta.
+"""Build the static GitHub Pages WebAssembly playground for Pagedom.
 
 Assembles a self-contained static site in `--out` (default: `dist/playground`):
   - `index.html`, `styles.css`, `app.js`, `presets.js` from `playground/`
   - `templates/` copied from root `templates/` (single source of truth)
-  - `pkg/` built via `wasm-pack build crates/charta-wasm --target web --release`
+  - `pkg/` built via `wasm-pack build crates/pagedom-wasm --target web --release`
   - `fonts/` bundled open-source TrueType fonts (DejaVu family) + `manifest.json`
   - `.nojekyll` for GitHub Pages static serving
 
 Usage:
     python scripts/build_playground.py
     python scripts/build_playground.py --out dist/playground
-    python scripts/build_playground.py --wasm-pkg crates/charta-wasm/pkg --out dist/playground
+    python scripts/build_playground.py --wasm-pkg crates/pagedom-wasm/pkg --out dist/playground
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PLAYGROUND_SRC = ROOT / "playground"
 TEMPLATES_SRC = ROOT / "templates"
-WASM_CRATE = ROOT / "crates" / "charta-wasm"
+WASM_CRATE = ROOT / "crates" / "pagedom-wasm"
 
 # Candidate paths for open-source DejaVu fonts across Linux/macOS/Windows CI runners.
 FONT_CANDIDATES: list[tuple[str, list[str]]] = [
@@ -136,7 +136,7 @@ def bundle_fonts(fonts_dst: Path, extra_font_dirs: list[Path]) -> list[dict[str,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build the Charta GitHub Pages WASM playground")
+    parser = argparse.ArgumentParser(description="Build the Pagedom GitHub Pages WASM playground")
     parser.add_argument(
         "--out",
         type=Path,
@@ -186,7 +186,7 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    # 3. Build or copy charta-wasm web package.
+    # 3. Build or copy pagedom-wasm web package.
     pkg_dst = out_dir / "pkg"
     if args.wasm_pkg is not None:
         copy_wasm_pkg(args.wasm_pkg, pkg_dst)
@@ -212,7 +212,7 @@ def main() -> int:
     wasm_files = list(pkg_dst.glob("*.wasm"))
     wasm_kb = wasm_files[0].stat().st_size / 1024.0 if wasm_files else 0.0
     print(
-        f"Built Charta WASM playground at {out_dir} "
+        f"Built Pagedom WASM playground at {out_dir} "
         f"(wasm: {wasm_kb:.1f} KiB, fonts: {len(bundled_fonts)}, templates: {len(list(templates_dst.iterdir()))})"
     )
     return 0
