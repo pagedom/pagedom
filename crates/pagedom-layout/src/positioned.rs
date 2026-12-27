@@ -14,16 +14,19 @@ use parley::{FontContext as ParleyFontContext, LayoutContext};
 
 use crate::accessibility::mark_fragments_as_artifact;
 use crate::block::{
-    BlockChild, BlockNode, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
-    resolve_block_target_height, wrap_unpaginated_box,
+    BlockChild, BlockNode, BoxOverride, layout_replaced_unpaginated_with_override,
+    measure_replaced_intrinsic_widths, resolve_block_target_height, wrap_unpaginated_box,
 };
 use crate::inline::TextBrush;
 use crate::media::resolve_replaced_content_size;
 use crate::table::{
-    layout_unpaginated_children, layout_unpaginated_table, measure_block_intrinsic_widths,
+    layout_unpaginated_children, layout_unpaginated_children_iter,
+    layout_unpaginated_table_with_override, measure_block_intrinsic_widths,
     measure_table_intrinsic_widths, translate_fragments,
 };
-use crate::taffy_layout::{layout_unpaginated_flex_grid, measure_flex_grid_intrinsic_widths};
+use crate::taffy_layout::{
+    layout_unpaginated_flex_grid_with_override, measure_flex_grid_intrinsic_widths,
+};
 use crate::{ArtifactKind, Fragment, FragmentKind, PageFragment, Rect, StructNodeId};
 
 /// A balanced group of laid-out fragments participating in `z-index` stacking order.
@@ -255,64 +258,71 @@ pub(crate) fn layout_out_of_flow_box(
             &mut outputs,
         ),
         BlockChild::Table(table) => {
-            let mut stripped = table.clone();
-            let s = std::sync::Arc::make_mut(&mut stripped.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(Pt(border_box_w));
-            s.box_sizing = BoxSizing::BorderBox;
-            layout_unpaginated_table(
-                &stripped,
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: false,
+                width: Some(Pt(border_box_w)),
+                height: None,
+                box_sizing: Some(BoxSizing::BorderBox),
+            };
+            layout_unpaginated_table_with_override(
+                table,
                 Pt(border_box_x),
                 Pt(border_box_w),
+                Some(ov),
                 font_cx,
                 layout_cx,
             )
         }
         BlockChild::FlexGrid(fg) => {
-            let mut stripped = (**fg).clone();
-            let s = std::sync::Arc::make_mut(&mut stripped.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(Pt(border_box_w));
-            s.box_sizing = BoxSizing::BorderBox;
-            if let Some(h) =
+            let height_ov = if let Some(h) =
                 resolve_vertical_size(&style.height, cb.height, style.box_sizing, v_chrome)
             {
-                s.height = SizeValue::Length(Pt(h));
+                Some(Pt(h))
             } else if let (Some(t), Some(b)) = (top, bottom) {
                 let stretched = (cb.height.raw() - t - b - margin_v).max(v_chrome);
-                s.height = SizeValue::Length(Pt(stretched));
-            }
-            layout_unpaginated_flex_grid(
-                &stripped,
+                Some(Pt(stretched))
+            } else {
+                None
+            };
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: false,
+                width: Some(Pt(border_box_w)),
+                height: height_ov,
+                box_sizing: Some(BoxSizing::BorderBox),
+            };
+            layout_unpaginated_flex_grid_with_override(
+                fg,
                 Pt(border_box_x),
                 Pt(border_box_w),
+                Some(ov),
                 font_cx,
                 layout_cx,
             )
         }
         BlockChild::Replaced(rep) => {
-            let mut stripped = rep.clone();
             let avail_w = Pt((border_box_w - h_chrome).max(1.0));
             let explicit_h =
                 resolve_vertical_size(&style.height, cb.height, style.box_sizing, v_chrome)
                     .map(|h| Pt((h - v_chrome).max(1.0)));
             let (cw, ch) = resolve_replaced_content_size(rep, avail_w, explicit_h);
-            let s = std::sync::Arc::make_mut(&mut stripped.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(cw);
-            s.height = SizeValue::Length(ch);
-            s.box_sizing = BoxSizing::ContentBox;
-            let (rh, rfrags) =
-                layout_replaced_unpaginated(&stripped, Pt(border_box_x), Pt(border_box_w));
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: false,
+                width: Some(cw),
+                height: Some(ch),
+                box_sizing: Some(BoxSizing::ContentBox),
+            };
+            let (rh, rfrags) = layout_replaced_unpaginated_with_override(
+                rep,
+                Pt(border_box_x),
+                Pt(border_box_w),
+                Some(ov),
+            );
             if let Some(id) = &rep.id {
                 outputs
                     .anchors
@@ -414,24 +424,41 @@ fn layout_positioned_block(
         outputs.anchors.push((id.clone(), border_box_x, Pt::ZERO));
     }
 
-    // Separate normal-flow children from nested `position: absolute` children so nested
-    // absolutes resolve against this positioned block's own padding box!
-    let mut normal_children: Vec<BlockChild> = Vec::with_capacity(block.children.len());
-    let mut nested_absolutes: Vec<(usize, BlockChild)> = Vec::new();
+    // Separate normal-flow children from nested `position: absolute` children without
+    // cloning `block.children`, so nested absolutes resolve against this block's padding box.
+    let mut nested_absolutes: Vec<(usize, &BlockChild)> = Vec::new();
+    let mut has_out_of_flow = false;
     for (idx, ch) in block.children.iter().enumerate() {
-        if child_style(ch).is_some_and(|s| *s.position() == Position::Absolute) {
-            nested_absolutes.push((idx, ch.clone()));
-        } else if child_style(ch).is_some_and(|s| *s.position() == Position::Fixed) {
-            // Nested fixed elements are handled at document level.
-        } else {
-            normal_children.push(ch.clone());
+        if let Some(s) = child_style(ch) {
+            match s.position() {
+                Position::Absolute => {
+                    nested_absolutes.push((idx, ch));
+                    has_out_of_flow = true;
+                }
+                Position::Fixed => {
+                    // Nested fixed elements are handled at document level.
+                    has_out_of_flow = true;
+                }
+                Position::Static | Position::Relative | Position::Running(_) => {}
+            }
         }
     }
 
     let (inner_h, mut inner_frags) = if block.is_hr {
         (1.0, Vec::new())
+    } else if !has_out_of_flow {
+        layout_unpaginated_children(&block.children, content_x, content_w, font_cx, layout_cx)
     } else {
-        layout_unpaginated_children(&normal_children, content_x, content_w, font_cx, layout_cx)
+        layout_unpaginated_children_iter(
+            block.children.iter().filter(|ch| {
+                !child_style(ch)
+                    .is_some_and(|s| matches!(s.position(), Position::Absolute | Position::Fixed))
+            }),
+            content_x,
+            content_w,
+            font_cx,
+            layout_cx,
+        )
     };
 
     let natural_h = top_chrome + inner_h + bottom_chrome;
@@ -467,7 +494,7 @@ fn layout_positioned_block(
         let mut pos_layers: Vec<LayeredGroup> = Vec::new();
         for (dom_order, abs_child) in nested_absolutes {
             let (z, abs_frags, abs_out) = layout_out_of_flow_box(
-                &abs_child,
+                abs_child,
                 padding_box,
                 content_x,
                 Pt(top_chrome),

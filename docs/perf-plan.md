@@ -22,7 +22,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 - [x] **Step P0:** Capture baseline numbers & add targeted performance stress fixtures
 - [x] **Step P1:** CSS cascade indexing (`by_id`/`by_class`), `@property` fast path & `OwnedOrRef` boxing
 - [x] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → 328B) & `Arc<ComputedStyle>` sharing into layout
-- [ ] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
+- [x] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
 - [ ] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
 - [ ] **Step P5:** Paint `DrawCommand` slimming (~280B → ≤88B) & PDF backend caching/zero-copy
 - [ ] **Step P6:** `Document`, Facade, WASM & Python zero-copy and caching wins
@@ -168,12 +168,12 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 
 - **Files:** `crates/pagedom-layout/src/table.rs`, `block.rs`, `inline.rs`, `taffy_layout.rs`, `paged.rs`, `multicol.rs`, `floats.rs`, `positioned.rs`
 - **Tasks:**
-  - [ ] **Eliminate `O(N^2)` scans:**
+  - [x] **Eliminate `O(N^2)` scans:**
     - `table.rs:2891, 2906-2909` (`emit_table_slice`): replace `emitted_cells.contains(&ident)` linear scan with O(1) comparison against the previous slice row `(sr - 1, c)` (zero allocations).
     - `paged.rs:1338-1350`: bucket `explicit_links` by `page_idx` once (O(pages + links) instead of O(pages × links)).
     - `multicol.rs:458-496`: bucket `explicit_links`, `anchors`, and `bookmarks` by `vp_idx` once.
     - `inline.rs:691-725`: replace linear `.iter().position()` in `push_link`/`push_dec`/`push_shadows` with O(1) lookup (e.g. compare last entry / small map when len > threshold).
-  - [ ] **Move instead of deep-clone:**
+  - [x] **Move instead of deep-clone:**
     - `table.rs:3012-3020, 3490-3497`: move single-use `Body` cell fragments out of `laid.body` via `std::mem::take` (cloning only repeating `Header`/`Footer` sections), eliminating both the clone AND the parallel drop pass.
     - `block.rs:4576` (`place_lines`): take owned `ShapedLine`s instead of cloning `line.runs` on every text line in the document.
     - `taffy_layout.rs:1824-1859`, `floats.rs:316-355`, `positioned.rs:258-298`: pass a tiny `BoxOverride` (zeroed margins + explicit width) instead of deep-cloning entire `BlockNode`/`TableNode`/`FlexGridNode`/`ReplacedNode` subtrees.
@@ -181,6 +181,18 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 - **Expected Impact:** Eliminates superlinear blowups on large tables/multi-column/link-heavy docs and removes the bulk of layout fragment cloning.
 - **Acceptance Criteria:**
   - Large-table benchmark confirms linear scaling and reduced allocations; determinism check passes.
+
+### Step P3 Results (Windows `x86_64`, `--release`, `--runs 10 --profile`)
+
+| Document | Layout (P2 → P3) | Layout Delta (vs P2 / P0) | Warm Med (P2 → P3) | Peak RSS (P2 → P3) | SHA-256 Match |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `02_large_table.html` | 42.49 → 26.21 ms | **1.62× faster** (`-38.3%` / `-61.1%` vs P0) | 126.39 → 108.25 ms (`-14.4%`) | 88.7 → 86.7 MiB | exact (`a982fa0cdaa2`) |
+| `02_financial_report.html` | 98.08 → 77.47 ms | **1.27× faster** (`-21.0%` / `-53.2%` vs P0) | 324.96 → 237.35 ms (`-27.0%`) | 152.8 → 153.0 MiB | exact (`37445fc356b0`) |
+| `01_utility_css.html` | 61.38 → 59.57 ms | **-2.9%** (`-48.3%` vs P0) | 112.17 → 91.03 ms (`-18.8%`) | 32.1 → 31.7 MiB | exact (`89d42694d56e`) |
+| `03_repeated_images_tiled.html` | 68.12 → 40.53 ms | **1.68× faster** (`-40.5%` / `-52.8%` vs P0) | 207.00 → 167.50 ms (`-19.1%`) | 28.4 → 28.2 MiB | exact (`0b15d9217fbc`) |
+| `04_svg_fontface_report.html` | 3.91 → 3.94 ms | +0.03 ms (`-12.8%` vs P0) | 877.82 → 609.09 ms | 25.1 → 25.4 MiB | exact (`7785760df4e7`) |
+
+- All 13 corpus, stress, and template PDFs verified byte-for-byte deterministic under both Standard (exact SHA-256 match vs Step P0/P1/P2) and `--pdf-ua`.
 
 ---
 

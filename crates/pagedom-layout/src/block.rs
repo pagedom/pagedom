@@ -31,6 +31,7 @@ use crate::inline::{
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, compute_object_fit, load_image_src,
     resolve_background_layers, resolve_replaced_content_size,
+    resolve_replaced_content_size_with_override,
 };
 use crate::paged::{
     PageTrackingState, collapse_ws, evaluate_node_content_items, extract_page_links_and_resolve,
@@ -70,6 +71,24 @@ pub(crate) enum ListMarker {
         height: Pt,
         tag: FragmentTag,
     },
+}
+
+/// Lightweight outer-box style overrides passed by Taffy/float/positioned callers so they
+/// can zero margins or fix dimensions without deep-cloning an entire node subtree.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BoxOverride {
+    /// Zero left/right margins.
+    pub zero_horizontal_margins: bool,
+    /// Clear `margin-left: auto` / `margin-right: auto`.
+    pub clear_horizontal_auto: bool,
+    /// Zero top/bottom margins.
+    pub zero_vertical_margins: bool,
+    /// Override outer CSS `width` with a fixed length.
+    pub width: Option<Pt>,
+    /// Override outer CSS `height` with a fixed length.
+    pub height: Option<Pt>,
+    /// Override CSS `box-sizing` alongside `width`/`height`.
+    pub box_sizing: Option<BoxSizing>,
 }
 
 /// Active `<ol>` / `<ul>` list context for computing list-item ordinals and HTML `type` overrides.
@@ -2850,11 +2869,41 @@ impl<'a> Paginator<'a> {
     pub(crate) fn layout_block(
         &mut self,
         block: &BlockNode,
+        container_x: Pt,
+        container_width: Pt,
+        is_root: bool,
+    ) -> Result<(), LayoutError> {
+        self.layout_block_with_override(block, container_x, container_width, is_root, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn layout_block_with_override(
+        &mut self,
+        block: &BlockNode,
         mut container_x: Pt,
         mut container_width: Pt,
         is_root: bool,
+        override_box: Option<BoxOverride>,
     ) -> Result<(), LayoutError> {
         let style = &block.style;
+        let zero_h = override_box.is_some_and(|o| o.zero_horizontal_margins);
+        let clear_h_auto = override_box.is_some_and(|o| o.clear_horizontal_auto);
+        let zero_v = override_box.is_some_and(|o| o.zero_vertical_margins);
+        let eff_margin_top = if zero_v { Pt::ZERO } else { style.margin.top };
+        let eff_margin_bottom = if zero_v {
+            Pt::ZERO
+        } else {
+            style.margin.bottom
+        };
+        let eff_margin_left = if zero_h { Pt::ZERO } else { style.margin.left };
+        let eff_margin_right = if zero_h { Pt::ZERO } else { style.margin.right };
+        let eff_margin_h = eff_margin_left.raw() + eff_margin_right.raw();
+        let eff_margin_left_auto = !clear_h_auto && style.margin_left_auto();
+        let eff_margin_right_auto = !clear_h_auto && style.margin_right_auto();
+        let eff_box_sizing = override_box
+            .and_then(|o| o.box_sizing)
+            .unwrap_or(style.box_sizing);
+        let ov_width = override_box.and_then(|o| o.width);
 
         let initial_origin_x = self.current_page().style.margin.left;
         let initial_content_w = self.current_page().style.content_width();
@@ -2890,10 +2939,9 @@ impl<'a> Paginator<'a> {
                 container_x.raw(),
                 container_width.raw(),
             );
-            let min_needed = style
-                .width
-                .resolve(container_width)
-                .map_or(24.0, |w| w.raw() + style.margin.horizontal().raw());
+            let min_needed = ov_width
+                .or_else(|| style.width.resolve(container_width))
+                .map_or(24.0, |w| w.raw() + eff_margin_h);
             if bw >= min_needed {
                 container_x = Pt(bx);
                 container_width = Pt(bw);
@@ -2909,12 +2957,12 @@ impl<'a> Paginator<'a> {
 
         // Check `break-inside: avoid` or minimum starting height to avoid empty slivers.
         if !is_root && self.page_has_content {
-            let margin_gap = self.peek_collapsed_margin(style.margin.top);
+            let margin_gap = self.peek_collapsed_margin(eff_margin_top);
             let remaining = self.remaining_height();
             let page_h = self.current_page().style.content_height().raw();
 
             if style.break_inside == BreakRule::Avoid {
-                let full_h = self.measure_block_height(block, container_width);
+                let full_h = self.measure_block_height_inner(block, container_width, zero_h);
                 if margin_gap + full_h > remaining && full_h <= page_h {
                     self.new_page()?;
                     if matches_page_box {
@@ -2923,7 +2971,7 @@ impl<'a> Paginator<'a> {
                     }
                 }
             } else {
-                let min_start = self.measure_min_start_height(block, container_width);
+                let min_start = self.measure_min_start_height_inner(block, container_width, zero_h);
                 if min_start > 0.0 && margin_gap + min_start > remaining && min_start <= page_h {
                     self.new_page()?;
                     if matches_page_box {
@@ -2934,10 +2982,10 @@ impl<'a> Paginator<'a> {
             }
         }
 
-        let avail_border_box = (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
-        let margin_h = style.margin.horizontal().raw();
+        let avail_border_box = (container_width.raw() - eff_margin_h).max(1.0);
+        let raw_margin_h = style.margin.horizontal().raw();
         let intrinsic_border_widths = if !is_root
-            && (style.width.is_intrinsic()
+            && ((ov_width.is_none() && style.width.is_intrinsic())
                 || style.min_width().is_intrinsic()
                 || style.max_width().is_intrinsic())
         {
@@ -2946,8 +2994,8 @@ impl<'a> Paginator<'a> {
                 self.font_cx,
                 &mut self.layout_cx,
             );
-            let min_border = (min_outer - margin_h).max(1.0);
-            let max_border = (max_outer - margin_h).max(min_border);
+            let min_border = (min_outer - raw_margin_h).max(1.0);
+            let max_border = (max_outer - raw_margin_h).max(min_border);
             Some((min_border, max_border))
         } else {
             None
@@ -2964,13 +3012,19 @@ impl<'a> Paginator<'a> {
                     .map(|(min_b, max_b)| min_b.max(avail_border_box.min(max_b))),
                 other => other
                     .resolve(container_width)
-                    .map(|spec_w| match style.box_sizing {
+                    .map(|spec_w| match eff_box_sizing {
                         BoxSizing::BorderBox => spec_w.raw(),
                         BoxSizing::ContentBox => spec_w.raw() + h_chrome,
                     }),
             }
         };
-        let mut border_box_w = if !is_root && let Some(raw) = resolve_border_w(&style.width) {
+        let mut border_box_w = if !is_root && let Some(ov_w) = ov_width {
+            let raw = match eff_box_sizing {
+                BoxSizing::BorderBox => ov_w.raw(),
+                BoxSizing::ContentBox => ov_w.raw() + h_chrome,
+            };
+            raw.min(avail_border_box).max(1.0)
+        } else if !is_root && let Some(raw) = resolve_border_w(&style.width) {
             if matches!(style.width, pagedom_css::SizeValue::MaxContent) {
                 raw.max(1.0)
             } else {
@@ -2986,14 +3040,14 @@ impl<'a> Paginator<'a> {
             border_box_w = border_box_w.min(cap.max(1.0));
         }
         let border_box_width = Pt(border_box_w);
-        let border_box_x = if !is_root && style.margin_left_auto() && style.margin_right_auto() {
+        let border_box_x = if !is_root && eff_margin_left_auto && eff_margin_right_auto {
             Pt(container_x.raw()
                 + ((container_width.raw() - border_box_width.raw()).max(0.0)) * 0.5)
-        } else if !is_root && style.margin_left_auto() {
-            let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
+        } else if !is_root && eff_margin_left_auto {
+            let right_edge = container_x.raw() + container_width.raw() - eff_margin_right.raw();
             Pt((right_edge - border_box_width.raw()).max(container_x.raw()))
         } else {
-            Pt(container_x.raw() + style.margin.left.raw())
+            Pt(container_x.raw() + eff_margin_left.raw())
         };
         let content_x =
             Pt(border_box_x.raw() + border_widths.left.raw() + style.padding.left.raw());
@@ -3003,7 +3057,7 @@ impl<'a> Paginator<'a> {
         .max(1.0));
 
         if !is_root {
-            self.apply_collapsed_margin(style.margin.top);
+            self.apply_collapsed_margin(eff_margin_top);
 
             let at_page_start = !self.page_has_content;
             let (_, origin_y) = self.content_origin();
@@ -3283,7 +3337,7 @@ impl<'a> Paginator<'a> {
 
         if !is_root {
             self.pending_margin_bottom =
-                collapse_margins(self.pending_margin_bottom, style.margin.bottom);
+                collapse_margins(self.pending_margin_bottom, eff_margin_bottom);
             if style.break_after.is_forced() && self.page_has_content {
                 self.apply_forced_break(style.break_after)?;
             }
@@ -3533,28 +3587,49 @@ impl<'a> Paginator<'a> {
     pub(crate) fn layout_replaced(
         &mut self,
         replaced: &ReplacedNode,
+        container_x: Pt,
+        container_width: Pt,
+    ) -> Result<(), LayoutError> {
+        self.layout_replaced_with_override(replaced, container_x, container_width, None)
+    }
+
+    pub(crate) fn layout_replaced_with_override(
+        &mut self,
+        replaced: &ReplacedNode,
         mut container_x: Pt,
         mut container_width: Pt,
+        override_box: Option<BoxOverride>,
     ) -> Result<(), LayoutError> {
         let style = &replaced.style;
+        let zero_v = override_box.is_some_and(|o| o.zero_vertical_margins);
+        let eff_margin_top = if zero_v { Pt::ZERO } else { style.margin.top };
+        let eff_margin_bottom = if zero_v {
+            Pt::ZERO
+        } else {
+            style.margin.bottom
+        };
         if self.switch_page_name(style.page())? || style.break_before.is_forced() {
             self.apply_forced_break(style.break_before)?;
             container_x = self.current_page().style.margin.left;
             container_width = self.current_page().style.content_width();
         }
 
-        let (total_h, mut frags) =
-            layout_replaced_unpaginated(replaced, container_x, container_width);
+        let (total_h, mut frags) = layout_replaced_unpaginated_with_override(
+            replaced,
+            container_x,
+            container_width,
+            override_box,
+        );
 
         if self.page_has_content {
-            let margin_gap = self.peek_collapsed_margin(style.margin.top);
+            let margin_gap = self.peek_collapsed_margin(eff_margin_top);
             let page_h = self.current_page().style.content_height().raw();
             if margin_gap + total_h > self.remaining_height() + 0.05 && total_h <= page_h + 0.05 {
                 self.new_page()?;
             }
         }
 
-        self.apply_collapsed_margin(style.margin.top);
+        self.apply_collapsed_margin(eff_margin_top);
         let (_, origin_y) = self.content_origin();
         let top_y = origin_y.raw() + self.cursor_y.raw();
         let (offset_x, offset_y) = resolve_relative_offset(
@@ -3601,7 +3676,7 @@ impl<'a> Paginator<'a> {
         self.cursor_y = Pt(self.cursor_y.raw() + total_h);
         self.page_has_content = true;
         self.pending_margin_bottom =
-            collapse_margins(self.pending_margin_bottom, style.margin.bottom);
+            collapse_margins(self.pending_margin_bottom, eff_margin_bottom);
 
         if style.break_after.is_forced() && self.page_has_content {
             self.apply_forced_break(style.break_after)?;
@@ -4070,7 +4145,7 @@ impl<'a> Paginator<'a> {
             return Ok(());
         }
 
-        let lines: Vec<ShapedLine> = entries.into_iter().map(|e| e.line).collect();
+        let mut lines: Vec<ShapedLine> = entries.into_iter().map(|e| e.line).collect();
         let orphans = usize::from(style.orphans.max(1));
         let widows = usize::from(style.widows.max(1));
 
@@ -4100,7 +4175,7 @@ impl<'a> Paginator<'a> {
                 }
                 let start_frag = self.current_page().fragments.len();
                 let p_idx = self.current_page_idx;
-                self.place_lines(&lines[idx..], content_x, content_width, inline_tag);
+                self.place_lines(&mut lines[idx..], content_x, content_width, inline_tag);
                 if is_deferred_toc {
                     for offset in 0..remaining_lines {
                         toc_placements.push((p_idx, start_frag + offset, content_x, content_width));
@@ -4155,7 +4230,7 @@ impl<'a> Paginator<'a> {
             let start_frag = self.current_page().fragments.len();
             let p_idx = self.current_page_idx;
             self.place_lines(
-                &lines[idx..idx + take],
+                &mut lines[idx..idx + take],
                 content_x,
                 content_width,
                 inline_tag,
@@ -4220,12 +4295,7 @@ impl<'a> Paginator<'a> {
                 }
                 let frag_idx = self.current_page().fragments.len();
                 let p_idx = self.current_page_idx;
-                self.place_lines(
-                    std::slice::from_ref(&entry.line),
-                    content_x,
-                    content_width,
-                    inline_tag,
-                );
+                self.place_line(entry.line, content_x, content_width, inline_tag);
                 if let Some(ref mut pl) = toc_placements {
                     pl.push((p_idx, frag_idx, content_x, content_width));
                 }
@@ -4319,12 +4389,7 @@ impl<'a> Paginator<'a> {
 
             let frag_idx = self.current_page().fragments.len();
             let p_idx = self.current_page_idx;
-            self.place_lines(
-                std::slice::from_ref(&entry.line),
-                content_x,
-                content_width,
-                inline_tag,
-            );
+            self.place_line(entry.line, content_x, content_width, inline_tag);
             if let Some(ref mut pl) = toc_placements {
                 pl.push((p_idx, frag_idx, content_x, content_width));
             }
@@ -4404,7 +4469,7 @@ impl<'a> Paginator<'a> {
         );
         let start_y = self.cursor_y.raw();
         let page_h = self.content_height().raw();
-        let wrapped = prepared.break_lines_around_floats(
+        let mut wrapped = prepared.break_lines_around_floats(
             content_x,
             content_width,
             start_y,
@@ -4453,12 +4518,12 @@ impl<'a> Paginator<'a> {
                         );
                     }
                 }
-                for wl in &wrapped[idx..] {
+                for wl in &mut wrapped[idx..] {
                     if wl.extra_y_drop > 0.0 {
                         self.cursor_y = Pt(self.cursor_y.raw() + wl.extra_y_drop);
                     }
                     self.place_lines(
-                        std::slice::from_ref(&wl.line),
+                        std::slice::from_mut(&mut wl.line),
                         wl.band_x,
                         wl.band_w,
                         inline_tag,
@@ -4538,12 +4603,12 @@ impl<'a> Paginator<'a> {
                 recorded_meta = true;
             }
 
-            for wl in &wrapped[idx..idx + take] {
+            for wl in &mut wrapped[idx..idx + take] {
                 if wl.extra_y_drop > 0.0 {
                     self.cursor_y = Pt(self.cursor_y.raw() + wl.extra_y_drop);
                 }
                 self.place_lines(
-                    std::slice::from_ref(&wl.line),
+                    std::slice::from_mut(&mut wl.line),
                     wl.band_x,
                     wl.band_w,
                     inline_tag,
@@ -4563,17 +4628,39 @@ impl<'a> Paginator<'a> {
         Ok(())
     }
 
+    fn place_line(&mut self, line: ShapedLine, content_x: Pt, content_width: Pt, tag: FragmentTag) {
+        let (_, origin_y) = self.content_origin();
+        let line_y = Pt(origin_y.raw() + self.cursor_y.raw());
+        self.current_page_mut().fragments.push(Fragment {
+            rect: Rect {
+                x: content_x,
+                y: line_y,
+                width: content_width,
+                height: line.height,
+            },
+            kind: FragmentKind::TextLine {
+                runs: line.runs,
+                baseline: line.baseline,
+            },
+            tag,
+        });
+        self.cursor_y = Pt(self.cursor_y.raw() + line.height.raw());
+        self.page_has_content = true;
+    }
+
     fn place_lines(
         &mut self,
-        lines: &[ShapedLine],
+        lines: &mut [ShapedLine],
         content_x: Pt,
         content_width: Pt,
         tag: FragmentTag,
     ) {
         let (_, origin_y) = self.content_origin();
+        let fragments = &mut self.pages[self.current_page_idx].fragments;
+        fragments.reserve(lines.len());
         for line in lines {
             let line_y = Pt(origin_y.raw() + self.cursor_y.raw());
-            self.current_page_mut().fragments.push(Fragment {
+            fragments.push(Fragment {
                 rect: Rect {
                     x: content_x,
                     y: line_y,
@@ -4581,7 +4668,7 @@ impl<'a> Paginator<'a> {
                     height: line.height,
                 },
                 kind: FragmentKind::TextLine {
-                    runs: line.runs.clone(),
+                    runs: std::mem::take(&mut line.runs),
                     baseline: line.baseline,
                 },
                 tag,
@@ -4593,10 +4680,24 @@ impl<'a> Paginator<'a> {
 
     /// Measures the full unsplit height of a block (for `break-inside: avoid` and `break-after: avoid`).
     fn measure_block_height(&mut self, block: &BlockNode, container_width: Pt) -> f32 {
+        self.measure_block_height_inner(block, container_width, false)
+    }
+
+    fn measure_block_height_inner(
+        &mut self,
+        block: &BlockNode,
+        container_width: Pt,
+        zero_horizontal_margins: bool,
+    ) -> f32 {
         let style = &block.style;
         let bw = style.borders.widths();
+        let margin_h = if zero_horizontal_margins {
+            0.0
+        } else {
+            style.margin.horizontal().raw()
+        };
         let content_width = Pt((container_width.raw()
-            - style.margin.horizontal().raw()
+            - margin_h
             - bw.horizontal().raw()
             - style.padding.horizontal().raw())
         .max(1.0));
@@ -4688,6 +4789,15 @@ impl<'a> Paginator<'a> {
     /// Measures the minimum height needed to start this block without creating an empty sliver
     /// or violating `orphans` on its first inline paragraph.
     fn measure_min_start_height(&mut self, block: &BlockNode, container_width: Pt) -> f32 {
+        self.measure_min_start_height_inner(block, container_width, false)
+    }
+
+    fn measure_min_start_height_inner(
+        &mut self,
+        block: &BlockNode,
+        container_width: Pt,
+        zero_horizontal_margins: bool,
+    ) -> f32 {
         let style = &block.style;
         let bw = style.borders.widths();
         let top_chrome = bw.top.raw() + style.padding.top.raw();
@@ -4695,8 +4805,13 @@ impl<'a> Paginator<'a> {
             return top_chrome + bw.bottom.raw() + style.padding.bottom.raw() + 1.0;
         }
 
+        let margin_h = if zero_horizontal_margins {
+            0.0
+        } else {
+            style.margin.horizontal().raw()
+        };
         let content_width = Pt((container_width.raw()
-            - style.margin.horizontal().raw()
+            - margin_h
             - bw.horizontal().raw()
             - style.padding.horizontal().raw())
         .max(1.0));
@@ -4948,27 +5063,46 @@ pub(crate) fn measure_replaced_height(replaced: &ReplacedNode, container_width: 
 /// Lays out a replaced element (`<img>` / `<svg>`) unpaginated at `(container_x, 0)`,
 /// returning `(border_box_height, fragments)`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn layout_replaced_unpaginated(
     replaced: &ReplacedNode,
     container_x: Pt,
     container_width: Pt,
 ) -> (f32, Vec<Fragment>) {
+    layout_replaced_unpaginated_with_override(replaced, container_x, container_width, None)
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_replaced_unpaginated_with_override(
+    replaced: &ReplacedNode,
+    container_x: Pt,
+    container_width: Pt,
+    override_box: Option<BoxOverride>,
+) -> (f32, Vec<Fragment>) {
     let style = &replaced.style;
+    let zero_h = override_box.is_some_and(|o| o.zero_horizontal_margins);
+    let clear_h_auto = override_box.is_some_and(|o| o.clear_horizontal_auto);
+    let eff_margin_left = if zero_h { Pt::ZERO } else { style.margin.left };
+    let eff_margin_right = if zero_h { Pt::ZERO } else { style.margin.right };
+    let eff_margin_h = eff_margin_left.raw() + eff_margin_right.raw();
+    let eff_margin_left_auto = !clear_h_auto && style.margin_left_auto();
+    let eff_margin_right_auto = !clear_h_auto && style.margin_right_auto();
+
     let bw = style.borders.widths();
-    let avail_w = Pt((container_width.raw() - style.margin.horizontal().raw()).max(1.0));
-    let (content_w, content_h) = resolve_replaced_content_size(replaced, avail_w, None);
+    let avail_w = Pt((container_width.raw() - eff_margin_h).max(1.0));
+    let (content_w, content_h) =
+        resolve_replaced_content_size_with_override(replaced, avail_w, None, override_box);
     let border_box_w =
         Pt(content_w.raw() + bw.horizontal().raw() + style.padding.horizontal().raw());
     let border_box_h = content_h.raw() + bw.vertical().raw() + style.padding.vertical().raw();
 
-    let border_box_x = if style.margin_left_auto() && style.margin_right_auto() {
+    let border_box_x = if eff_margin_left_auto && eff_margin_right_auto {
         Pt(container_x.raw() + ((container_width.raw() - border_box_w.raw()).max(0.0)) * 0.5)
-    } else if style.margin_left_auto() {
-        let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
+    } else if eff_margin_left_auto {
+        let right_edge = container_x.raw() + container_width.raw() - eff_margin_right.raw();
         Pt((right_edge - border_box_w.raw()).max(container_x.raw()))
     } else {
-        Pt(container_x.raw() + style.margin.left.raw())
+        Pt(container_x.raw() + eff_margin_left.raw())
     };
 
     let border_box_rect = Rect {

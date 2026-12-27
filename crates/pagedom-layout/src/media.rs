@@ -855,41 +855,66 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Resolves the final content-box `(width, height)` of a replaced element within `container_width`,
 /// preserving intrinsic aspect ratio and honoring CSS `width`/`height`/`min-*`/`max-*`/`aspect-ratio`.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_replaced_content_size(
     node: &ReplacedNode,
     container_width: Pt,
     container_height: Option<Pt>,
 ) -> (Pt, Pt) {
+    resolve_replaced_content_size_with_override(node, container_width, container_height, None)
+}
+
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub(crate) fn resolve_replaced_content_size_with_override(
+    node: &ReplacedNode,
+    container_width: Pt,
+    container_height: Option<Pt>,
+    override_box: Option<crate::block::BoxOverride>,
+) -> (Pt, Pt) {
     let style = &node.style;
     let bw = style.borders.widths();
     let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
     let v_chrome = bw.vertical().raw() + style.padding.vertical().raw();
+    let eff_box_sizing = override_box
+        .and_then(|o| o.box_sizing)
+        .unwrap_or(style.box_sizing);
 
-    let adjust_w = |raw: f32| match style.box_sizing {
+    let adjust_w = |raw: f32| match eff_box_sizing {
         BoxSizing::BorderBox => (raw - h_chrome).max(0.0),
         BoxSizing::ContentBox => raw.max(0.0),
     };
-    let adjust_h = |raw: f32| match style.box_sizing {
+    let adjust_h = |raw: f32| match eff_box_sizing {
         BoxSizing::BorderBox => (raw - v_chrome).max(0.0),
         BoxSizing::ContentBox => raw.max(0.0),
     };
 
-    let css_w = style
-        .width
-        .resolve(container_width)
-        .map(|v| adjust_w(v.raw()));
-    let css_h = match &style.height {
-        SizeValue::Auto | SizeValue::MinContent | SizeValue::MaxContent | SizeValue::FitContent => {
-            None
-        }
-        SizeValue::Length(pt) => Some(adjust_h(pt.raw())),
-        SizeValue::Percent(pct) => container_height.map(|ch| adjust_h((pct / 100.0) * ch.raw())),
-        SizeValue::Calc(expr) => {
-            if expr.is_percent_free() {
-                Some(adjust_h(expr.evaluate(Pt::ZERO).raw()))
-            } else {
-                container_height.map(|ch| adjust_h(expr.evaluate(ch).raw()))
+    let css_w = override_box
+        .and_then(|o| o.width)
+        .map(|v| adjust_w(v.raw()))
+        .or_else(|| {
+            style
+                .width
+                .resolve(container_width)
+                .map(|v| adjust_w(v.raw()))
+        });
+    let css_h = if let Some(h) = override_box.and_then(|o| o.height) {
+        Some(adjust_h(h.raw()))
+    } else {
+        match &style.height {
+            SizeValue::Auto
+            | SizeValue::MinContent
+            | SizeValue::MaxContent
+            | SizeValue::FitContent => None,
+            SizeValue::Length(pt) => Some(adjust_h(pt.raw())),
+            SizeValue::Percent(pct) => {
+                container_height.map(|ch| adjust_h((pct / 100.0) * ch.raw()))
+            }
+            SizeValue::Calc(expr) => {
+                if expr.is_percent_free() {
+                    Some(adjust_h(expr.evaluate(Pt::ZERO).raw()))
+                } else {
+                    container_height.map(|ch| adjust_h(expr.evaluate(ch).raw()))
+                }
             }
         }
     };

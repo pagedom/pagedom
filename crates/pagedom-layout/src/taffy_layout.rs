@@ -32,9 +32,10 @@ use taffy::{
 
 use crate::accessibility::DomTagMap;
 use crate::block::{
-    BlockChild, BlockNode, CounterEnv, Paginator, build_block_element, build_pseudo_block,
-    collapse_margins, has_active_layer, has_visible_box, layout_replaced_unpaginated,
-    measure_replaced_intrinsic_widths, resolve_block_target_height, wrap_unpaginated_box,
+    BlockChild, BlockNode, BoxOverride, CounterEnv, Paginator, build_block_element,
+    build_pseudo_block, collapse_margins, has_active_layer, has_visible_box,
+    layout_replaced_unpaginated, measure_replaced_intrinsic_widths, resolve_block_target_height,
+    wrap_unpaginated_box,
 };
 use crate::inline::{ActiveDecorations, InlineItem, PreparedInline, TextBrush};
 use crate::media::{
@@ -42,7 +43,7 @@ use crate::media::{
     resolve_replaced_content_size,
 };
 use crate::table::{
-    TableNode, build_table_node, layout_table_paginated, layout_unpaginated_table,
+    TableNode, build_table_node, layout_table_paginated_with_override, layout_unpaginated_table,
     measure_table_intrinsic_widths, translate_fragments,
 };
 use crate::{Fragment, FragmentKind, FragmentTag, LayoutError, Rect, ResolvedBackgroundLayer};
@@ -497,10 +498,27 @@ fn compute_taffy_tree<'a>(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> ComputedTaffy<'a> {
+    compute_taffy_tree_with_height(node, border_box_width, None, session, font_cx, layout_cx)
+}
+
+fn compute_taffy_tree_with_height<'a>(
+    node: &'a FlexGridNode,
+    border_box_width: Pt,
+    root_height_override: Option<Pt>,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> ComputedTaffy<'a> {
     let mut tree: TaffyTree<TaffyItemCtx<'a>> = TaffyTree::new();
     tree.disable_rounding();
 
-    let (root, direct_children) = build_taffy_subtree(&mut tree, node, true, border_box_width);
+    let (root, direct_children) = build_taffy_subtree(
+        &mut tree,
+        node,
+        true,
+        border_box_width,
+        root_height_override,
+    );
 
     let avail = Size {
         width: AvailableSpace::Definite(border_box_width.raw().max(1.0)),
@@ -537,6 +555,7 @@ fn build_taffy_subtree<'a>(
     node: &'a FlexGridNode,
     is_root: bool,
     root_border_box_width: Pt,
+    root_height_override: Option<Pt>,
 ) -> (TaffyNodeId, Vec<TaffyNodeId>) {
     let bw = node.style.borders.widths();
     let h_chrome = bw.horizontal().raw() + node.style.padding.horizontal().raw();
@@ -562,6 +581,7 @@ fn build_taffy_subtree<'a>(
                     nested,
                     false,
                     content_ref_width.unwrap_or(root_border_box_width),
+                    None,
                 );
                 if !parent_areas.areas.is_empty()
                     && nested.style.grid_area().is_some()
@@ -625,6 +645,9 @@ fn build_taffy_subtree<'a>(
         container_style.margin = tf::Rect::zero();
         container_style.box_sizing = tf::BoxSizing::BorderBox;
         container_style.size.width = Dimension::length(root_border_box_width.raw().max(1.0));
+        if let Some(h) = root_height_override {
+            container_style.size.height = Dimension::length(h.raw().max(0.0));
+        }
         container_style.min_size.width = Dimension::AUTO;
         container_style.max_size.width = Dimension::AUTO;
     }
@@ -1347,7 +1370,7 @@ fn layout_children_cached(
                 }
 
                 let (fg_h, mut fg_frags) = layout_unpaginated_flex_grid_with_session(
-                    fg, origin_x, width, session, font_cx, layout_cx,
+                    fg, origin_x, width, None, session, font_cx, layout_cx,
                 );
                 translate_fragments(&mut fg_frags, 0.0, cursor_y);
                 out.extend(fg_frags);
@@ -1435,11 +1458,30 @@ pub(crate) fn layout_unpaginated_flex_grid(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, Vec<Fragment>) {
+    layout_unpaginated_flex_grid_with_override(
+        node,
+        container_x,
+        container_width,
+        None,
+        font_cx,
+        layout_cx,
+    )
+}
+
+pub(crate) fn layout_unpaginated_flex_grid_with_override(
+    node: &FlexGridNode,
+    container_x: Pt,
+    container_width: Pt,
+    override_box: Option<BoxOverride>,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, Vec<Fragment>) {
     let mut session = TaffySession::new();
     layout_unpaginated_flex_grid_with_session(
         node,
         container_x,
         container_width,
+        override_box,
         &mut session,
         font_cx,
         layout_cx,
@@ -1450,13 +1492,25 @@ fn layout_unpaginated_flex_grid_with_session(
     node: &FlexGridNode,
     container_x: Pt,
     container_width: Pt,
+    override_box: Option<BoxOverride>,
     session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, Vec<Fragment>) {
-    let (border_box_w, border_box_x) =
-        resolve_outer_flex_grid_box(&node.style, container_x, container_width);
-    let computed = compute_taffy_tree(node, border_box_w, session, font_cx, layout_cx);
+    let (border_box_w, border_box_x) = resolve_outer_flex_grid_box_with_override(
+        &node.style,
+        container_x,
+        container_width,
+        override_box,
+    );
+    let computed = compute_taffy_tree_with_height(
+        node,
+        border_box_w,
+        override_box.and_then(|o| o.height),
+        session,
+        font_cx,
+        layout_cx,
+    );
     let total_h = computed
         .tree
         .layout(computed.root)
@@ -1488,14 +1542,31 @@ fn layout_unpaginated_flex_grid_with_session(
 
 /// Lays out and paginates a [`FlexGridNode`] across pages with row/band-level and
 /// multi-column item fragmentation.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn layout_flex_grid_paginated(
+    paginator: &mut Paginator<'_>,
+    node: &FlexGridNode,
+    container_x: Pt,
+    container_width: Pt,
+) -> Result<(), LayoutError> {
+    layout_flex_grid_paginated_with_override(paginator, node, container_x, container_width, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_flex_grid_paginated_with_override(
     paginator: &mut Paginator<'_>,
     node: &FlexGridNode,
     mut container_x: Pt,
     mut container_width: Pt,
+    override_box: Option<BoxOverride>,
 ) -> Result<(), LayoutError> {
     let style = &node.style;
+    let zero_v = override_box.is_some_and(|o| o.zero_vertical_margins);
+    let eff_margin_top = if zero_v { Pt::ZERO } else { style.margin.top };
+    let eff_margin_bottom = if zero_v {
+        Pt::ZERO
+    } else {
+        style.margin.bottom
+    };
 
     let initial_ox = paginator.current_page().style.margin.left;
     let initial_cw = paginator.current_page().style.content_width();
@@ -1519,15 +1590,21 @@ pub(crate) fn layout_flex_grid_paginated(
     }
     paginator.record_element_counter_reset(style);
 
-    let (mut border_box_w, mut border_box_x) =
-        resolve_outer_flex_grid_box(style, container_x, container_width);
+    let (mut border_box_w, mut border_box_x) = resolve_outer_flex_grid_box_with_override(
+        style,
+        container_x,
+        container_width,
+        override_box,
+    );
 
     // Per CSS Flexbox §3 / Grid §3: `inline-flex` / `inline-grid` with `width: auto`
     // shrink-to-fit their content clamped to the available width.
-    if matches!(
-        style.display,
-        CssDisplay::InlineFlex | CssDisplay::InlineGrid
-    ) && matches!(style.width, SizeValue::Auto)
+    if override_box.and_then(|o| o.width).is_none()
+        && matches!(
+            style.display,
+            CssDisplay::InlineFlex | CssDisplay::InlineGrid
+        )
+        && matches!(style.width, SizeValue::Auto)
     {
         let mut measure_session = TaffySession::new();
         let (_, max_w) = measure_flex_grid_intrinsic_widths_cached(
@@ -1567,9 +1644,10 @@ pub(crate) fn layout_flex_grid_paginated(
     }
 
     let mut session = TaffySession::new();
-    let computed = compute_taffy_tree(
+    let computed = compute_taffy_tree_with_height(
         node,
         border_box_w,
+        override_box.and_then(|o| o.height),
         &mut session,
         paginator.font_cx,
         &mut paginator.layout_cx,
@@ -1591,7 +1669,7 @@ pub(crate) fn layout_flex_grid_paginated(
 
     // Check `break-inside: avoid` before committing top margin.
     if paginator.page_has_content {
-        let margin_gap = paginator.peek_collapsed_margin(style.margin.top);
+        let margin_gap = paginator.peek_collapsed_margin(eff_margin_top);
         let remaining = paginator.remaining_height();
         let page_h = paginator.base_page.content_height().raw();
         if style.break_inside == BreakRule::Avoid
@@ -1602,7 +1680,7 @@ pub(crate) fn layout_flex_grid_paginated(
         }
     }
 
-    paginator.apply_collapsed_margin(style.margin.top);
+    paginator.apply_collapsed_margin(eff_margin_top);
 
     // Fast path: the entire Flex/Grid container fits on the current page!
     if total_h <= paginator.remaining_height() + 0.05 || computed.direct_children.is_empty() {
@@ -1632,7 +1710,7 @@ pub(crate) fn layout_flex_grid_paginated(
             paginator.page_has_content = true;
         }
         paginator.pending_margin_bottom =
-            crate::block::collapse_margins(paginator.pending_margin_bottom, style.margin.bottom);
+            crate::block::collapse_margins(paginator.pending_margin_bottom, eff_margin_bottom);
         if style.break_after == BreakRule::Always && paginator.page_has_content {
             paginator.new_page()?;
         }
@@ -1806,7 +1884,7 @@ pub(crate) fn layout_flex_grid_paginated(
     }
 
     paginator.pending_margin_bottom =
-        crate::block::collapse_margins(paginator.pending_margin_bottom, style.margin.bottom);
+        crate::block::collapse_margins(paginator.pending_margin_bottom, eff_margin_bottom);
     if style.break_after == BreakRule::Always && paginator.page_has_content {
         paginator.new_page()?;
     }
@@ -1823,53 +1901,48 @@ fn layout_taffy_item_paginated(
     match ctx {
         TaffyItemCtx::Container(nested) => {
             // Strip outer horizontal margins/width since Taffy already placed `item_x`/`item_w`.
-            let mut adjusted = (*nested).clone();
-            let s = Arc::make_mut(&mut adjusted.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.margin.top = Pt::ZERO;
-            s.margin.bottom = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(item_w);
-            s.box_sizing = CssBoxSizing::BorderBox;
-            layout_flex_grid_paginated(paginator, &adjusted, item_x, item_w)
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: true,
+                width: Some(item_w),
+                height: None,
+                box_sizing: Some(CssBoxSizing::BorderBox),
+            };
+            layout_flex_grid_paginated_with_override(paginator, nested, item_x, item_w, Some(ov))
         }
         TaffyItemCtx::Block(block) => {
-            let mut adjusted = (*block).clone();
-            let s = Arc::make_mut(&mut adjusted.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.margin.top = Pt::ZERO;
-            s.margin.bottom = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(item_w);
-            s.box_sizing = CssBoxSizing::BorderBox;
-            paginator.layout_block(&adjusted, item_x, item_w, false)
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: true,
+                width: Some(item_w),
+                height: None,
+                box_sizing: Some(CssBoxSizing::BorderBox),
+            };
+            paginator.layout_block_with_override(block, item_x, item_w, false, Some(ov))
         }
         TaffyItemCtx::Table(table) => {
-            let mut adjusted = (*table).clone();
-            let s = Arc::make_mut(&mut adjusted.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.margin.top = Pt::ZERO;
-            s.margin.bottom = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(item_w);
-            layout_table_paginated(paginator, &adjusted, item_x, item_w)
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: true,
+                width: Some(item_w),
+                height: None,
+                box_sizing: None,
+            };
+            layout_table_paginated_with_override(paginator, table, item_x, item_w, Some(ov))
         }
         TaffyItemCtx::Replaced(replaced) => {
-            let mut adjusted = (*replaced).clone();
-            let s = Arc::make_mut(&mut adjusted.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.margin.top = Pt::ZERO;
-            s.margin.bottom = Pt::ZERO;
-            s.width = SizeValue::Length(item_w);
-            s.box_sizing = CssBoxSizing::BorderBox;
-            paginator.layout_replaced(&adjusted, item_x, item_w)
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: false,
+                zero_vertical_margins: true,
+                width: Some(item_w),
+                height: None,
+                box_sizing: Some(CssBoxSizing::BorderBox),
+            };
+            paginator.layout_replaced_with_override(replaced, item_x, item_w, Some(ov))
         }
     }
 }
@@ -2210,12 +2283,35 @@ fn resolve_outer_flex_grid_box(
     container_x: Pt,
     container_width: Pt,
 ) -> (Pt, Pt) {
+    resolve_outer_flex_grid_box_with_override(style, container_x, container_width, None)
+}
+
+fn resolve_outer_flex_grid_box_with_override(
+    style: &ComputedStyle,
+    container_x: Pt,
+    container_width: Pt,
+    override_box: Option<BoxOverride>,
+) -> (Pt, Pt) {
+    let zero_h = override_box.is_some_and(|o| o.zero_horizontal_margins);
+    let clear_h_auto = override_box.is_some_and(|o| o.clear_horizontal_auto);
+    let eff_margin_left = if zero_h { Pt::ZERO } else { style.margin.left };
+    let eff_margin_right = if zero_h { Pt::ZERO } else { style.margin.right };
+    let eff_margin_h = eff_margin_left.raw() + eff_margin_right.raw();
+    let eff_margin_left_auto = !clear_h_auto && style.margin_left_auto();
+    let eff_margin_right_auto = !clear_h_auto && style.margin_right_auto();
+    let eff_box_sizing = override_box
+        .and_then(|o| o.box_sizing)
+        .unwrap_or(style.box_sizing);
+
     let bw = style.borders.widths();
     let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
-    let avail_border_box = (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
+    let avail_border_box = (container_width.raw() - eff_margin_h).max(1.0);
 
-    let mut border_box_w = if let Some(spec_w) = style.width.resolve(container_width) {
-        let raw = match style.box_sizing {
+    let mut border_box_w = if let Some(spec_w) = override_box
+        .and_then(|o| o.width)
+        .or_else(|| style.width.resolve(container_width))
+    {
+        let raw = match eff_box_sizing {
             CssBoxSizing::BorderBox => spec_w.raw(),
             CssBoxSizing::ContentBox => spec_w.raw() + h_chrome,
         };
@@ -2225,27 +2321,27 @@ fn resolve_outer_flex_grid_box(
     };
 
     if let Some(max_w) = style.max_width().resolve(container_width) {
-        let cap = match style.box_sizing {
+        let cap = match eff_box_sizing {
             CssBoxSizing::BorderBox => max_w.raw(),
             CssBoxSizing::ContentBox => max_w.raw() + h_chrome,
         };
         border_box_w = border_box_w.min(cap.max(1.0));
     }
     if let Some(min_w) = style.min_width().resolve(container_width) {
-        let floor = match style.box_sizing {
+        let floor = match eff_box_sizing {
             CssBoxSizing::BorderBox => min_w.raw(),
             CssBoxSizing::ContentBox => min_w.raw() + h_chrome,
         };
         border_box_w = border_box_w.max(floor.min(avail_border_box));
     }
 
-    let border_box_x = if style.margin_left_auto() && style.margin_right_auto() {
+    let border_box_x = if eff_margin_left_auto && eff_margin_right_auto {
         Pt(container_x.raw() + ((container_width.raw() - border_box_w).max(0.0)) * 0.5)
-    } else if style.margin_left_auto() {
-        let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
+    } else if eff_margin_left_auto {
+        let right_edge = container_x.raw() + container_width.raw() - eff_margin_right.raw();
         Pt((right_edge - border_box_w).max(container_x.raw()))
     } else {
-        Pt(container_x.raw() + style.margin.left.raw())
+        Pt(container_x.raw() + eff_margin_left.raw())
     };
 
     (Pt(border_box_w), border_box_x)

@@ -12,17 +12,19 @@ use pagedom_css::{BoxSizing, ClearMode, FloatMode, Pt, SizeValue};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
 
 use crate::block::{
-    BlockChild, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
-    resolve_block_target_height, wrap_unpaginated_box,
+    BlockChild, BoxOverride, layout_replaced_unpaginated_with_override,
+    measure_replaced_intrinsic_widths, resolve_block_target_height, wrap_unpaginated_box,
 };
 use crate::inline::TextBrush;
 use crate::media::resolve_replaced_content_size;
 use crate::positioned::{PositionedOutputs, child_style};
 use crate::table::{
-    layout_unpaginated_children, layout_unpaginated_table, measure_block_intrinsic_widths,
-    measure_table_intrinsic_widths, translate_fragments,
+    layout_unpaginated_children, layout_unpaginated_table_with_override,
+    measure_block_intrinsic_widths, measure_table_intrinsic_widths, translate_fragments,
 };
-use crate::taffy_layout::{layout_unpaginated_flex_grid, measure_flex_grid_intrinsic_widths};
+use crate::taffy_layout::{
+    layout_unpaginated_flex_grid_with_override, measure_flex_grid_intrinsic_widths,
+};
 use crate::{Fragment, FragmentKind, Rect};
 
 /// Side to which a CSS float is attached.
@@ -313,18 +315,22 @@ pub(crate) fn layout_float_box(
             (box_h, out)
         }
         BlockChild::Replaced(rep) => {
-            let mut stripped = rep.clone();
             let avail_w = Pt((border_box_w - h_chrome).max(1.0));
             let (cw, ch) = resolve_replaced_content_size(rep, avail_w, None);
-            let s = std::sync::Arc::make_mut(&mut stripped.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(cw);
-            s.height = SizeValue::Length(ch);
-            s.box_sizing = BoxSizing::ContentBox;
-            let (rh, rfrags) = layout_replaced_unpaginated(&stripped, Pt::ZERO, Pt(border_box_w));
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: false,
+                width: Some(cw),
+                height: Some(ch),
+                box_sizing: Some(BoxSizing::ContentBox),
+            };
+            let (rh, rfrags) = layout_replaced_unpaginated_with_override(
+                rep,
+                Pt::ZERO,
+                Pt(border_box_w),
+                Some(ov),
+            );
             if let Some(id) = &rep.id {
                 outputs.anchors.push((id.clone(), Pt::ZERO, Pt::ZERO));
             }
@@ -343,26 +349,40 @@ pub(crate) fn layout_float_box(
             (rh, rfrags)
         }
         BlockChild::Table(table) => {
-            let mut stripped = table.clone();
-            let s = std::sync::Arc::make_mut(&mut stripped.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(Pt(border_box_w));
-            s.box_sizing = BoxSizing::BorderBox;
-            layout_unpaginated_table(&stripped, Pt::ZERO, Pt(border_box_w), font_cx, layout_cx)
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: false,
+                width: Some(Pt(border_box_w)),
+                height: None,
+                box_sizing: Some(BoxSizing::BorderBox),
+            };
+            layout_unpaginated_table_with_override(
+                table,
+                Pt::ZERO,
+                Pt(border_box_w),
+                Some(ov),
+                font_cx,
+                layout_cx,
+            )
         }
         BlockChild::FlexGrid(fg) => {
-            let mut stripped = (**fg).clone();
-            let s = std::sync::Arc::make_mut(&mut stripped.style);
-            s.margin.left = Pt::ZERO;
-            s.margin.right = Pt::ZERO;
-            s.set_margin_left_auto(false);
-            s.set_margin_right_auto(false);
-            s.width = SizeValue::Length(Pt(border_box_w));
-            s.box_sizing = BoxSizing::BorderBox;
-            layout_unpaginated_flex_grid(&stripped, Pt::ZERO, Pt(border_box_w), font_cx, layout_cx)
+            let ov = BoxOverride {
+                zero_horizontal_margins: true,
+                clear_horizontal_auto: true,
+                zero_vertical_margins: false,
+                width: Some(Pt(border_box_w)),
+                height: None,
+                box_sizing: Some(BoxSizing::BorderBox),
+            };
+            layout_unpaginated_flex_grid_with_override(
+                fg,
+                Pt::ZERO,
+                Pt(border_box_w),
+                Some(ov),
+                font_cx,
+                layout_cx,
+            )
         }
         BlockChild::RunningElement { .. } | BlockChild::Inline { .. } => return None,
     };

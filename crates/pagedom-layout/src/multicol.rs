@@ -425,7 +425,44 @@ pub(crate) fn layout_multicol_children(
                 paginator.layout_cx = layout_cx;
 
                 // Place virtual columns onto physical pages in bands of `geom.count`.
+                // Pre-bucket per-virtual-column links, anchors, and bookmarks once (O(cols + items)).
                 let total_cols = result.pages.len();
+                let mut links_by_vp: Vec<Vec<(Rect, String, Option<crate::StructNodeId>)>> =
+                    if result.explicit_links.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut buckets = vec![Vec::new(); total_cols];
+                        for (lp, rect, href, sn) in std::mem::take(&mut result.explicit_links) {
+                            if let Some(bucket) = buckets.get_mut(lp) {
+                                bucket.push((rect, href, sn));
+                            }
+                        }
+                        buckets
+                    };
+                let mut anchors_by_vp: Vec<Vec<crate::NamedAnchor>> = if result.anchors.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut buckets = vec![Vec::new(); total_cols];
+                    for anchor in std::mem::take(&mut result.anchors) {
+                        if let Some(bucket) = buckets.get_mut(anchor.page_index) {
+                            bucket.push(anchor);
+                        }
+                    }
+                    buckets
+                };
+                let mut bookmarks_by_vp: Vec<Vec<crate::BookmarkItem>> =
+                    if result.bookmarks.is_empty() {
+                        Vec::new()
+                    } else {
+                        let mut buckets = vec![Vec::new(); total_cols];
+                        for bm in std::mem::take(&mut result.bookmarks) {
+                            if let Some(bucket) = buckets.get_mut(bm.page_index) {
+                                bucket.push(bm);
+                            }
+                        }
+                        buckets
+                    };
+
                 let mut band_start = 0_usize;
                 while band_start < total_cols {
                     let band_end = (band_start + geom.count).min(total_cols);
@@ -455,25 +492,22 @@ pub(crate) fn layout_multicol_children(
                             }
                         }
 
-                        for (lp, rect, href, sn) in &result.explicit_links {
-                            if *lp == vp_idx {
+                        if let Some(bucket) = links_by_vp.get_mut(vp_idx) {
+                            for (rect, href, sn) in std::mem::take(bucket) {
                                 let moved = Rect {
                                     x: Pt(rect.x.raw() + dx),
                                     y: Pt(rect.y.raw() + dy),
                                     width: rect.width,
                                     height: rect.height,
                                 };
-                                paginator.explicit_links.push((
-                                    target_page_idx,
-                                    moved,
-                                    href.clone(),
-                                    *sn,
-                                ));
+                                paginator
+                                    .explicit_links
+                                    .push((target_page_idx, moved, href, sn));
                             }
                         }
 
-                        for anchor in &result.anchors {
-                            if anchor.page_index == vp_idx {
+                        if let Some(bucket) = anchors_by_vp.get_mut(vp_idx) {
+                            for anchor in std::mem::take(bucket) {
                                 paginator.record_anchor(
                                     &anchor.name,
                                     Pt(anchor.x.raw() + dx),
@@ -482,10 +516,10 @@ pub(crate) fn layout_multicol_children(
                             }
                         }
 
-                        for bm in &result.bookmarks {
-                            if bm.page_index == vp_idx {
+                        if let Some(bucket) = bookmarks_by_vp.get_mut(vp_idx) {
+                            for bm in std::mem::take(bucket) {
                                 paginator.bookmarks.push(crate::BookmarkItem {
-                                    title: bm.title.clone(),
+                                    title: bm.title,
                                     level: bm.level,
                                     page_index: target_page_idx,
                                     x: Pt(bm.x.raw() + dx),

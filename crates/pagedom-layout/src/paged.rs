@@ -5,6 +5,7 @@
 //! - `position: running(name)` + `element(name, first | start | last | first-except)`
 //! - Clickable link extraction & internal `#id` anchor destination resolution.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use pagedom_css::{
@@ -1253,11 +1254,19 @@ pub(crate) fn extract_page_links_and_resolve(
     anchor_map: &HashMap<String, (usize, Pt, Pt)>,
     struct_tree: &StructTree,
 ) {
-    for (page_idx, page) in pages.iter_mut().enumerate() {
+    struct MergedLinkRun<'a> {
+        href: &'a str,
+        struct_node: Option<StructNodeId>,
+        text: Cow<'a, str>,
+        x0: f32,
+        x1: f32,
+    }
+
+    for page in pages.iter_mut() {
         for frag in &page.fragments {
             if let FragmentKind::TextLine { runs, .. } = &frag.kind {
                 // Merge adjacent runs on the same line that share an identical `(href, link_struct_node)`.
-                let mut current: Option<(String, Option<StructNodeId>, String, f32, f32)> = None;
+                let mut current: Option<MergedLinkRun<'_>> = None;
                 for run in runs {
                     if run.visible
                         && let Some(href) = &run.link_href
@@ -1265,88 +1274,87 @@ pub(crate) fn extract_page_links_and_resolve(
                         let rx0 = frag.rect.x.raw() + run.x_offset.raw();
                         let rx1 = rx0 + run.advance.raw();
                         match &mut current {
-                            Some((cur_href, cur_sn, cur_text, _x0, x1))
-                                if cur_href == href && *cur_sn == run.link_struct_node =>
+                            Some(cur)
+                                if cur.href == href.as_str()
+                                    && cur.struct_node == run.link_struct_node =>
                             {
-                                *x1 = x1.max(rx1);
-                                cur_text.push_str(&run.text);
+                                cur.x1 = cur.x1.max(rx1);
+                                cur.text.to_mut().push_str(&run.text);
                             }
                             other => {
-                                if let Some((prev_href, prev_sn, prev_text, px0, px1)) =
-                                    other.take()
-                                {
+                                if let Some(prev) = other.take() {
                                     push_resolved_link(
                                         &mut page.links,
                                         Rect {
-                                            x: Pt(px0),
+                                            x: Pt(prev.x0),
                                             y: frag.rect.y,
-                                            width: Pt((px1 - px0).max(0.0)),
+                                            width: Pt((prev.x1 - prev.x0).max(0.0)),
                                             height: frag.rect.height,
                                         },
-                                        &prev_href,
-                                        prev_sn,
-                                        Some(&prev_text),
+                                        prev.href,
+                                        prev.struct_node,
+                                        Some(&prev.text),
                                         anchor_map,
                                         struct_tree,
                                     );
                                 }
-                                *other = Some((
-                                    href.clone(),
-                                    run.link_struct_node,
-                                    run.text.clone(),
-                                    rx0,
-                                    rx1,
-                                ));
+                                *other = Some(MergedLinkRun {
+                                    href: href.as_str(),
+                                    struct_node: run.link_struct_node,
+                                    text: Cow::Borrowed(run.text.as_str()),
+                                    x0: rx0,
+                                    x1: rx1,
+                                });
                             }
                         }
-                    } else if let Some((prev_href, prev_sn, prev_text, px0, px1)) = current.take() {
+                    } else if let Some(prev) = current.take() {
                         push_resolved_link(
                             &mut page.links,
                             Rect {
-                                x: Pt(px0),
+                                x: Pt(prev.x0),
                                 y: frag.rect.y,
-                                width: Pt((px1 - px0).max(0.0)),
+                                width: Pt((prev.x1 - prev.x0).max(0.0)),
                                 height: frag.rect.height,
                             },
-                            &prev_href,
-                            prev_sn,
-                            Some(&prev_text),
+                            prev.href,
+                            prev.struct_node,
+                            Some(&prev.text),
                             anchor_map,
                             struct_tree,
                         );
                     }
                 }
-                if let Some((prev_href, prev_sn, prev_text, px0, px1)) = current {
+                if let Some(prev) = current {
                     push_resolved_link(
                         &mut page.links,
                         Rect {
-                            x: Pt(px0),
+                            x: Pt(prev.x0),
                             y: frag.rect.y,
-                            width: Pt((px1 - px0).max(0.0)),
+                            width: Pt((prev.x1 - prev.x0).max(0.0)),
                             height: frag.rect.height,
                         },
-                        &prev_href,
-                        prev_sn,
-                        Some(&prev_text),
+                        prev.href,
+                        prev.struct_node,
+                        Some(&prev.text),
                         anchor_map,
                         struct_tree,
                     );
                 }
             }
         }
+    }
 
-        for (p_idx, rect, href, struct_node) in explicit_links {
-            if *p_idx == page_idx {
-                push_resolved_link(
-                    &mut page.links,
-                    *rect,
-                    href,
-                    *struct_node,
-                    None,
-                    anchor_map,
-                    struct_tree,
-                );
-            }
+    for (p_idx, rect, href, struct_node) in explicit_links {
+        if let Some(page) = pages.get_mut(*p_idx) {
+            push_resolved_link(
+                &mut page.links,
+                *rect,
+                href,
+                *struct_node,
+                None,
+                anchor_map,
+                struct_tree,
+            );
         }
     }
 }

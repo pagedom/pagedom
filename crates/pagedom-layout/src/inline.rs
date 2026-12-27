@@ -1,6 +1,7 @@
 //! Inline formatting context (IFC) shaping and line-breaking via `parley` + `fontique`.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -463,6 +464,214 @@ pub(crate) struct FloatWrappedLine {
     pub extra_y_drop: f32,
 }
 
+/// Threshold above which inline link/decoration/shadow deduplication upgrades from linear
+/// scan to a hash index so large inline blocks stay O(1) amortized.
+const INLINE_TABLE_LINEAR_LIMIT: usize = 8;
+
+#[inline]
+fn fnv_mix_u32(mut h: u64, v: u32) -> u64 {
+    for b in v.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+fn hash_decoration_spec(mut h: u64, spec: Option<DecorationSpec>) -> u64 {
+    let Some(s) = spec else {
+        return fnv_mix_u32(h, 0);
+    };
+    h = fnv_mix_u32(h, 1);
+    let style_tag = match s.style {
+        TextDecorationStyle::Solid => 1,
+        TextDecorationStyle::Double => 2,
+        TextDecorationStyle::Dotted => 3,
+        TextDecorationStyle::Dashed => 4,
+        TextDecorationStyle::Wavy => 5,
+    };
+    h = fnv_mix_u32(h, style_tag);
+    h = fnv_mix_u32(
+        h,
+        u32::from_le_bytes([s.color.r, s.color.g, s.color.b, s.color.a]),
+    );
+    match s.thickness {
+        TextDecorationThickness::Auto => fnv_mix_u32(h, 10),
+        TextDecorationThickness::FromFont => fnv_mix_u32(h, 11),
+        TextDecorationThickness::Length(pt) => {
+            fnv_mix_u32(fnv_mix_u32(h, 12), canonical_f32_bits(pt.raw()))
+        }
+        TextDecorationThickness::Percent(pct) => {
+            fnv_mix_u32(fnv_mix_u32(h, 13), canonical_f32_bits(pct))
+        }
+    }
+}
+
+fn hash_active_decorations(d: &ActiveDecorations) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    h = hash_decoration_spec(h, d.underline);
+    h = hash_decoration_spec(h, d.overline);
+    h = hash_decoration_spec(h, d.line_through);
+    match d.underline_offset {
+        TextUnderlineOffset::Auto => fnv_mix_u32(h, 20),
+        TextUnderlineOffset::Length(pt) => {
+            fnv_mix_u32(fnv_mix_u32(h, 21), canonical_f32_bits(pt.raw()))
+        }
+        TextUnderlineOffset::Percent(pct) => {
+            fnv_mix_u32(fnv_mix_u32(h, 22), canonical_f32_bits(pct))
+        }
+    }
+}
+
+fn hash_text_shadows(shadows: &[TextShadow]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    h = fnv_mix_u32(h, u32::try_from(shadows.len()).unwrap_or(u32::MAX));
+    for s in shadows {
+        h = fnv_mix_u32(h, canonical_f32_bits(s.offset_x.raw()));
+        h = fnv_mix_u32(h, canonical_f32_bits(s.offset_y.raw()));
+        h = fnv_mix_u32(h, canonical_f32_bits(s.blur_radius.raw()));
+        if let Some(c) = s.color {
+            h = fnv_mix_u32(h, 1);
+            h = fnv_mix_u32(h, u32::from_le_bytes([c.r, c.g, c.b, c.a]));
+        } else {
+            h = fnv_mix_u32(h, 0);
+        }
+    }
+    h
+}
+
+fn intern_inline_link<'a>(
+    href_opt: Option<&'a str>,
+    table: &mut Vec<String>,
+    first: &mut [&'a str; INLINE_TABLE_LINEAR_LIMIT],
+    index: &mut Option<HashMap<&'a str, u32>>,
+) -> u32 {
+    let Some(s) = href_opt else {
+        return 0;
+    };
+    if table.last().is_some_and(|last| last == s) {
+        return u32::try_from(table.len()).unwrap_or(0);
+    }
+    if let Some(map) = index.as_mut() {
+        if let Some(&id) = map.get(s) {
+            return id;
+        }
+        table.push(s.to_owned());
+        let id = u32::try_from(table.len()).unwrap_or(0);
+        map.insert(s, id);
+        return id;
+    }
+    let prefix = table.len().saturating_sub(1);
+    if let Some(pos) = table[..prefix].iter().position(|h| h == s) {
+        return u32::try_from(pos + 1).unwrap_or(0);
+    }
+    let idx = table.len();
+    table.push(s.to_owned());
+    let id = u32::try_from(table.len()).unwrap_or(0);
+    if idx < INLINE_TABLE_LINEAR_LIMIT {
+        first[idx] = s;
+    } else {
+        let mut map = HashMap::with_capacity(INLINE_TABLE_LINEAR_LIMIT * 2);
+        for (i, &entry) in first.iter().enumerate() {
+            map.insert(entry, u32::try_from(i + 1).unwrap_or(0));
+        }
+        map.insert(s, id);
+        *index = Some(map);
+    }
+    id
+}
+
+fn intern_inline_decorations(
+    decorations: &ActiveDecorations,
+    table: &mut Vec<ActiveDecorations>,
+    index: &mut Option<HashMap<u64, Vec<u32>>>,
+) -> u32 {
+    if decorations.is_empty() {
+        return 0;
+    }
+    if table.last().is_some_and(|last| last == decorations) {
+        return u32::try_from(table.len()).unwrap_or(0);
+    }
+    if let Some(map) = index.as_mut() {
+        let h = hash_active_decorations(decorations);
+        let bucket = map.entry(h).or_default();
+        for &id in bucket.iter() {
+            if table.get((id - 1) as usize) == Some(decorations) {
+                return id;
+            }
+        }
+        table.push(*decorations);
+        let id = u32::try_from(table.len()).unwrap_or(0);
+        bucket.push(id);
+        return id;
+    }
+    let prefix = table.len().saturating_sub(1);
+    if let Some(pos) = table[..prefix].iter().position(|d| d == decorations) {
+        return u32::try_from(pos + 1).unwrap_or(0);
+    }
+    table.push(*decorations);
+    let id = u32::try_from(table.len()).unwrap_or(0);
+    if table.len() > INLINE_TABLE_LINEAR_LIMIT {
+        let mut map: HashMap<u64, Vec<u32>> = HashMap::with_capacity(table.len() * 2);
+        for (i, d) in table.iter().enumerate() {
+            map.entry(hash_active_decorations(d))
+                .or_default()
+                .push(u32::try_from(i + 1).unwrap_or(0));
+        }
+        *index = Some(map);
+    }
+    id
+}
+
+fn intern_inline_shadows(
+    shadows: &[TextShadow],
+    table: &mut Vec<Vec<TextShadow>>,
+    index: &mut Option<HashMap<u64, Vec<u32>>>,
+) -> u32 {
+    if shadows.is_empty() {
+        return 0;
+    }
+    if table.last().is_some_and(|last| last.as_slice() == shadows) {
+        return u32::try_from(table.len()).unwrap_or(0);
+    }
+    if let Some(map) = index.as_mut() {
+        let h = hash_text_shadows(shadows);
+        let bucket = map.entry(h).or_default();
+        for &id in bucket.iter() {
+            if table
+                .get((id - 1) as usize)
+                .is_some_and(|s| s.as_slice() == shadows)
+            {
+                return id;
+            }
+        }
+        table.push(shadows.to_vec());
+        let id = u32::try_from(table.len()).unwrap_or(0);
+        bucket.push(id);
+        return id;
+    }
+    let prefix = table.len().saturating_sub(1);
+    if let Some(pos) = table[..prefix].iter().position(|s| s.as_slice() == shadows) {
+        return u32::try_from(pos + 1).unwrap_or(0);
+    }
+    table.push(shadows.to_vec());
+    let id = u32::try_from(table.len()).unwrap_or(0);
+    if table.len() > INLINE_TABLE_LINEAR_LIMIT {
+        let mut map: HashMap<u64, Vec<u32>> = HashMap::with_capacity(table.len() * 2);
+        for (i, s) in table.iter().enumerate() {
+            map.entry(hash_text_shadows(s))
+                .or_default()
+                .push(u32::try_from(i + 1).unwrap_or(0));
+        }
+        *index = Some(map);
+    }
+    id
+}
+
 impl PreparedInline {
     /// Shapes `items` once into a reusable `parley::Layout`.
     pub(crate) fn prepare(
@@ -476,8 +685,8 @@ impl PreparedInline {
 
     /// Shapes `items` once into a reusable `parley::Layout`, optionally applying `block_style.text_indent`.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn prepare_with_indent(
-        items: &[InlineItem],
+    pub(crate) fn prepare_with_indent<'a>(
+        items: &'a [InlineItem],
         block_style: &ComputedStyle,
         apply_text_indent: bool,
         font_cx: &mut ParleyFontContext,
@@ -688,40 +897,25 @@ impl PreparedInline {
             let mut raw_text_for_shy = has_shy_items.then(String::new);
             let mut any_preserved = false;
 
-            let mut push_link = |href_opt: &Option<String>| -> u32 {
-                if let Some(href) = href_opt {
-                    if let Some(pos) = link_table.iter().position(|h| h == href) {
-                        u32::try_from(pos + 1).unwrap_or(0)
-                    } else {
-                        link_table.push(href.clone());
-                        u32::try_from(link_table.len()).unwrap_or(0)
-                    }
-                } else {
-                    0
-                }
+            let mut link_first: [&'a str; INLINE_TABLE_LINEAR_LIMIT] =
+                [""; INLINE_TABLE_LINEAR_LIMIT];
+            let mut link_index: Option<HashMap<&'a str, u32>> = None;
+            let mut dec_index: Option<HashMap<u64, Vec<u32>>> = None;
+            let mut shadows_index: Option<HashMap<u64, Vec<u32>>> = None;
+
+            let mut push_link = |href_opt: &'a Option<String>| -> u32 {
+                intern_inline_link(
+                    href_opt.as_deref(),
+                    &mut link_table,
+                    &mut link_first,
+                    &mut link_index,
+                )
             };
             let mut push_dec = |decorations: &ActiveDecorations| -> u32 {
-                if decorations.is_empty() {
-                    0
-                } else if let Some(pos) = decorations_table.iter().position(|d| d == decorations) {
-                    u32::try_from(pos + 1).unwrap_or(0)
-                } else {
-                    decorations_table.push(*decorations);
-                    u32::try_from(decorations_table.len()).unwrap_or(0)
-                }
+                intern_inline_decorations(decorations, &mut decorations_table, &mut dec_index)
             };
             let mut push_shadows = |shadows: &[TextShadow]| -> u32 {
-                if shadows.is_empty() {
-                    0
-                } else if let Some(pos) = text_shadows_table
-                    .iter()
-                    .position(|s| s.as_slice() == shadows)
-                {
-                    u32::try_from(pos + 1).unwrap_or(0)
-                } else {
-                    text_shadows_table.push(shadows.to_vec());
-                    u32::try_from(text_shadows_table.len()).unwrap_or(0)
-                }
+                intern_inline_shadows(shadows, &mut text_shadows_table, &mut shadows_index)
             };
 
             for item in items {
@@ -3981,5 +4175,101 @@ mod tests {
             cmyk.a
         );
         assert_eq!(run.color.a, 128);
+    }
+
+    #[test]
+    fn inline_table_interning_preserves_exact_ids_past_hash_threshold() {
+        let links: Vec<Option<String>> = (0..24).map(|i| Some(format!("https://ex/{i}"))).collect();
+        let mut link_table = Vec::new();
+        let mut link_first = [""; INLINE_TABLE_LINEAR_LIMIT];
+        let mut link_index = None;
+        for (i, href) in links.iter().enumerate() {
+            let id = intern_inline_link(
+                href.as_deref(),
+                &mut link_table,
+                &mut link_first,
+                &mut link_index,
+            );
+            assert_eq!(id, u32::try_from(i + 1).unwrap());
+            // Consecutive hit fast path.
+            assert_eq!(
+                intern_inline_link(
+                    href.as_deref(),
+                    &mut link_table,
+                    &mut link_first,
+                    &mut link_index,
+                ),
+                id
+            );
+        }
+        assert!(link_index.is_some());
+        for (i, href) in links.iter().enumerate() {
+            assert_eq!(
+                intern_inline_link(
+                    href.as_deref(),
+                    &mut link_table,
+                    &mut link_first,
+                    &mut link_index,
+                ),
+                u32::try_from(i + 1).unwrap()
+            );
+        }
+        assert_eq!(link_table.len(), 24);
+
+        let decs: Vec<ActiveDecorations> = (0..16_u8)
+            .map(|i| ActiveDecorations {
+                underline: Some(DecorationSpec {
+                    style: TextDecorationStyle::Solid,
+                    color: Color::rgba(i, 0, 0, 255),
+                    thickness: TextDecorationThickness::Length(Pt(f32::from(i))),
+                }),
+                overline: None,
+                line_through: None,
+                underline_offset: TextUnderlineOffset::Auto,
+            })
+            .collect();
+        let mut dec_table = Vec::new();
+        let mut dec_index = None;
+        for (i, d) in decs.iter().enumerate() {
+            assert_eq!(
+                intern_inline_decorations(d, &mut dec_table, &mut dec_index),
+                u32::try_from(i + 1).unwrap()
+            );
+        }
+        assert!(dec_index.is_some());
+        for (i, d) in decs.iter().enumerate() {
+            assert_eq!(
+                intern_inline_decorations(d, &mut dec_table, &mut dec_index),
+                u32::try_from(i + 1).unwrap()
+            );
+        }
+        assert_eq!(dec_table.len(), 16);
+
+        let shadows: Vec<Vec<TextShadow>> = (0..16_u8)
+            .map(|i| {
+                vec![TextShadow {
+                    offset_x: Pt(f32::from(i)),
+                    offset_y: Pt(1.0),
+                    blur_radius: Pt(0.0),
+                    color: Some(Color::rgba(0, i, 0, 255)),
+                }]
+            })
+            .collect();
+        let mut shadow_table = Vec::new();
+        let mut shadow_index = None;
+        for (i, s) in shadows.iter().enumerate() {
+            assert_eq!(
+                intern_inline_shadows(s, &mut shadow_table, &mut shadow_index),
+                u32::try_from(i + 1).unwrap()
+            );
+        }
+        assert!(shadow_index.is_some());
+        for (i, s) in shadows.iter().enumerate() {
+            assert_eq!(
+                intern_inline_shadows(s, &mut shadow_table, &mut shadow_index),
+                u32::try_from(i + 1).unwrap()
+            );
+        }
+        assert_eq!(shadow_table.len(), 16);
     }
 }

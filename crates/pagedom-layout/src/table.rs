@@ -22,9 +22,9 @@ use rayon::prelude::*;
 
 use crate::accessibility::{DomTagMap, mark_fragments_as_artifact};
 use crate::block::{
-    BlockChild, BlockNode, Paginator, Stopwatch, build_block_element, collapse_margins,
-    has_visible_box, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
-    resolve_block_target_height, wrap_unpaginated_box,
+    BlockChild, BlockNode, BoxOverride, Paginator, Stopwatch, build_block_element,
+    collapse_margins, has_visible_box, layout_replaced_unpaginated,
+    measure_replaced_intrinsic_widths, resolve_block_target_height, wrap_unpaginated_box,
 };
 use crate::inline::{PreparedInline, TextBrush, shape_inline_items};
 use crate::media::resolve_background_layers;
@@ -1245,16 +1245,33 @@ fn distribute_deficit(targets: &mut [f32], weights: &[f32], deficit: f32) {
 }
 
 /// Resolves table width, horizontal alignment (`margin: auto`), and all column widths.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn resolve_table_horizontal_geometry(
     table: &TableNode,
     container_x: Pt,
     container_width: Pt,
+    override_box: Option<BoxOverride>,
     cache: &mut PreparedTableCache,
     font_cx: &mut ParleyFontContext,
     worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> TableHorizontalGeometry {
+    let zero_h = override_box.is_some_and(|o| o.zero_horizontal_margins);
+    let clear_h_auto = override_box.is_some_and(|o| o.clear_horizontal_auto);
+    let eff_margin_left = if zero_h {
+        Pt::ZERO
+    } else {
+        table.style.margin.left
+    };
+    let eff_margin_right = if zero_h {
+        Pt::ZERO
+    } else {
+        table.style.margin.right
+    };
+    let eff_margin_h = eff_margin_left.raw() + eff_margin_right.raw();
+    let eff_margin_left_auto = !clear_h_auto && table.style.margin_left_auto();
+    let eff_margin_right_auto = !clear_h_auto && table.style.margin_right_auto();
+
     let n = table.num_cols;
     let is_collapse = table.style.border_collapse == BorderCollapse::Collapse;
     let (spacing_h, spacing_v) = if is_collapse {
@@ -1280,8 +1297,11 @@ fn resolve_table_horizontal_geometry(
             + spacing_h * ((n + 1) as f32)
     };
 
-    let avail_border_box = (container_width.raw() - table.style.margin.horizontal().raw()).max(1.0);
-    let explicit_table_w = table.style.width.resolve(container_width).map(Pt::raw);
+    let avail_border_box = (container_width.raw() - eff_margin_h).max(1.0);
+    let explicit_table_w = override_box
+        .and_then(|o| o.width)
+        .or_else(|| table.style.width.resolve(container_width))
+        .map(Pt::raw);
 
     let (col_widths, resolved_table_w) =
         if table.style.table_layout == TableLayout::Fixed && explicit_table_w.is_some() {
@@ -1308,14 +1328,14 @@ fn resolve_table_horizontal_geometry(
         };
 
     // Horizontal alignment honoring `margin-left: auto` / `margin-right: auto`.
-    let table_x = if table.style.margin_left_auto() && table.style.margin_right_auto() {
+    let table_x = if eff_margin_left_auto && eff_margin_right_auto {
         let slack = (container_width.raw() - resolved_table_w).max(0.0);
         Pt(container_x.raw() + slack * 0.5)
-    } else if table.style.margin_left_auto() {
-        let right_edge = container_x.raw() + container_width.raw() - table.style.margin.right.raw();
+    } else if eff_margin_left_auto {
+        let right_edge = container_x.raw() + container_width.raw() - eff_margin_right.raw();
         Pt((right_edge - resolved_table_w).max(container_x.raw()))
     } else {
-        Pt(container_x.raw() + table.style.margin.left.raw())
+        Pt(container_x.raw() + eff_margin_left.raw())
     };
 
     // Compute per-column starting X coordinates (left-to-right in LTR, right-to-left in RTL).
@@ -1817,9 +1837,19 @@ fn layout_single_cell(
 }
 
 /// Unpaginated block/inline/nested-table flow relative to `(origin_x, 0.0)`.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn layout_unpaginated_children(
     children: &[BlockChild],
+    origin_x: Pt,
+    width: Pt,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, Vec<Fragment>) {
+    layout_unpaginated_children_iter(children.iter(), origin_x, width, font_cx, layout_cx)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_unpaginated_children_iter<'a>(
+    children: impl IntoIterator<Item = &'a BlockChild>,
     origin_x: Pt,
     width: Pt,
     font_cx: &mut ParleyFontContext,
@@ -2078,6 +2108,24 @@ pub(crate) fn layout_unpaginated_table(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, Vec<Fragment>) {
+    layout_unpaginated_table_with_override(
+        table,
+        container_x,
+        container_width,
+        None,
+        font_cx,
+        layout_cx,
+    )
+}
+
+pub(crate) fn layout_unpaginated_table_with_override(
+    table: &TableNode,
+    container_x: Pt,
+    container_width: Pt,
+    override_box: Option<BoxOverride>,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, Vec<Fragment>) {
     if table.num_cols == 0 {
         return (0.0, Vec::new());
     }
@@ -2087,12 +2135,13 @@ pub(crate) fn layout_unpaginated_table(
         table,
         container_x,
         container_width,
+        override_box,
         &mut cache,
         font_cx,
         None,
         layout_cx,
     );
-    let laid = layout_all_sections(
+    let mut laid = layout_all_sections(
         table,
         &geom,
         is_collapse,
@@ -2123,7 +2172,16 @@ pub(crate) fn layout_unpaginated_table(
         y += h;
     }
 
-    let slice_h = emit_table_slice(table, &laid, &geom, &slice_rows, y, true, true, &mut out);
+    let slice_h = emit_table_slice(
+        table,
+        &mut laid,
+        &geom,
+        &slice_rows,
+        y,
+        true,
+        true,
+        &mut out,
+    );
     y += slice_h;
 
     for cap in &table.bottom_captions {
@@ -2542,6 +2600,14 @@ impl AllLaidOutSections {
             SectionKind::Footer => &self.footer[idx],
         }
     }
+
+    fn get_mut(&mut self, kind: SectionKind, idx: usize) -> &mut LaidOutSection {
+        match kind {
+            SectionKind::Header => &mut self.header[idx],
+            SectionKind::Body => &mut self.body[idx],
+            SectionKind::Footer => &mut self.footer[idx],
+        }
+    }
 }
 
 fn get_section(table: &TableNode, kind: SectionKind, idx: usize) -> &TableSection {
@@ -2686,7 +2752,7 @@ fn cell_is_visually_empty(cell: &TableCell) -> bool {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit_table_slice(
     table: &TableNode,
-    laid: &AllLaidOutSections,
+    laid: &mut AllLaidOutSections,
     geom: &TableHorizontalGeometry,
     slice_rows: &[SliceRowRef],
     slice_top_y: f32,
@@ -2900,13 +2966,13 @@ fn emit_table_slice(
     }
 
     // Layer 4: Cell backgrounds (+ cell borders in separate mode) and cell content.
-    // Track which `(kind, section_idx, cell_idx)` cells we already emitted in this slice
-    // so `rowspan > 1` cells are emitted once spanning their visible slice rows!
-    let mut emitted_cells: Vec<(SectionKind, usize, usize)> = Vec::new();
-
+    // Because rows from any `(kind, section_idx)` appear contiguously in `slice_rows`, a
+    // `rowspan > 1` cell has already been emitted iff the immediately preceding slice row
+    // in the same section occupies column `c` with the same `cell_idx` (O(1), zero allocs).
     for (sr, rref) in slice_rows.iter().enumerate() {
         let sec = get_section(table, rref.kind, rref.section_idx);
-        let laid_sec = laid.get(rref.kind, rref.section_idx);
+        let laid_sec = laid.get_mut(rref.kind, rref.section_idx);
+        let can_move_fragments = rref.kind == SectionKind::Body || is_last_slice;
 
         for c in 0..c_count {
             let Some(cell_idx) = sec.grid[rref.row_idx][c] else {
@@ -2916,11 +2982,15 @@ fn emit_table_slice(
             if cell.col != c {
                 continue;
             }
-            let ident = (rref.kind, rref.section_idx, cell_idx);
-            if emitted_cells.contains(&ident) {
-                continue;
+            if sr > 0 {
+                let prev_ref = slice_rows[sr - 1];
+                if prev_ref.kind == rref.kind
+                    && prev_ref.section_idx == rref.section_idx
+                    && sec.grid[prev_ref.row_idx][c] == Some(cell_idx)
+                {
+                    continue;
+                }
             }
-            emitted_cells.push(ident);
 
             // Count how many consecutive slice rows this cell occupies starting at `sr`.
             let mut visible_span = 1_usize;
@@ -3003,7 +3073,7 @@ fn emit_table_slice(
                 )
             };
 
-            let laid_cell = &laid_sec.cells[cell_idx];
+            let laid_cell = &mut laid_sec.cells[cell_idx];
             let avail_inner_h = (cell_h - inset_top - inset_bottom).max(0.0);
             let extra_y = (avail_inner_h - laid_cell.content_height).max(0.0);
             let v_offset = match cell.style.vertical_align {
@@ -3023,14 +3093,25 @@ fn emit_table_slice(
 
             let content_x = cell_x + inset_left;
             let content_y = cell_y + inset_top + v_offset;
-            for frag in &laid_cell.fragments {
-                let mut placed = frag.clone();
-                placed.rect.x = Pt(placed.rect.x.raw() + content_x);
-                placed.rect.y = Pt(placed.rect.y.raw() + content_y);
-                if let Some(art_kind) = repeated_artifact {
-                    mark_fragments_as_artifact(std::slice::from_mut(&mut placed), art_kind);
+            if can_move_fragments {
+                for mut placed in std::mem::take(&mut laid_cell.fragments) {
+                    placed.rect.x = Pt(placed.rect.x.raw() + content_x);
+                    placed.rect.y = Pt(placed.rect.y.raw() + content_y);
+                    if let Some(art_kind) = repeated_artifact {
+                        mark_fragments_as_artifact(std::slice::from_mut(&mut placed), art_kind);
+                    }
+                    out_fragments.push(placed);
                 }
-                out_fragments.push(placed);
+            } else {
+                for frag in &laid_cell.fragments {
+                    let mut placed = frag.clone();
+                    placed.rect.x = Pt(placed.rect.x.raw() + content_x);
+                    placed.rect.y = Pt(placed.rect.y.raw() + content_y);
+                    if let Some(art_kind) = repeated_artifact {
+                        mark_fragments_as_artifact(std::slice::from_mut(&mut placed), art_kind);
+                    }
+                    out_fragments.push(placed);
+                }
             }
         }
     }
@@ -3187,13 +3268,34 @@ struct BodyCluster {
 }
 
 /// Lays out and paginates a [`TableNode`] directly into the active [`Paginator`].
-#[allow(clippy::too_many_lines)]
 pub(crate) fn layout_table_paginated(
+    paginator: &mut Paginator<'_>,
+    table: &TableNode,
+    container_x: Pt,
+    container_width: Pt,
+) -> Result<(), LayoutError> {
+    layout_table_paginated_with_override(paginator, table, container_x, container_width, None)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_table_paginated_with_override(
     paginator: &mut Paginator<'_>,
     table: &TableNode,
     mut container_x: Pt,
     mut container_width: Pt,
+    override_box: Option<BoxOverride>,
 ) -> Result<(), LayoutError> {
+    let zero_v = override_box.is_some_and(|o| o.zero_vertical_margins);
+    let eff_margin_top = if zero_v {
+        Pt::ZERO
+    } else {
+        table.style.margin.top
+    };
+    let eff_margin_bottom = if zero_v {
+        Pt::ZERO
+    } else {
+        table.style.margin.bottom
+    };
     let initial_ox = paginator.current_page().style.margin.left;
     let initial_cw = paginator.current_page().style.content_width();
     let matches_page_box = (container_x.raw() - initial_ox.raw()).abs() < 0.05
@@ -3236,6 +3338,7 @@ pub(crate) fn layout_table_paginated(
         table,
         container_x,
         container_width,
+        override_box,
         &mut cache,
         paginator.font_cx,
         Some(&worker_sync),
@@ -3244,7 +3347,7 @@ pub(crate) fn layout_table_paginated(
     paginator.timings.table_sizing_us += t_sizing.elapsed_us();
 
     let t_cells = Stopwatch::start();
-    let laid = layout_all_sections(
+    let mut laid = layout_all_sections(
         table,
         &geom,
         is_collapse,
@@ -3316,7 +3419,7 @@ pub(crate) fn layout_table_paginated(
 
     // Check `break-inside: avoid` or minimum starting height (never orphan `<thead>` alone).
     if paginator.page_has_content {
-        let margin_gap = paginator.peek_collapsed_margin(table.style.margin.top);
+        let margin_gap = paginator.peek_collapsed_margin(eff_margin_top);
         let remaining = paginator.remaining_height();
         let full_body_h = section_group_height(&laid.body, geom.spacing_v);
         let full_h = table_top_chrome + header_h + full_body_h + footer_h + table_bottom_chrome;
@@ -3336,7 +3439,7 @@ pub(crate) fn layout_table_paginated(
         }
     }
 
-    paginator.apply_collapsed_margin(table.style.margin.top);
+    paginator.apply_collapsed_margin(eff_margin_top);
 
     // Emit top captions once before the table grid.
     for cap in &table.top_captions {
@@ -3351,18 +3454,16 @@ pub(crate) fn layout_table_paginated(
         if !slice_rows.is_empty() {
             let (_, origin_y) = paginator.content_origin();
             let slice_top_y = origin_y.raw() + paginator.cursor_y.raw();
-            let mut frags = Vec::new();
             let h = emit_table_slice(
                 table,
-                &laid,
+                &mut laid,
                 &geom,
                 &slice_rows,
                 slice_top_y,
                 true,
                 true,
-                &mut frags,
+                &mut paginator.current_page_mut().fragments,
             );
-            paginator.current_page_mut().fragments.extend(frags);
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + h);
             paginator.page_has_content = true;
         }
@@ -3465,19 +3566,16 @@ pub(crate) fn layout_table_paginated(
 
             let (_, origin_y) = paginator.content_origin();
             let slice_top_y = origin_y.raw() + paginator.cursor_y.raw();
-            let mut frags = Vec::new();
             let slice_h = emit_table_slice(
                 table,
-                &laid,
+                &mut laid,
                 &geom,
                 &slice_rows,
                 slice_top_y,
                 is_first_slice,
                 is_last_slice,
-                &mut frags,
+                &mut paginator.current_page_mut().fragments,
             );
-
-            paginator.current_page_mut().fragments.extend(frags);
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + slice_h);
             paginator.page_has_content = true;
 
@@ -3496,19 +3594,13 @@ pub(crate) fn layout_table_paginated(
     }
 
     paginator.pending_margin_bottom =
-        collapse_margins(paginator.pending_margin_bottom, table.style.margin.bottom);
+        collapse_margins(paginator.pending_margin_bottom, eff_margin_bottom);
     if table.style.break_after == BreakRule::Always && paginator.page_has_content {
         paginator.new_page()?;
     }
-    // Release laid-out body cell fragments in parallel on large tables.
-    #[cfg(feature = "parallel")]
-    laid.body.into_par_iter().for_each(|sec| {
-        if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD {
-            sec.cells.into_par_iter().for_each(drop);
-        }
-    });
-    #[cfg(not(feature = "parallel"))]
-    drop(laid.body);
+    // Single-use body cell fragments were moved out via `std::mem::take` during slice emission,
+    // so `laid.body` no longer holds heap fragment buffers to tear down.
+    drop(laid);
     paginator.timings.table_emit_us += t_emit.elapsed_us();
 
     Ok(())
@@ -3530,6 +3622,7 @@ pub(crate) fn measure_table_height(
         table,
         Pt::ZERO,
         container_width,
+        None,
         &mut cache,
         font_cx,
         None,
