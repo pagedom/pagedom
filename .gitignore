@@ -6,6 +6,9 @@ Cargo.lock
 .pytest_cache/
 benchmarks/out/
 benchmarks/corpus/02_financial_report.html
+benchmarks/stress/*.html
+benchmarks/stress/*.png
+benchmarks/stress/*.ttf
 benchmarks/.venv/
 .venv/
 crates/pagedom-wasm/pkg/

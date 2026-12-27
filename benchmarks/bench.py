@@ -14,9 +14,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -27,6 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "benchmarks" / "corpus"
+STRESS_DIR = ROOT / "benchmarks" / "stress"
 TEMPLATES_DIR = ROOT / "templates"
 OUT_DIR = ROOT / "benchmarks" / "out"
 DIFF_DIR = OUT_DIR / "diff"
@@ -40,6 +43,11 @@ def ensure_generated_fixtures(suite: str = "corpus") -> list[Path]:
             gen_script = CORPUS_DIR / "02_financial_report_gen.py"
             subprocess.run([sys.executable, str(gen_script)], check=True)
         fixtures.extend(sorted(CORPUS_DIR.glob("*.html")))
+    if suite in ("stress", "all"):
+        gen_script = STRESS_DIR / "generate.py"
+        if gen_script.is_file():
+            subprocess.run([sys.executable, str(gen_script)], check=True, capture_output=True)
+        fixtures.extend(sorted(STRESS_DIR.glob("*.html")))
     if suite in ("templates", "all") and TEMPLATES_DIR.is_dir():
         fixtures.extend(sorted(TEMPLATES_DIR.glob("*.html")))
     return fixtures
@@ -153,6 +161,100 @@ def bench_pagedom(
 
     median_ms = sorted(timings)[len(timings) // 2]
     return median_ms, out_pdf.stat().st_size, first_sha or "", deterministic
+
+
+def _run_with_peak_rss(cmd: list[str]) -> tuple[str, str, float]:
+    """Run subprocess and return (stdout, stderr, peak_rss_mib)."""
+    if sys.platform == "win32":
+        class _Pmc(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("PageFaultCount", ctypes.c_ulong),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out, err = proc.communicate()
+        peak_mib = 0.0
+        pmc = _Pmc()
+        pmc.cb = ctypes.sizeof(_Pmc)
+        if ctypes.windll.psapi.GetProcessMemoryInfo(int(proc._handle), ctypes.byref(pmc), pmc.cb):
+            peak_mib = pmc.PeakWorkingSetSize / (1024.0 * 1024.0)
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
+        return out, err, peak_mib
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    assert proc.stdout is not None and proc.stderr is not None
+    out = proc.stdout.read()
+    err = proc.stderr.read()
+    _, status, rusage = os.wait4(proc.pid, 0)
+    exit_code = os.waitstatus_to_exitcode(status)
+    # macOS ru_maxrss is in bytes; Linux ru_maxrss is in KiB.
+    div = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+    peak_mib = rusage.ru_maxrss / div
+    if exit_code != 0:
+        raise subprocess.CalledProcessError(exit_code, cmd, output=out, stderr=err)
+    return out, err, peak_mib
+
+
+def profile_pagedom(
+    html_path: Path,
+    out_pdf: Path,
+    runs: int,
+    pagedom_bin: Path,
+    pdf_ua: bool = False,
+) -> dict:
+    """Run `pagedom --profile --runs N` and parse per-stage timings plus peak RSS."""
+    cmd = [
+        str(pagedom_bin),
+        str(html_path),
+        "-o",
+        str(out_pdf),
+        "--profile",
+        "--runs",
+        str(max(runs, 1)),
+    ]
+    if pdf_ua:
+        cmd.append("--pdf-ua")
+
+    _, stderr, peak_mib = _run_with_peak_rss(cmd)
+
+    def _find_float(pattern: str) -> float:
+        m = re.search(pattern, stderr)
+        return float(m.group(1)) if m else 0.0
+
+    def _find_int(pattern: str) -> int:
+        m = re.search(pattern, stderr)
+        return int(m.group(1)) if m else 0
+
+    warm_median = _find_float(r"warm median \(\d+ runs\):\s*([0-9.]+)\s*ms")
+    if warm_median == 0.0:
+        warm_median = _find_float(r"Pagedom Profile:\s*([0-9.]+)\s*ms total")
+
+    return {
+        "document": html_path.name,
+        "runs": max(runs, 1),
+        "warm_median_ms": round(warm_median, 2),
+        "dom_ms": round(_find_float(r"1\. DOM parse \(html5ever\)\s+([0-9.]+)"), 2),
+        "css_parse_ms": round(_find_float(r"2\. CSS parse\s+([0-9.]+)"), 2),
+        "css_cascade_ms": round(_find_float(r"3\. CSS cascade\s+([0-9.]+)"), 2),
+        "layout_ms": round(_find_float(r"4\. Layout \(total\)\s+([0-9.]+)"), 2),
+        "paint_ms": round(_find_float(r"5\. Paint display lists\s+([0-9.]+)"), 2),
+        "pdf_ms": round(_find_float(r"6\. PDF emit \(krilla\)\s+([0-9.]+)"), 2),
+        "peak_rss_mib": round(peak_mib, 2),
+        "dom_nodes": _find_int(r"\|\s*(\d+)\s*DOM nodes"),
+        "pages": _find_int(r"\|\s*(\d+)\s*page\(s\)"),
+        "bytes": out_pdf.stat().st_size,
+        "sha256": sha256_file(out_pdf),
+    }
 
 
 def find_chromium_bin() -> Path | None:
@@ -457,11 +559,16 @@ def main() -> int:
     )
     parser.add_argument(
         "--suite",
-        choices=["corpus", "templates", "all"],
+        choices=["corpus", "stress", "templates", "all"],
         default="corpus",
-        help="Document set to benchmark: benchmarks/corpus (default), templates/, or both",
+        help="Document set to benchmark: benchmarks/corpus (default), benchmarks/stress, templates/, or all",
     )
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Run `pagedom --profile --runs N` to collect stage timings (dom/css/layout/paint/pdf) and peak RSS",
+    )
     parser.add_argument("--pdf-ua", action="store_true", help="Render Pagedom PDFs with ISO 14289-1 PDF/UA-1 tagging")
     parser.add_argument(
         "--check-determinism",
@@ -526,6 +633,7 @@ def main() -> int:
         "pdf_ua": args.pdf_ua,
         "runs": args.runs,
         "benchmarks": [],
+        "profiles": [],
         "visual_diff": [],
         "golden": [],
         "determinism_ok": True,
@@ -600,6 +708,23 @@ def main() -> int:
                 report["determinism_ok"] = False
                 exit_code = 1
                 print(f"ERROR: {fixture.name} (PyO3) failed checks (deterministic={det}, errors={errs})", file=sys.stderr)
+
+    if args.profile and run_pagedom:
+        print(f"\n### Stage Profile & Peak RSS (`pagedom --profile --runs {args.runs}`)")
+        print(
+            "| Document | Warm Med (ms) | DOM (ms) | CSS Parse | CSS Cascade | Layout | Paint | PDF | Peak RSS (MiB) | Nodes | Pages |"
+        )
+        print("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for fixture in fixtures:
+            pdf = OUT_DIR / f"{fixture.stem}.pagedom.pdf"
+            prof = profile_pagedom(fixture, pdf, args.runs, args.pagedom_bin, pdf_ua=args.pdf_ua)
+            report["profiles"].append(prof)
+            print(
+                f"| {prof['document']} | {prof['warm_median_ms']:.2f} | {prof['dom_ms']:.2f} | "
+                f"{prof['css_parse_ms']:.2f} | {prof['css_cascade_ms']:.2f} | {prof['layout_ms']:.2f} | "
+                f"{prof['paint_ms']:.2f} | {prof['pdf_ms']:.2f} | {prof['peak_rss_mib']:.1f} | "
+                f"{prof['dom_nodes']:,} | {prof['pages']} |"
+            )
 
     if args.rasterize:
         rasterize_pagedom_previews(fixtures, dpi=args.dpi, max_pages=min(args.max_pages, 2))

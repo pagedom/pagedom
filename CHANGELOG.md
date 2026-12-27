@@ -5,6 +5,14 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Performance Baseline & Targeted Stress Benchmark Suite (`docs/perf-plan.md` Step P0):**
+  - Added deterministic stress-fixture generator (`benchmarks/stress/generate.py`) producing 4 targeted HTML/CSS/SVG/`@font-face` stress fixtures (utility-CSS heavy with `@property`, 600×10 paginated table with repeating headers/links, 20-page repeated-image & tiled-background report, and 20-SVG custom `@font-face` report).
+  - Extended `benchmarks/bench.py` with `--suite stress` and `--profile` stage-timing (`dom`, `css_parse`, `css_cascade`, `layout`, `paint`, `pdf`) + cross-platform child Peak RSS capture.
+  - Added P6 micro-benchmarks `crates/pagedom/examples/perf_overlay.rs` (50-page `Document::overlay` watermark) and `crates/pagedom-wasm/examples/perf_wasm.rs` (50 repeated `CoreWasmEngine` renders with 5 MiB registered resources), and recorded full `v0.8.0` baselines in `docs/perf-plan.md`.
+
 ## [0.8.0] - 2026-12-27
 
 ### Added

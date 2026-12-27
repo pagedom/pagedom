@@ -19,7 +19,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 
 ## Progress Tracker
 
-- [ ] **Step P0:** Capture baseline numbers & add targeted performance stress fixtures
+- [x] **Step P0:** Capture baseline numbers & add targeted performance stress fixtures
 - [ ] **Step P1:** CSS cascade indexing (`by_id`/`by_class`), `@property` fast path & `OwnedOrRef` boxing
 - [ ] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → ~250B) & `Arc<ComputedStyle>` sharing into layout
 - [ ] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
@@ -32,17 +32,56 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 ## Step P0: Baseline Capture & Targeted Stress Fixtures
 **Goal:** Establish repeatable before/after numbers for the exact bottlenecks targeted in Steps P1–P6 so every optimization is proven by data.
 
-- **Files:** `benchmarks/bench.py`, `benchmarks/corpus/`
+- **Files:** `benchmarks/bench.py`, `benchmarks/stress/generate.py`, `crates/pagedom/examples/perf_overlay.rs`, `crates/pagedom-wasm/examples/perf_wasm.rs`
 - **Tasks:**
-  - [ ] Run `python benchmarks/bench.py --engine pagedom --check-determinism` and `pagedom-cli --profile --runs 10` on the existing corpus and record median stage timings (`dom`, `css`, `layout`, `paint`, `pdf`) and peak RSS.
-  - [ ] Add (or script-generate) 5 targeted micro-benchmarks covering the worst-case patterns found in the review:
-    1. **Utility-CSS heavy** (1,500+ `.class` rules, 2,000+ DOM nodes, `@property` active) → measures **P1 & P2**.
-    2. **Large paginated table** (500+ rows × 10 cols, repeating `<thead>`, cell links) → measures **P2 & P3**.
-    3. **Repeated-image & tiled-background report** (20 pages, shared header logo + tiled CSS `background-image`) → measures **P4 & P5**.
-    4. **Inline-SVG + custom `@font-face` report** (20 inline SVGs + registered custom fonts) → measures **P4 & P5**.
-    5. **Repeated WASM / `Document::overlay` workload** (50 renders reusing `CoreWasmEngine` with 5 MB registered resources, plus 50-page watermark overlay) → measures **P6**.
+  - [x] Run `python benchmarks/bench.py --engine pagedom --check-determinism` and `pagedom-cli --profile --runs 10` on the existing corpus and record median stage timings (`dom`, `css`, `layout`, `paint`, `pdf`) and peak RSS.
+  - [x] Add (or script-generate) 5 targeted micro-benchmarks covering the worst-case patterns found in the review:
+    1. **Utility-CSS heavy** (`benchmarks/stress/01_utility_css.html` — 1,700+ `.class` rules, 4,179 DOM nodes, `@property` active) → measures **P1 & P2**.
+    2. **Large paginated table** (`benchmarks/stress/02_large_table.html` — 600 rows × 10 cols, repeating `<thead>`/`<tfoot>`, cell links) → measures **P2 & P3**.
+    3. **Repeated-image & tiled-background report** (`benchmarks/stress/03_repeated_images_tiled.html` — 20 pages, shared header logo + tiled CSS `background-image`) → measures **P4 & P5**.
+    4. **Inline-SVG + custom `@font-face` report** (`benchmarks/stress/04_svg_fontface_report.html` — 20 inline SVGs + registered custom `@font-face` aliases) → measures **P4 & P5**.
+    5. **Repeated WASM / `Document::overlay` workload** (`crates/pagedom-wasm/examples/perf_wasm.rs` — 50 renders reusing `CoreWasmEngine` with 5 MiB registered resources; `crates/pagedom/examples/perf_overlay.rs` — 50-page watermark overlay) → measures **P6**.
 - **Acceptance Criteria:**
   - Baseline table recorded so every subsequent step logs concrete `before -> after` deltas.
+
+### Step P0 Baseline (`v0.8.0`, Windows `x86_64`, `--release`)
+
+Reproduce:
+```powershell
+python benchmarks/bench.py --engine pagedom --suite corpus --runs 10 --check-determinism --profile
+python benchmarks/bench.py --engine pagedom --suite stress --runs 10 --check-determinism --profile
+python benchmarks/bench.py --engine pagedom --suite all --runs 2 --check-determinism --pdf-ua
+cargo run --release -p pagedom --example perf_overlay
+cargo run --release --manifest-path crates/pagedom-wasm/Cargo.toml --no-default-features --example perf_wasm
+```
+
+#### Corpus Baseline (`--runs 10 --profile`)
+
+| Document | Warm Med (ms) | DOM (ms) | CSS Parse | CSS Cascade | Layout | Paint | PDF | Peak RSS (MiB) | Nodes | Pages | Bytes | SHA-256 (12) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `01_invoice.html` | 6.33 | 0.15 | 0.07 | 0.18 | 1.39 | 0.01 | 4.42 | 15.0 | 147 | 1 | 31,992 | `cee8d2b881ff` |
+| `02_financial_report.html` | 427.50 | 30.35 | 0.81 | 58.40 | 165.45 | 4.89 | 137.10 | 288.0 | 36,449 | 114 | 396,309 | `37445fc356b0` |
+| `03_resume_flex.html` | 12.76 | 0.24 | 0.17 | 0.24 | 3.58 | 0.03 | 9.89 | 14.2 | 109 | 1 | 51,315 | `7319ac6a8875` |
+| `04_contract_paged.html` | 7.23 | 0.08 | 0.06 | 0.11 | 2.45 | 0.02 | 3.92 | 12.5 | 59 | 1 | 39,284 | `2670c40b5382` |
+| `05_styled_svg_report.html` | 23.70 | 0.14 | 0.07 | 0.16 | 1.13 | 0.01 | 20.52 | 15.4 | 81 | 1 | 42,014 | `e1c5cd420bdc` |
+
+#### Targeted Stress Suite Baseline (`--runs 10 --profile`)
+
+| Document | Target Steps | Warm Med (ms) | DOM (ms) | CSS Parse | CSS Cascade | Layout | Paint | PDF | Peak RSS (MiB) | Nodes | Pages | Bytes | SHA-256 (12) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `01_utility_css.html` | P1, P2 | 263.83 | 7.30 | 5.25 | 57.35 | 115.31 | 0.75 | 33.41 | 43.1 | 4,179 | 18 | 202,160 | `89d42694d56e` |
+| `02_large_table.html` | P2, P3 | 206.64 | 22.12 | 0.42 | 29.91 | 67.46 | 2.22 | 89.84 | 150.5 | 15,079 | 23 | 356,241 | `a982fa0cdaa2` |
+| `03_repeated_images_tiled.html` | P4, P5 | 245.79 | 1.80 | 0.15 | 1.80 | 85.93 | 1.32 | 154.34 | 30.8 | 939 | 20 | 193,362 | `0b15d9217fbc` |
+| `04_svg_fontface_report.html` | P4, P5 | 882.42 | 4.68 | 0.12 | 1.86 | 4.52 | 0.14 | 832.70 | 27.8 | 1,519 | 6 | 75,191 | `7785760df4e7` |
+
+#### P6 Micro-Benchmarks Baseline
+
+| Workload | Metric | Baseline | Peak RSS (MiB) | Bytes | FNV-1a 64 |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `perf_overlay` (50-page watermark, 10 runs) | `overlay()` median / `overlay()+to_pdf()` median | 0.717 ms / 10.554 ms | 26.6 | 134,967 | `8c69f9f07778d0c6` |
+| `perf_wasm` (50 renders, 5 MiB resources) | 50-render total / per-render median | 365.89 ms / 7.204 ms | 21.5 | 28,968 | `5a20939b7ecdeeb5` |
+
+All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte deterministic under both Standard and `--pdf-ua` modes.
 
 ---
 
