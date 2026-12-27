@@ -34,7 +34,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "benchmarks" / "corpus"
+STRESS_DIR = ROOT / "benchmarks" / "stress"
 TEMPLATES_DIR = ROOT / "templates"
+
+
+def detect_cpu_model() -> str:
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        for line in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.lower().startswith("model name"):
+                parts = line.split(":", 1)
+                if len(parts) == 2 and parts[1].strip():
+                    return parts[1].strip()
+    return platform.processor() or platform.machine()
 
 
 def count_pdf_pages(pdf_bytes: bytes) -> int:
@@ -53,6 +65,12 @@ def load_documents(suite: str) -> list[tuple[str, Path]]:
             subprocess.run([sys.executable, str(CORPUS_DIR / "02_financial_report_gen.py")], check=True)
         for p in sorted(CORPUS_DIR.glob("*.html")):
             docs.append((f"corpus/{p.name}", p))
+    if suite == "stress" and STRESS_DIR.is_dir():
+        gen_script = STRESS_DIR / "generate.py"
+        if gen_script.is_file():
+            subprocess.run([sys.executable, str(gen_script)], check=True, capture_output=True)
+        for p in sorted(STRESS_DIR.glob("*.html")):
+            docs.append((f"stress/{p.name}", p))
     if suite in ("templates", "all") and TEMPLATES_DIR.is_dir():
         for p in sorted(TEMPLATES_DIR.glob("*.html")):
             docs.append((f"templates/{p.name}", p))
@@ -167,7 +185,7 @@ def measure_batch_throughput(invoice_path: Path, batch_size: int, has_pagedom: b
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Head-to-head WeasyPrint vs. Pagedom Python benchmark")
-    parser.add_argument("--suite", choices=["corpus", "templates", "all"], default="all")
+    parser.add_argument("--suite", choices=["corpus", "templates", "stress", "all"], default="all")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument(
         "--large-runs",
@@ -196,6 +214,7 @@ def main() -> int:
     env_info = {
         "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
         "cpu_count": os.cpu_count(),
+        "cpu_model": detect_cpu_model(),
         "python": platform.python_version(),
         "runs": args.runs,
         "large_runs": args.large_runs,
@@ -220,7 +239,7 @@ def main() -> int:
     )
     if has_pagedom and has_wp:
         print(
-            "| Document | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap | WeasyPrint Py Heap | Pages (C / W) | Pagedom Deterministic |",
+            "| Document | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap | WeasyPrint Py Heap | Pages (P / W) | Pagedom Deterministic |",
             flush=True,
         )
         print("| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |", flush=True)
@@ -261,18 +280,20 @@ def main() -> int:
             )
         rows.append(entry)
 
-    invoice_fixture = TEMPLATES_DIR / "invoice-factur-x.html"
-    if not invoice_fixture.exists():
-        invoice_fixture = CORPUS_DIR / "01_invoice.html"
-    batch = measure_batch_throughput(invoice_fixture, args.batch_size, has_pagedom, has_wp)
+    batch = None
+    if args.batch_size > 0:
+        invoice_fixture = TEMPLATES_DIR / "invoice-factur-x.html"
+        if not invoice_fixture.exists():
+            invoice_fixture = CORPUS_DIR / "01_invoice.html"
+        batch = measure_batch_throughput(invoice_fixture, args.batch_size, has_pagedom, has_wp)
 
-    print(f"\n### Batch Throughput ({batch['batch_size']} x `{batch['document']}`)")
-    if has_pagedom:
-        print(f"- **Pagedom `Engine.render_batch()` (Rayon):** {batch['pagedom_batch_ms']:.2f} ms ({batch['pagedom_docs_per_sec']:.1f} docs/sec)")
-    if has_wp:
-        print(f"- **WeasyPrint sequential loop:** {batch['weasyprint_batch_ms']:.2f} ms ({batch['weasyprint_docs_per_sec']:.1f} docs/sec)")
-    if "batch_speedup" in batch:
-        print(f"- **Batch Speedup:** **{batch['batch_speedup']:.2f}x**")
+        print(f"\n### Batch Throughput ({batch['batch_size']} x `{batch['document']}`)")
+        if has_pagedom:
+            print(f"- **Pagedom `Engine.render_batch()` (Rayon):** {batch['pagedom_batch_ms']:.2f} ms ({batch['pagedom_docs_per_sec']:.1f} docs/sec)")
+        if has_wp:
+            print(f"- **WeasyPrint sequential loop:** {batch['weasyprint_batch_ms']:.2f} ms ({batch['weasyprint_docs_per_sec']:.1f} docs/sec)")
+        if "batch_speedup" in batch:
+            print(f"- **Batch Speedup:** **{batch['batch_speedup']:.2f}x**")
 
     payload = {"environment": env_info, "documents": rows, "batch": batch}
     if args.json is not None:

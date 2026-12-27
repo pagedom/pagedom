@@ -1,0 +1,90 @@
+name: Benchmarks (Pagedom vs. WeasyPrint)
+
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: "Measured warm runs per normal document"
+        required: false
+        default: "3"
+      large_runs:
+        description: "Measured warm runs for >100 KiB documents"
+        required: false
+        default: "1"
+      batch_size:
+        description: "Number of invoices in batch throughput benchmark"
+        required: false
+        default: "40"
+      include_stress:
+        description: "Also benchmark targeted stress fixtures (benchmarks/stress)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Pagedom vs. WeasyPrint (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system fonts, fontconfig, and WeasyPrint native libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig1-dev pkg-config \
+            libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 \
+            libgdk-pixbuf-2.0-0 libcairo2 libffi-dev shared-mime-info \
+            fonts-dejavu-core fonts-wqy-zenhei
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/pagedom-py
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release Pagedom wheel and install WeasyPrint
+        run: |
+          python -m pip install --upgrade pip maturin weasyprint
+          maturin build --release --out target/wheels
+          python -m pip install --force-reinstall --no-index --find-links target/wheels pagedom
+          python -c "import pagedom, weasyprint; print('pagedom', pagedom.__version__, '| weasyprint', weasyprint.__version__)"
+
+      - name: Run head-to-head corpus + templates benchmark
+        run: |
+          mkdir -p benchmarks/out
+          python benchmarks/weasyprint_compare.py \
+            --suite all \
+            --runs "${{ inputs.runs }}" \
+            --large-runs "${{ inputs.large_runs }}" \
+            --batch-size "${{ inputs.batch_size }}" \
+            --json benchmarks/out/weasyprint_compare.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run head-to-head stress suite benchmark
+        if: ${{ inputs.include_stress }}
+        run: |
+          printf "\n---\n\n## Stress Suite\n\n" >> "$GITHUB_STEP_SUMMARY"
+          python benchmarks/weasyprint_compare.py \
+            --suite stress \
+            --runs "${{ inputs.runs }}" \
+            --large-runs "${{ inputs.large_runs }}" \
+            --batch-size 0 \
+            --json benchmarks/out/weasyprint_stress.json | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload benchmark JSON artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: weasyprint-benchmark-results
+          path: benchmarks/out/weasyprint_*.json
+          retention-days: 30
