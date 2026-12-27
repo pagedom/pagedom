@@ -18,7 +18,7 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
 ## Progress Tracker
 
 ### Wave 1 — Security, Stability & Correctness
-- [ ] **Step 1:** Consolidate & harden asset, `data:` URI, and WOFF loading (`base_dir` traversal/UNC SSRF)
+- [x] **Step 1:** Consolidate & harden asset, `data:` URI, and WOFF loading (`base_dir` traversal/UNC SSRF)
 - [ ] **Step 2:** Crash, hang, DoS, finiteness & `x86_64`/`wasm32` determinism hardening
 - [ ] **Step 3:** CSS parser, selector & cascade spec fixes (+ unit tests for `values`/`visual`/`property`)
 - [ ] **Step 4:** Layout, paint, PDF/UA, `Document`, CLI, Python & WASM correctness fixes
@@ -47,16 +47,16 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
   - `crates/pagedom-layout/src/paged.rs` (L1153), `crates/pagedom-layout/src/book.rs` (L639–640)
   - `crates/pagedom/src/lib.rs` (L198–210, L666, L696–748, L804–890, L934–1026)
 - **Tasks:**
-  - [ ] Implement a single `decode_data_uri(url, max_bytes)` in `resources.rs` checking payload length *before* allocating base64/percent-decoded buffers (case-insensitive `data:` prefix).
-  - [ ] Implement a single `AssetContext::load_local_bytes(url, max_bytes)` in `resources.rs` (gated with `#[cfg(not(target_arch = "wasm32"))]`):
+  - [x] Implement a single `decode_data_uri(url, max_bytes)` in `resources.rs` checking payload length *before* allocating base64/percent-decoded buffers (case-insensitive `data:` prefix).
+  - [x] Implement a single `AssetContext::load_local_bytes(url, max_bytes)` in `resources.rs` (gated with `#[cfg(not(target_arch = "wasm32"))]`):
     - Reject remote/non-file schemes and protocol-relative URLs (`//...` UNC paths on Windows).
     - Strip `?query`/`#fragment`, percent-decode safely, reject absolute paths and `..` escapes, canonicalize `base_dir` and `candidate`, and require `canonical_candidate.starts_with(&canonical_base)`.
     - Read via bounded `File::take((max_bytes + 1) as u64)` instead of TOCTOU `metadata().len()` + `fs::read()`.
-  - [ ] Make `diagnostics::is_remote_url` zero-alloc (prefix `eq_ignore_ascii_case`) and recognize protocol-relative `//` and non-file schemes (`ftp://`, etc.).
-  - [ ] Validate WOFF1/WOFF2 header uncompressed size against `MAX_FONT_BYTES` *before* calling `wuff::decompress_woff*` in `fonts.rs`.
-  - [ ] Return a distinct size-limit result from `AssetContext::load_virtual` (stop falling through silently to `base_dir` / `MissingResource`).
-  - [ ] Fix unreachable `MAX_IMPORT_DEPTH` check (`pagedom/src/lib.rs:666` vs `:696`), emit diagnostics on non-UTF-8 CSS and malformed `data:` CSS/font URIs, and unify `Mutex` poison recovery (`PoisonError::into_inner`) in `Engine::register_font*` and `DiagnosticCollector`.
-  - [ ] Thread the real `AssetContext` into `render_margin_box_into` (`paged.rs:1153`) and `emit_footnote_area` (`book.rs:639-640`).
+  - [x] Make `diagnostics::is_remote_url` zero-alloc (prefix `eq_ignore_ascii_case`) and recognize protocol-relative `//` and non-file schemes (`ftp://`, etc.).
+  - [x] Validate WOFF1/WOFF2 header uncompressed size against `MAX_FONT_BYTES` *before* calling `wuff::decompress_woff*` in `fonts.rs`.
+  - [x] Return a distinct size-limit result from `AssetContext::load_virtual` (stop falling through silently to `base_dir` / `MissingResource`).
+  - [x] Fix unreachable `MAX_IMPORT_DEPTH` check (`pagedom/src/lib.rs:666` vs `:696`), emit diagnostics on non-UTF-8 CSS and malformed `data:` CSS/font URIs, and unify `Mutex` poison recovery (`PoisonError::into_inner`) in `Engine::register_font*` and `DiagnosticCollector`.
+  - [x] Thread the real `AssetContext` into `render_margin_box_into` (`paged.rs:1153`) and `emit_footnote_area` (`book.rs:639-640`).
 - **Acceptance Criteria:**
   - Regression tests prove `/etc/passwd`, `C:\Windows\win.ini`, `file:///...`, `../../secret`, symlink escapes, and `//host/share/x` are blocked when `base_dir` is set, while valid relative assets succeed.
   - Oversized `data:` URIs and WOFF headers fail fast without unbounded allocation.

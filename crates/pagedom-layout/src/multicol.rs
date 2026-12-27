@@ -176,6 +176,7 @@ fn run_virtual_columns(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
     worker_sync: WorkerFontSync,
+    assets: crate::resources::AssetContext<'_>,
 ) -> Result<VirtualColumnResult, LayoutError> {
     let initial_h = schedule.height_for(0);
     let page_style = PageStyle {
@@ -193,6 +194,7 @@ fn run_virtual_columns(
         max_virtual_cols.max(1),
         font_cx,
         worker_sync,
+        assets,
     );
     std::mem::swap(&mut col_pag.layout_cx, layout_cx);
     let res = col_pag.layout_children_pub(segment, Pt::ZERO, Pt(col_width.max(1.0)), false);
@@ -348,6 +350,7 @@ pub(crate) fn layout_multicol_children(
                 };
 
                 let worker_sync = paginator.worker_sync.clone();
+                let assets = paginator.assets;
                 let mut layout_cx = std::mem::take(&mut paginator.layout_cx);
                 let style_tree = paginator.style_tree_ref();
 
@@ -360,6 +363,7 @@ pub(crate) fn layout_multicol_children(
                     paginator.font_cx,
                     &mut layout_cx,
                     worker_sync.clone(),
+                    assets,
                 );
 
                 let Ok(mut result) = initial else {
@@ -411,6 +415,7 @@ pub(crate) fn layout_multicol_children(
                                 paginator.font_cx,
                                 &mut layout_cx,
                                 worker_sync.clone(),
+                                assets,
                             ) && trial.pages.len() <= max_target_cols
                             {
                                 result = trial;

@@ -57,7 +57,11 @@ pub use diagnostics::{
     is_remote_url, normalize_diagnostics,
 };
 pub use media::ImageSource;
-pub use resources::{MemoryResourceLoader, ResourceKind, ResourceLoader};
+pub use resources::{
+    DataUriError, DecodedDataUri, LocalAssetError, MemoryResourceLoader, ResourceKind,
+    ResourceLoader, VirtualLoadResult, decode_data_uri, is_data_uri, load_local_asset,
+    load_virtual_resource, truncated_target,
+};
 
 /// Default maximum DOM nesting depth accepted by layout before returning
 /// [`LayoutError::NestingDepthExceeded`].

@@ -7,19 +7,17 @@
 //! - Opt-in local filesystem paths resolved relative to `base_dir`
 //! - Deterministic offline behavior (`http://` and `https://` URLs are skipped cleanly)
 
-use std::fs;
-use std::path::Path;
-
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use pagedom_css::{FontFaceRule, FontFaceSrc, FontStyle as CssFontStyle};
 use parley::fontique::{
     FontInfoOverride, FontStyle as FontiqueStyle, FontWeight as FontiqueWeight,
 };
 
 use crate::FontContext;
-use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, is_remote_url};
-use crate::resources::{AssetContext, ResourceKind};
+use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
+use crate::resources::{
+    AssetContext, DataUriError, LocalAssetError, ResourceKind, VirtualLoadResult, decode_data_uri,
+    truncated_target,
+};
 
 /// Defensive maximum size for a single web font asset or decoded SFNT binary (32 MiB).
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
@@ -60,6 +58,66 @@ pub(crate) fn is_sfnt_font(bytes: &[u8]) -> bool {
     )
 }
 
+fn validate_woff1_header(bytes: &[u8]) -> bool {
+    // WOFF 1.0 header is 44 bytes: `numTables` at 12..14, `totalSfntSize` at 16..20.
+    if bytes.len() < 44 {
+        return false;
+    }
+    let num_tables = usize::from(u16::from_be_bytes([bytes[12], bytes[13]]));
+    let Ok(total_sfnt_size) = usize::try_from(u32::from_be_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19],
+    ])) else {
+        return false;
+    };
+    if !(12..=MAX_FONT_BYTES).contains(&total_sfnt_size) {
+        return false;
+    }
+    let Some(dir_end) = num_tables.checked_mul(20).and_then(|n| n.checked_add(44)) else {
+        return false;
+    };
+    if dir_end > bytes.len() {
+        return false;
+    }
+    let mut sum_orig = 0usize;
+    for i in 0..num_tables {
+        let entry = 44 + i * 20;
+        let Ok(orig_len) = usize::try_from(u32::from_be_bytes([
+            bytes[entry + 12],
+            bytes[entry + 13],
+            bytes[entry + 14],
+            bytes[entry + 15],
+        ])) else {
+            return false;
+        };
+        if orig_len > MAX_FONT_BYTES {
+            return false;
+        }
+        sum_orig = sum_orig.saturating_add(orig_len);
+        if sum_orig > MAX_FONT_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_woff2_header(bytes: &[u8]) -> bool {
+    // WOFF 2.0 header is 48 bytes: `totalSfntSize` at 16..20, `totalCompressedSize` at 20..24.
+    if bytes.len() < 48 {
+        return false;
+    }
+    let Ok(total_sfnt_size) = usize::try_from(u32::from_be_bytes([
+        bytes[16], bytes[17], bytes[18], bytes[19],
+    ])) else {
+        return false;
+    };
+    let Ok(total_compressed_size) = usize::try_from(u32::from_be_bytes([
+        bytes[20], bytes[21], bytes[22], bytes[23],
+    ])) else {
+        return false;
+    };
+    (12..=MAX_FONT_BYTES).contains(&total_sfnt_size) && total_compressed_size <= bytes.len()
+}
+
 /// Validates or decompresses raw font bytes (TTF, OTF, TTC, WOFF 1.0, or WOFF 2.0)
 /// into raw SFNT bytes suitable for `fontique` and `krilla`.
 #[must_use]
@@ -69,6 +127,9 @@ pub(crate) fn decode_font_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 
     if bytes.starts_with(b"wOF2") {
+        if !validate_woff2_header(&bytes) {
+            return None;
+        }
         let decoded = wuff::decompress_woff2(&bytes).ok()?;
         if decoded.len() <= MAX_FONT_BYTES && is_sfnt_font(&decoded) {
             return Some(decoded);
@@ -77,6 +138,9 @@ pub(crate) fn decode_font_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 
     if bytes.starts_with(b"wOFF") {
+        if !validate_woff1_header(&bytes) {
+            return None;
+        }
         let decoded = wuff::decompress_woff1(&bytes).ok()?;
         if decoded.len() <= MAX_FONT_BYTES && is_sfnt_font(&decoded) {
             return Some(decoded);
@@ -119,31 +183,7 @@ pub(crate) fn load_font_faces(
                         continue;
                     }
                     let trimmed_url = url.trim();
-                    let Some(raw) = load_font_url(trimmed_url, assets) else {
-                        if !trimmed_url.is_empty()
-                            && !trimmed_url.to_ascii_lowercase().starts_with("data:")
-                        {
-                            let (code, msg) = if is_remote_url(trimmed_url) {
-                                (
-                                    DiagnosticCode::BlockedRemoteResource,
-                                    format!(
-                                        "blocked remote @font-face resource in offline mode: {trimmed_url}"
-                                    ),
-                                )
-                            } else {
-                                (
-                                    DiagnosticCode::MissingResource,
-                                    format!("could not resolve @font-face resource: {trimmed_url}"),
-                                )
-                            };
-                            assets.record_diagnostic(Diagnostic::new(
-                                DiagnosticSeverity::Warning,
-                                code,
-                                msg,
-                                Some(trimmed_url.to_owned()),
-                                None,
-                            ));
-                        }
+                    let Some(raw) = load_font_url(trimmed_url, &rule.family, assets) else {
                         continue;
                     };
                     let Some(sfnt) = decode_font_bytes(raw) else {
@@ -154,7 +194,7 @@ pub(crate) fn load_font_faces(
                                 "failed to decode @font-face font binary for family '{}'",
                                 rule.family
                             ),
-                            Some(trimmed_url.to_owned()),
+                            Some(truncated_target(trimmed_url)),
                             None,
                         ));
                         continue;
@@ -181,102 +221,93 @@ fn is_unsupported_format(fmt: &str) -> bool {
     matches!(lower.as_str(), "eot" | "embedded-opentype" | "svg")
 }
 
-fn load_font_url(url: &str, assets: AssetContext<'_>) -> Option<Vec<u8>> {
+fn load_font_url(url: &str, family: &str, assets: AssetContext<'_>) -> Option<Vec<u8>> {
     if url.is_empty() {
         return None;
     }
 
-    if let Some(rest) = url.strip_prefix("data:").or_else(|| {
-        url.get(..5)
-            .filter(|p| p.eq_ignore_ascii_case("data:"))
-            .map(|_| &url[5..])
-    }) {
-        return decode_data_uri(rest);
-    }
-
-    if let Some(bytes) = assets.load_virtual(ResourceKind::Font, url, MAX_FONT_BYTES) {
-        return Some(bytes);
-    }
-
-    // Disallow implicit remote network fetches in offline deterministic rendering.
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") {
-        return None;
-    }
-
-    let base = assets.base_dir?;
-    // Strip optional query string or fragment (e.g. `font.woff2?v=2#iefix`).
-    let clean = url
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(url)
-        .strip_prefix("file://")
-        .unwrap_or_else(|| url.split(['?', '#']).next().unwrap_or(url));
-
-    let candidate = if Path::new(clean).is_absolute() {
-        Path::new(clean).to_path_buf()
-    } else {
-        base.join(clean)
-    };
-
-    let metadata = fs::metadata(&candidate).ok()?;
-    if !metadata.is_file() || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > MAX_FONT_BYTES
-    {
-        return None;
-    }
-    fs::read(&candidate).ok()
-}
-
-fn decode_data_uri(rest: &str) -> Option<Vec<u8>> {
-    let (meta, payload) = rest.split_once(',')?;
-    let is_base64 = meta
-        .split(';')
-        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
-
-    let bytes = if is_base64 {
-        let compact: String = payload
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        if compact.len() > MAX_FONT_BYTES * 2 {
+    match decode_data_uri(url, MAX_FONT_BYTES) {
+        Ok(decoded) => return Some(decoded.bytes),
+        Err(DataUriError::Malformed) => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::InvalidFont,
+                format!("failed to decode data: URI @font-face font for family '{family}'"),
+                Some(truncated_target(url)),
+                None,
+            ));
             return None;
         }
-        STANDARD
-            .decode(compact.as_bytes())
-            .or_else(|_| STANDARD_NO_PAD.decode(compact.as_bytes()))
-            .ok()?
-    } else {
-        percent_decode(payload)
-    };
-
-    (bytes.len() <= MAX_FONT_BYTES).then_some(bytes)
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
+        Err(DataUriError::SizeLimitExceeded) => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Error,
+                DiagnosticCode::InvalidFont,
+                format!("data: URI @font-face font exceeds size limit for family '{family}'"),
+                Some(truncated_target(url)),
+                None,
+            ));
+            return None;
         }
-        out.push(bytes[i]);
-        i += 1;
+        Err(DataUriError::NotDataUri) => {}
     }
-    out
-}
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    match assets.load_virtual(ResourceKind::Font, url, MAX_FONT_BYTES) {
+        VirtualLoadResult::Loaded(bytes) => return Some(bytes),
+        VirtualLoadResult::SizeLimitExceeded { .. } => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::MissingResource,
+                format!("@font-face resource exceeds size limit: {url}"),
+                Some(url.to_owned()),
+                None,
+            ));
+            return None;
+        }
+        VirtualLoadResult::NotFound => {}
+    }
+
+    match assets.load_local_bytes(url, MAX_FONT_BYTES) {
+        Ok((_, bytes)) => Some(bytes),
+        Err(LocalAssetError::RemoteUrl) => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::BlockedRemoteResource,
+                format!("blocked remote @font-face resource in offline mode: {url}"),
+                Some(url.to_owned()),
+                None,
+            ));
+            None
+        }
+        Err(LocalAssetError::BlockedPath) => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::MissingResource,
+                format!("blocked disallowed local @font-face path: {url}"),
+                Some(url.to_owned()),
+                None,
+            ));
+            None
+        }
+        Err(LocalAssetError::SizeLimitExceeded) => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::MissingResource,
+                format!("@font-face resource exceeds size limit: {url}"),
+                Some(url.to_owned()),
+                None,
+            ));
+            None
+        }
+        Err(LocalAssetError::NoBaseDir | LocalAssetError::NotFound | LocalAssetError::IoError) => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::MissingResource,
+                format!("could not resolve @font-face resource: {url}"),
+                Some(url.to_owned()),
+                None,
+            ));
+            None
+        }
     }
 }
 
@@ -294,5 +325,39 @@ mod tests {
         assert!(decode_font_bytes(b"wOF2\x00\x01\x00\x00\x00\x00\x00\x30".to_vec()).is_none());
         // Valid SFNT magic header passes validation
         assert!(decode_font_bytes(b"OTTO\x00\x01\x00\x00\x00\x00\x00\x00".to_vec()).is_some());
+    }
+
+    #[test]
+    fn rejects_oversized_woff1_and_woff2_headers_before_decompression() {
+        // WOFF 1.0 header claiming totalSfntSize = 0x7FFF_FFFF (~2 GiB).
+        let mut woff1_bomb = vec![0u8; 44];
+        woff1_bomb[0..4].copy_from_slice(b"wOFF");
+        woff1_bomb[16..20].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        assert!(!validate_woff1_header(&woff1_bomb));
+        assert!(decode_font_bytes(woff1_bomb).is_none());
+
+        // WOFF 1.0 header with valid totalSfntSize but forged table origLength > MAX_FONT_BYTES.
+        let mut woff1_table_bomb = vec![0u8; 64];
+        woff1_table_bomb[0..4].copy_from_slice(b"wOFF");
+        woff1_table_bomb[12..14].copy_from_slice(&1u16.to_be_bytes()); // numTables = 1
+        woff1_table_bomb[16..20].copy_from_slice(&1024u32.to_be_bytes()); // totalSfntSize = 1024
+        woff1_table_bomb[56..60].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes()); // table origLength
+        assert!(!validate_woff1_header(&woff1_table_bomb));
+        assert!(decode_font_bytes(woff1_table_bomb).is_none());
+
+        // WOFF 2.0 header claiming totalSfntSize = 0x7FFF_FFFF (~2 GiB).
+        let mut woff2_bomb = vec![0u8; 48];
+        woff2_bomb[0..4].copy_from_slice(b"wOF2");
+        woff2_bomb[16..20].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        assert!(!validate_woff2_header(&woff2_bomb));
+        assert!(decode_font_bytes(woff2_bomb).is_none());
+
+        // WOFF 2.0 header claiming totalCompressedSize larger than file payload.
+        let mut woff2_comp_bomb = vec![0u8; 48];
+        woff2_comp_bomb[0..4].copy_from_slice(b"wOF2");
+        woff2_comp_bomb[16..20].copy_from_slice(&1024u32.to_be_bytes());
+        woff2_comp_bomb[20..24].copy_from_slice(&4096u32.to_be_bytes());
+        assert!(!validate_woff2_header(&woff2_comp_bomb));
+        assert!(decode_font_bytes(woff2_comp_bomb).is_none());
     }
 }

@@ -2187,6 +2187,7 @@ pub(crate) struct Paginator<'a> {
     pub(crate) active_boxes: Vec<ActiveBox>,
     pub(crate) font_cx: &'a mut ParleyFontContext,
     pub(crate) worker_sync: WorkerFontSync,
+    pub(crate) assets: AssetContext<'a>,
     pub(crate) layout_cx: LayoutContext<TextBrush>,
     pub(crate) tracking: PageTrackingState,
     pub(crate) anchors: Vec<NamedAnchor>,
@@ -2221,6 +2222,7 @@ impl<'a> Paginator<'a> {
         max_pages: usize,
         font_cx: &'a mut ParleyFontContext,
         worker_sync: WorkerFontSync,
+        assets: AssetContext<'a>,
         profile: bool,
     ) -> Result<Self, LayoutError> {
         if max_pages == 0 {
@@ -2251,6 +2253,7 @@ impl<'a> Paginator<'a> {
             active_boxes: Vec::new(),
             font_cx,
             worker_sync,
+            assets,
             layout_cx: LayoutContext::new(),
             tracking: PageTrackingState::default(),
             anchors: Vec::new(),
@@ -2287,6 +2290,7 @@ impl<'a> Paginator<'a> {
         max_virtual_cols: usize,
         font_cx: &'a mut ParleyFontContext,
         worker_sync: WorkerFontSync,
+        assets: AssetContext<'a>,
     ) -> Self {
         Self {
             pages: vec![PageFragment {
@@ -2311,6 +2315,7 @@ impl<'a> Paginator<'a> {
             active_boxes: Vec::new(),
             font_cx,
             worker_sync,
+            assets,
             layout_cx: LayoutContext::new(),
             tracking: PageTrackingState::default(),
             anchors: Vec::new(),
@@ -2369,8 +2374,15 @@ impl<'a> Paginator<'a> {
         let footnotes = std::mem::take(&mut self.page_footnotes);
         let reserved = self.footnote_reserved_height;
         let area_style = Arc::clone(&self.footnote_area_style);
+        let assets = self.assets;
         self.footnote_reserved_height = 0.0;
-        emit_footnote_area(self.current_page_mut(), &area_style, footnotes, reserved);
+        emit_footnote_area(
+            self.current_page_mut(),
+            &area_style,
+            footnotes,
+            reserved,
+            assets,
+        );
     }
 
     pub(crate) fn alloc_dom_order(&mut self) -> usize {
@@ -4979,7 +4991,8 @@ pub(crate) fn layout_tree(
     let root = build_block_tree(doc, style_tree, assets, &tag_map);
     let block_tree_us = t_block_tree.elapsed_us();
 
-    let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync, profile)?;
+    let mut paginator =
+        Paginator::new(style_tree, max_pages, font_cx, worker_sync, assets, profile)?;
     paginator.timings.block_tree_us = block_tree_us;
 
     let t_paginate = Stopwatch::start_if(profile);
@@ -5031,6 +5044,7 @@ pub(crate) fn layout_tree(
         paginator.font_cx,
         &paginator.worker_sync,
         &mut paginator.layout_cx,
+        assets,
     );
     paginator.timings.margin_boxes_us = t_margin.elapsed_us();
 

@@ -33,5 +33,4 @@ Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`pagedom` on 
 ## Active Roadmap (`v0.8.0` shipped)
 - Living step-by-step plans (pick 1 step per chat; check off items as they land):
   - `docs/refactor-plan.md` — Security hardening, bug fixes, DRY & module decomposition (Steps 1–9).
-  - `docs/perf-plan.md` — Benchmark-driven speed & memory optimizations (Steps P0–P6).
   - `docs/feature-plan.md` — Closing WeasyPrint gaps & exceeding WeasyPrint (Steps F1–F8).

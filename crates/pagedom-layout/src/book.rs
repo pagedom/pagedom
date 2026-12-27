@@ -626,6 +626,7 @@ pub(crate) fn emit_footnote_area(
     area_style: &ComputedStyle,
     footnotes: Vec<CommittedFootnote>,
     reserved_height: f32,
+    assets: crate::resources::AssetContext<'_>,
 ) {
     if footnotes.is_empty() {
         return;
@@ -642,8 +643,7 @@ pub(crate) fn emit_footnote_area(
     let border_box_y = (page_content_bottom - reserved_height + area_style.margin.top.raw())
         .max(page.style.margin.top.raw());
 
-    let bg_layers =
-        resolve_background_layers(area_style, crate::resources::AssetContext::default());
+    let bg_layers = resolve_background_layers(area_style, assets);
     if area_style.visibility == Visibility::Visible && has_visible_box(area_style, &bg_layers) {
         page.fragments.push(Fragment {
             rect: Rect {

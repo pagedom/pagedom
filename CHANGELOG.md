@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Consolidated & Hardened Asset, `data:` URI, and WOFF Loading (`pagedom-layout`, `pagedom`, `docs/refactor-plan.md` Step 1):**
+  - Replaced 3 duplicate `decode_data_uri`, `percent_decode`, and local filesystem asset loaders across `media.rs`, `fonts.rs`, and `pagedom/src/lib.rs` with canonical, hardened implementations in `pagedom-layout::resources` (`decode_data_uri`, `load_local_asset`, `load_virtual_resource`, `truncated_target`, `is_data_uri`), removing direct `base64` dependency from `pagedom`.
+  - Hardened `base_dir` local file resolution (`load_local_asset` / `AssetContext::load_local_bytes`, `wasm32`-safe) to reject remote/non-file schemes, protocol-relative and Windows UNC paths (`//host/share`, `\\host\share`), `file://` URIs, absolute paths, Windows drive prefixes (`C:\...`), `..` traversals (including percent-encoded `%2e%2e` and NUL bytes), and symlink escapes outside `fs::canonicalize(base_dir)`, and switched reads to bounded `File::take((max_bytes + 1) as u64)` to eliminate TOCTOU races.
+  - Hardened `decode_data_uri` to validate base64 and percent-encoded decoded byte lengths *before* allocating buffers (with a zero-copy fast path for whitespace-free base64), and upgraded `diagnostics::is_remote_url` to zero-allocation ASCII scheme/UNC inspection recognizing `http://`, `https://`, `ftp://`, other non-local RFC 3986 schemes, and `//`/`\\`.
+  - Added WOFF 1.0 (`totalSfntSize` + per-table `origLength` sum) and WOFF 2.0 (`totalSfntSize` + `totalCompressedSize`) header size validation against `MAX_FONT_BYTES` *before* calling `wuff::decompress_woff*`.
+  - Updated virtual asset loading (`VirtualLoadResult::{NotFound, Loaded, SizeLimitExceeded}`) so oversized virtual `ResourceLoader` hits emit explicit diagnostics instead of silently falling through to `base_dir`.
+
+### Fixed
+- **CSS `@import` Depth Diagnostics, Non-UTF-8/Malformed `data:` Diagnostics, `Mutex` Recovery & Margin/Footnote `AssetContext` (`pagedom`, `pagedom-layout`, `docs/refactor-plan.md` Step 1):**
+  - Fixed the unreachable `depth > MAX_IMPORT_DEPTH` diagnostic check in `parse_css_with_imports` / `load_external_css_url`, added diagnostics for non-UTF-8 stylesheets and malformed/oversized `data:` CSS, font, and attachment URIs, and unified `Mutex` poison recovery (`PoisonError::into_inner`) across `Engine::register_font*` and `DiagnosticCollector::{push, extend}`.
+  - Threaded the real `AssetContext` into `render_margin_box_into` (`@page` margin boxes) and `emit_footnote_area` (`@footnote` area), enabling `base_dir` / `ResourceLoader` / `ImageCache` / diagnostic resolution for margin-box and footnote-area `background-image`s.
+  - Added unit and end-to-end security regression tests in `pagedom-layout` and `crates/pagedom/tests/asset_hardening.rs`.
+
 ### Performance
 - **`Document`, Facade, WASM & Python Zero-Copy and Caching Wins (`pagedom-layout`, `pagedom`, `pagedom-wasm`, `pagedom-py`, `pagedom-cli`, `docs/perf-plan.md` Step P6):**
   - **WASM zero-copy resources & peak-memory reduction (`pagedom-wasm`):** Stored `CoreWasmEngine::resources` behind `Arc<MemoryResourceLoader>` with `Arc::make_mut` copy-on-write mutation and O(1) `Arc::clone` sharing in `effective_options()` (eliminating full deep clones of registered assets on every render), added `WasmRenderResult::takePdf()` (`std::mem::take`) so edge workers under 128 MiB don't double peak memory on `.pdf` access, and routed `PagedomEngine::{renderHtml, renderHtmlWithCss}` through `CoreWasmEngine::render_with_diagnostics` without building/discarding an intermediate `Document`.

@@ -5,12 +5,10 @@
 //! via `base_dir`, intrinsic dimension extraction via `imagesize` / SVG attributes, CSS replaced
 //! sizing with aspect ratio preservation, and `object-fit` placement.
 
-use std::fs;
-use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::engine::general_purpose::STANDARD;
 use pagedom_css::{
     BackgroundImage, BackgroundPosition, BoxSizing, ComputedStyle, ObjectFit, Pt, SizeValue,
     StyleTree,
@@ -18,8 +16,11 @@ use pagedom_css::{
 use pagedom_dom::{Document, NodeId};
 
 use crate::accessibility::DomTagMap;
-use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, is_remote_url};
-use crate::resources::{AssetContext, ImageCacheLookup, ResourceKind};
+use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
+use crate::resources::{
+    AssetContext, DataUriError, ImageCacheLookup, LocalAssetError, ResourceKind, VirtualLoadResult,
+    decode_data_uri, is_data_uri, truncated_target,
+};
 use crate::{FragmentTag, Rect, ResolvedBackgroundLayer, StructNodeId};
 
 /// Defensive maximum size for a single raster/SVG image asset (64 MiB).
@@ -251,8 +252,7 @@ fn write_styled_svg_node(
                 // Resolve `<image href="...">` / `<image xlink:href="...">` through AssetContext.
                 if is_svg_image && (lower == "href" || lower == "xlink:href") {
                     let trimmed = expanded.trim();
-                    let resolved_href = if trimmed.starts_with("data:") || trimmed.starts_with('#')
-                    {
+                    let resolved_href = if is_data_uri(trimmed) || trimmed.starts_with('#') {
                         Some(expanded)
                     } else if trimmed.is_empty() {
                         None
@@ -517,19 +517,45 @@ pub(crate) fn load_image_src(src: &str, assets: AssetContext<'_>) -> Option<(Ima
     result
 }
 
-#[allow(clippy::too_many_lines)]
+fn decode_or_diagnose_image(
+    bytes: Vec<u8>,
+    hint_svg: bool,
+    target: &str,
+    assets: AssetContext<'_>,
+) -> Option<(ImageSource, Pt, Pt)> {
+    let decoded = classify_and_measure_image(bytes, hint_svg);
+    if decoded.is_none() {
+        assets.record_diagnostic(Diagnostic::new(
+            DiagnosticSeverity::Error,
+            DiagnosticCode::InvalidImage,
+            format!("failed to decode image resource: {target}"),
+            Some(target.to_owned()),
+            None,
+        ));
+    }
+    decoded
+}
+
 fn load_image_src_uncached(
     trimmed_src: &str,
     assets: AssetContext<'_>,
 ) -> Option<(ImageSource, Pt, Pt)> {
-    if let Some(rest) = trimmed_src.strip_prefix("data:").or_else(|| {
-        trimmed_src
-            .get(..5)
-            .filter(|p| p.eq_ignore_ascii_case("data:"))
-            .map(|_| &trimmed_src[5..])
-    }) {
-        let decoded = decode_data_uri(rest);
-        if decoded.is_none() {
+    match decode_data_uri(trimmed_src, MAX_IMAGE_BYTES) {
+        Ok(decoded) => {
+            let hint_svg = decoded.mime.as_deref() == Some("image/svg+xml");
+            let img = classify_and_measure_image(decoded.bytes, hint_svg);
+            if img.is_none() {
+                assets.record_diagnostic(Diagnostic::new(
+                    DiagnosticSeverity::Error,
+                    DiagnosticCode::InvalidImage,
+                    "failed to decode data: URI image",
+                    Some(truncated_target(trimmed_src)),
+                    None,
+                ));
+            }
+            return img;
+        }
+        Err(DataUriError::Malformed) => {
             assets.record_diagnostic(Diagnostic::new(
                 DiagnosticSeverity::Error,
                 DiagnosticCode::InvalidImage,
@@ -537,147 +563,81 @@ fn load_image_src_uncached(
                 Some(truncated_target(trimmed_src)),
                 None,
             ));
+            return None;
         }
-        return decoded;
-    }
-
-    if let Some(bytes) = assets.load_virtual(ResourceKind::Image, trimmed_src, MAX_IMAGE_BYTES) {
-        let stripped = trimmed_src.split(['?', '#']).next().unwrap_or(trimmed_src);
-        let hint_svg = stripped
-            .rsplit('.')
-            .next()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-        let decoded = classify_and_measure_image(bytes, hint_svg);
-        if decoded.is_none() {
+        Err(DataUriError::SizeLimitExceeded) => {
             assets.record_diagnostic(Diagnostic::new(
                 DiagnosticSeverity::Error,
                 DiagnosticCode::InvalidImage,
-                format!("failed to decode image resource: {trimmed_src}"),
+                "data: URI image exceeds size limit",
+                Some(truncated_target(trimmed_src)),
+                None,
+            ));
+            return None;
+        }
+        Err(DataUriError::NotDataUri) => {}
+    }
+
+    match assets.load_virtual(ResourceKind::Image, trimmed_src, MAX_IMAGE_BYTES) {
+        VirtualLoadResult::Loaded(bytes) => {
+            let stripped = trimmed_src.split(['?', '#']).next().unwrap_or(trimmed_src);
+            let hint_svg = stripped
+                .rsplit('.')
+                .next()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+            return decode_or_diagnose_image(bytes, hint_svg, trimmed_src, assets);
+        }
+        VirtualLoadResult::SizeLimitExceeded { .. } => {
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                DiagnosticCode::MissingResource,
+                format!("image resource exceeds size limit: {trimmed_src}"),
                 Some(trimmed_src.to_owned()),
                 None,
             ));
-        }
-        return decoded;
-    }
-
-    // Disallow implicit remote network fetches in offline deterministic rendering.
-    if is_remote_url(trimmed_src) {
-        assets.record_diagnostic(Diagnostic::new(
-            DiagnosticSeverity::Warning,
-            DiagnosticCode::BlockedRemoteResource,
-            format!("blocked remote image resource in offline mode: {trimmed_src}"),
-            Some(trimmed_src.to_owned()),
-            None,
-        ));
-        return None;
-    }
-
-    let Some(base) = assets.base_dir else {
-        assets.record_diagnostic(Diagnostic::new(
-            DiagnosticSeverity::Warning,
-            DiagnosticCode::MissingResource,
-            format!("could not resolve image resource: {trimmed_src}"),
-            Some(trimmed_src.to_owned()),
-            None,
-        ));
-        return None;
-    };
-    let rel = trimmed_src.strip_prefix("file://").unwrap_or(trimmed_src);
-    let candidate = if Path::new(rel).is_absolute() {
-        Path::new(rel).to_path_buf()
-    } else {
-        base.join(rel)
-    };
-
-    let Ok(metadata) = fs::metadata(&candidate) else {
-        assets.record_diagnostic(Diagnostic::new(
-            DiagnosticSeverity::Warning,
-            DiagnosticCode::MissingResource,
-            format!("could not resolve image resource: {trimmed_src}"),
-            Some(trimmed_src.to_owned()),
-            None,
-        ));
-        return None;
-    };
-    if !metadata.is_file()
-        || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > MAX_IMAGE_BYTES
-    {
-        assets.record_diagnostic(Diagnostic::new(
-            DiagnosticSeverity::Warning,
-            DiagnosticCode::MissingResource,
-            format!("image resource is unavailable or exceeds size limit: {trimmed_src}"),
-            Some(trimmed_src.to_owned()),
-            None,
-        ));
-        return None;
-    }
-    let Ok(bytes) = fs::read(&candidate) else {
-        assets.record_diagnostic(Diagnostic::new(
-            DiagnosticSeverity::Warning,
-            DiagnosticCode::MissingResource,
-            format!("failed to read image resource: {trimmed_src}"),
-            Some(trimmed_src.to_owned()),
-            None,
-        ));
-        return None;
-    };
-    let ext_svg = candidate
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-    let decoded = classify_and_measure_image(bytes, ext_svg);
-    if decoded.is_none() {
-        assets.record_diagnostic(Diagnostic::new(
-            DiagnosticSeverity::Error,
-            DiagnosticCode::InvalidImage,
-            format!("failed to decode image resource: {trimmed_src}"),
-            Some(trimmed_src.to_owned()),
-            None,
-        ));
-    }
-    decoded
-}
-
-fn truncated_target(url: &str) -> String {
-    const MAX_LEN: usize = 64;
-    if url.len() <= MAX_LEN {
-        url.to_owned()
-    } else {
-        let mut end = MAX_LEN;
-        while !url.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &url[..end])
-    }
-}
-
-fn decode_data_uri(rest: &str) -> Option<(ImageSource, Pt, Pt)> {
-    let (meta, payload) = rest.split_once(',')?;
-    let meta_lower = meta.to_ascii_lowercase();
-    let is_base64 = meta_lower.split(';').any(|part| part.trim() == "base64");
-    let mime = meta_lower.split(';').next().unwrap_or("").trim();
-
-    let bytes = if is_base64 {
-        let compact: String = payload
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        if compact.len() > MAX_IMAGE_BYTES * 2 {
             return None;
         }
-        STANDARD
-            .decode(compact.as_bytes())
-            .or_else(|_| STANDARD_NO_PAD.decode(compact.as_bytes()))
-            .ok()?
-    } else {
-        percent_decode(payload)
-    };
-
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return None;
+        VirtualLoadResult::NotFound => {}
     }
 
-    let hint_svg = mime == "image/svg+xml";
-    classify_and_measure_image(bytes, hint_svg)
+    match assets.load_local_bytes(trimmed_src, MAX_IMAGE_BYTES) {
+        Ok((candidate, bytes)) => {
+            let ext_svg = candidate
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+            decode_or_diagnose_image(bytes, ext_svg, trimmed_src, assets)
+        }
+        Err(err) => {
+            let (code, msg) = match err {
+                LocalAssetError::RemoteUrl => (
+                    DiagnosticCode::BlockedRemoteResource,
+                    format!("blocked remote image resource in offline mode: {trimmed_src}"),
+                ),
+                LocalAssetError::BlockedPath => (
+                    DiagnosticCode::MissingResource,
+                    format!("blocked disallowed local image path: {trimmed_src}"),
+                ),
+                LocalAssetError::SizeLimitExceeded => (
+                    DiagnosticCode::MissingResource,
+                    format!("image resource is unavailable or exceeds size limit: {trimmed_src}"),
+                ),
+                LocalAssetError::NoBaseDir
+                | LocalAssetError::NotFound
+                | LocalAssetError::IoError => (
+                    DiagnosticCode::MissingResource,
+                    format!("could not resolve image resource: {trimmed_src}"),
+                ),
+            };
+            assets.record_diagnostic(Diagnostic::new(
+                DiagnosticSeverity::Warning,
+                code,
+                msg,
+                Some(trimmed_src.to_owned()),
+                None,
+            ));
+            None
+        }
+    }
 }
 
 fn classify_and_measure_image(bytes: Vec<u8>, hint_svg: bool) -> Option<(ImageSource, Pt, Pt)> {
@@ -841,33 +801,6 @@ fn parse_viewbox_pt(raw: &str) -> Option<(Pt, Pt)> {
         Some((Pt::from_px(nums[2]), Pt::from_px(nums[3])))
     } else {
         None
-    }
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
     }
 }
 

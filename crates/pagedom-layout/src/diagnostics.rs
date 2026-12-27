@@ -197,16 +197,18 @@ impl DiagnosticCollector {
 
     /// Records a single diagnostic event.
     pub fn push(&self, diagnostic: Diagnostic) {
-        if let Ok(mut items) = self.items.lock() {
-            items.push(diagnostic);
-        }
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(diagnostic);
     }
 
     /// Appends multiple diagnostics.
     pub fn extend<I: IntoIterator<Item = Diagnostic>>(&self, diagnostics: I) {
-        if let Ok(mut items) = self.items.lock() {
-            items.extend(diagnostics);
-        }
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(diagnostics);
     }
 
     /// Drains all collected diagnostics into a sorted, deduplicated `Vec`.
@@ -242,9 +244,54 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// Returns `true` if `url` uses an `http://` or `https://` scheme (case-insensitive).
+/// Returns `true` if `url` targets a remote or non-local scheme (`http://`, `https://`,
+/// `ftp://`, `ws://`, other RFC 3986 schemes besides `data:` and `file:`, or protocol-relative
+/// `//...` / UNC `\\...` paths) without heap allocation.
 #[must_use]
 pub fn is_remote_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    let trimmed = url.trim();
+    if trimmed.starts_with("//") || trimmed.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    let Some(colon_idx) = bytes.iter().position(|&b| b == b':') else {
+        return false;
+    };
+    // Require at least 2 scheme characters so Windows drive letters (`C:\...`) are not
+    // misclassified as remote URL schemes.
+    if colon_idx < 2 || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    if !bytes[1..colon_idx]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let scheme = &trimmed[..colon_idx];
+    !scheme.eq_ignore_ascii_case("data") && !scheme.eq_ignore_ascii_case("file")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_remote_url_classifies_schemes_protocol_relative_and_local_paths() {
+        assert!(is_remote_url("http://example.com/a.css"));
+        assert!(is_remote_url("HTTPS://EXAMPLE.COM/logo.png"));
+        assert!(is_remote_url("ftp://files.example.com/font.woff2"));
+        assert!(is_remote_url("ws://socket.example.com/live"));
+        assert!(is_remote_url("//cdn.example.com/style.css"));
+        assert!(is_remote_url("//host/share/secret.png"));
+        assert!(is_remote_url(r"\\host\share\secret.png"));
+
+        assert!(!is_remote_url("data:image/png;base64,AAAA"));
+        assert!(!is_remote_url("DATA:text/css,body{}"));
+        assert!(!is_remote_url("file:///etc/passwd"));
+        assert!(!is_remote_url(r"C:\Windows\win.ini"));
+        assert!(!is_remote_url("assets/logo.png"));
+        assert!(!is_remote_url("./sub/style.css?v=1"));
+        assert!(!is_remote_url("dir/with:colon/logo.png"));
+    }
 }

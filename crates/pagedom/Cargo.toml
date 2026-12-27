@@ -25,7 +25,6 @@ system-fonts = [
 ]
 
 [dependencies]
-base64.workspace = true
 pagedom-css = { workspace = true, default-features = false }
 pagedom-dom.workspace = true
 pagedom-layout = { workspace = true, default-features = false }
@@ -33,6 +32,9 @@ pagedom-paint = { workspace = true, default-features = false }
 pagedom-pdf-backend = { workspace = true, default-features = false }
 rayon = { workspace = true, optional = true }
 thiserror.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
 
 [lints]
 workspace = true

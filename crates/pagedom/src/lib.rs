@@ -7,19 +7,17 @@ mod profile;
 
 use std::collections::HashSet;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use pagedom_css::parser::{extract_import_urls, media_query_matches_print, parse_stylesheet_into};
 use pagedom_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
 use pagedom_dom::{Document as DomDoc, DomError, StyleSource};
 use pagedom_layout::{
-    DEFAULT_MAX_NESTING_DEPTH, DiagnosticCollector, DocumentMetadata, FontContext, LayoutDocument,
-    LayoutError, is_remote_url, layout_document_profiled_with_diagnostics,
-    layout_document_with_diagnostics,
+    DEFAULT_MAX_NESTING_DEPTH, DataUriError, DiagnosticCollector, DocumentMetadata, FontContext,
+    LayoutDocument, LayoutError, LocalAssetError, VirtualLoadResult, decode_data_uri,
+    layout_document_profiled_with_diagnostics, layout_document_with_diagnostics, load_local_asset,
+    load_virtual_resource, truncated_target,
 };
 use pagedom_paint::paint_document;
 use pagedom_pdf_backend::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
@@ -197,17 +195,19 @@ impl Engine {
     /// Registers an in-memory OpenType/TrueType/WOFF/WOFF2 font file (`.ttf`, `.otf`, `.ttc`,
     /// `.woff`, `.woff2`) with this engine's font database.
     pub fn register_font(&self, data: Vec<u8>) {
-        if let Ok(mut cx) = self.font_cx.lock() {
-            cx.register_font(data);
-        }
+        self.font_cx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_font(data);
     }
 
     /// Registers an in-memory font file (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) under an
     /// optional explicit CSS `font-family` alias name.
     pub fn register_font_with_family(&self, data: Vec<u8>, family_name: Option<&str>) {
-        if let Ok(mut cx) = self.font_cx.lock() {
-            cx.register_font_with_family(data, family_name);
-        }
+        self.font_cx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_font_with_family(data, family_name);
     }
 
     /// Parses an HTML document and resolves all `<style>`, `<link rel="stylesheet">`, `@import`,
@@ -706,20 +706,18 @@ fn parse_css_with_imports(
     stylesheet: &mut Stylesheet,
     diagnostics: Option<&DiagnosticCollector>,
 ) {
-    if depth < MAX_IMPORT_DEPTH {
-        for url in extract_import_urls(css) {
-            load_external_css_url(
-                &url,
-                current_dir,
-                resource_loader,
-                depth + 1,
-                loaded_count,
-                active_paths,
-                active_urls,
-                stylesheet,
-                diagnostics,
-            );
-        }
+    for url in extract_import_urls(css) {
+        load_external_css_url(
+            &url,
+            current_dir,
+            resource_loader,
+            depth + 1,
+            loaded_count,
+            active_paths,
+            active_urls,
+            stylesheet,
+            diagnostics,
+        );
     }
     parse_stylesheet_into(css, stylesheet);
 }
@@ -753,85 +751,164 @@ fn load_external_css_url(
         return;
     }
 
-    if let Some((bytes, _mime)) = decode_data_uri(url, MAX_STYLESHEET_BYTES) {
-        if let Ok(css) = String::from_utf8(bytes) {
-            *loaded_count += 1;
-            parse_css_with_imports(
-                &css,
-                base_dir,
-                resource_loader,
-                depth,
-                loaded_count,
-                active_paths,
-                active_urls,
-                stylesheet,
-                diagnostics,
-            );
+    match decode_data_uri(url, MAX_STYLESHEET_BYTES) {
+        Ok(decoded) => {
+            match String::from_utf8(decoded.bytes) {
+                Ok(css) => {
+                    *loaded_count += 1;
+                    parse_css_with_imports(
+                        &css,
+                        base_dir,
+                        resource_loader,
+                        depth,
+                        loaded_count,
+                        active_paths,
+                        active_urls,
+                        stylesheet,
+                        diagnostics,
+                    );
+                }
+                Err(_) => {
+                    if let Some(diag) = diagnostics {
+                        diag.push(Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            DiagnosticCode::MissingResource,
+                            "data: URI stylesheet is not valid UTF-8",
+                            Some(truncated_target(url)),
+                            None,
+                        ));
+                    }
+                }
+            }
+            return;
         }
-        return;
-    }
-
-    if let Some(loader) = resource_loader
-        && let Some(bytes) = loader.load(ResourceKind::Stylesheet, url)
-        && bytes.len() <= MAX_STYLESHEET_BYTES
-    {
-        let key = url.to_owned();
-        if !active_urls.insert(key.clone()) {
+        Err(DataUriError::Malformed) => {
             if let Some(diag) = diagnostics {
                 diag.push(Diagnostic::new(
-                    DiagnosticSeverity::Error,
-                    DiagnosticCode::ImportCycle,
-                    format!("detected cyclic CSS @import involving '{url}'"),
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::MissingResource,
+                    "failed to decode data: URI stylesheet",
+                    Some(truncated_target(url)),
+                    None,
+                ));
+            }
+            return;
+        }
+        Err(DataUriError::SizeLimitExceeded) => {
+            if let Some(diag) = diagnostics {
+                diag.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::MissingResource,
+                    "data: URI stylesheet exceeds size limit",
+                    Some(truncated_target(url)),
+                    None,
+                ));
+            }
+            return;
+        }
+        Err(DataUriError::NotDataUri) => {}
+    }
+
+    match load_virtual_resource(
+        resource_loader,
+        ResourceKind::Stylesheet,
+        url,
+        MAX_STYLESHEET_BYTES,
+    ) {
+        VirtualLoadResult::Loaded(bytes) => {
+            let key = url.to_owned();
+            if !active_urls.insert(key.clone()) {
+                if let Some(diag) = diagnostics {
+                    diag.push(Diagnostic::new(
+                        DiagnosticSeverity::Error,
+                        DiagnosticCode::ImportCycle,
+                        format!("detected cyclic CSS @import involving '{url}'"),
+                        Some(url.to_owned()),
+                        None,
+                    ));
+                }
+                return;
+            }
+            match String::from_utf8(bytes) {
+                Ok(css) => {
+                    *loaded_count += 1;
+                    parse_css_with_imports(
+                        &css,
+                        base_dir,
+                        resource_loader,
+                        depth,
+                        loaded_count,
+                        active_paths,
+                        active_urls,
+                        stylesheet,
+                        diagnostics,
+                    );
+                }
+                Err(_) => {
+                    if let Some(diag) = diagnostics {
+                        diag.push(Diagnostic::new(
+                            DiagnosticSeverity::Warning,
+                            DiagnosticCode::MissingResource,
+                            format!("stylesheet resource is not valid UTF-8: {url}"),
+                            Some(url.to_owned()),
+                            None,
+                        ));
+                    }
+                }
+            }
+            active_urls.remove(&key);
+            return;
+        }
+        VirtualLoadResult::SizeLimitExceeded { .. } => {
+            if let Some(diag) = diagnostics {
+                diag.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::MissingResource,
+                    format!("stylesheet resource exceeds size limit: {url}"),
                     Some(url.to_owned()),
                     None,
                 ));
             }
             return;
         }
-        if let Ok(css) = String::from_utf8(bytes) {
-            *loaded_count += 1;
-            parse_css_with_imports(
-                &css,
-                base_dir,
-                resource_loader,
-                depth,
-                loaded_count,
-                active_paths,
-                active_urls,
-                stylesheet,
-                diagnostics,
-            );
-        }
-        active_urls.remove(&key);
-        return;
+        VirtualLoadResult::NotFound => {}
     }
 
-    let Some((candidate, bytes)) = load_local_asset(url, base_dir, MAX_STYLESHEET_BYTES) else {
-        if let Some(diag) = diagnostics
-            && !url.to_ascii_lowercase().starts_with("data:")
-        {
-            let (code, msg) = if is_remote_url(url) {
-                (
-                    DiagnosticCode::BlockedRemoteResource,
-                    format!("blocked remote stylesheet resource in offline mode: {url}"),
-                )
-            } else {
-                (
-                    DiagnosticCode::MissingResource,
-                    format!("could not resolve stylesheet resource: {url}"),
-                )
-            };
-            diag.push(Diagnostic::new(
-                DiagnosticSeverity::Warning,
-                code,
-                msg,
-                Some(url.to_owned()),
-                None,
-            ));
+    let (canonical, bytes) = match load_local_asset(url, base_dir, MAX_STYLESHEET_BYTES) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            if let Some(diag) = diagnostics {
+                let (code, msg) = match err {
+                    LocalAssetError::RemoteUrl => (
+                        DiagnosticCode::BlockedRemoteResource,
+                        format!("blocked remote stylesheet resource in offline mode: {url}"),
+                    ),
+                    LocalAssetError::BlockedPath => (
+                        DiagnosticCode::MissingResource,
+                        format!("blocked disallowed local stylesheet path: {url}"),
+                    ),
+                    LocalAssetError::SizeLimitExceeded => (
+                        DiagnosticCode::MissingResource,
+                        format!("stylesheet resource exceeds size limit: {url}"),
+                    ),
+                    LocalAssetError::NoBaseDir
+                    | LocalAssetError::NotFound
+                    | LocalAssetError::IoError => (
+                        DiagnosticCode::MissingResource,
+                        format!("could not resolve stylesheet resource: {url}"),
+                    ),
+                };
+                diag.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    code,
+                    msg,
+                    Some(url.to_owned()),
+                    None,
+                ));
+            }
+            return;
         }
-        return;
     };
-    let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
     if !active_paths.insert(canonical.clone()) {
         if let Some(diag) = diagnostics {
             diag.push(Diagnostic::new(
@@ -844,24 +921,38 @@ fn load_external_css_url(
         }
         return;
     }
-    if let Ok(css) = String::from_utf8(bytes) {
-        *loaded_count += 1;
-        let next_dir = candidate.parent().or(base_dir);
-        parse_css_with_imports(
-            &css,
-            next_dir,
-            resource_loader,
-            depth,
-            loaded_count,
-            active_paths,
-            active_urls,
-            stylesheet,
-            diagnostics,
-        );
+    match String::from_utf8(bytes) {
+        Ok(css) => {
+            *loaded_count += 1;
+            let next_dir = canonical.parent().or(base_dir);
+            parse_css_with_imports(
+                &css,
+                next_dir,
+                resource_loader,
+                depth,
+                loaded_count,
+                active_paths,
+                active_urls,
+                stylesheet,
+                diagnostics,
+            );
+        }
+        Err(_) => {
+            if let Some(diag) = diagnostics {
+                diag.push(Diagnostic::new(
+                    DiagnosticSeverity::Warning,
+                    DiagnosticCode::MissingResource,
+                    format!("stylesheet resource is not valid UTF-8: {url}"),
+                    Some(url.to_owned()),
+                    None,
+                ));
+            }
+        }
     }
     active_paths.remove(&canonical);
 }
 
+#[allow(clippy::too_many_lines)]
 fn load_html_attachments(
     doc: &DomDoc,
     base_dir: Option<&Path>,
@@ -875,81 +966,141 @@ fn load_html_attachments(
             .as_deref()
             .and_then(AttachmentRelationship::parse)
             .unwrap_or(AttachmentRelationship::Unspecified);
+        let trimmed = link.href.trim();
 
-        if let Some((bytes, data_mime)) = decode_data_uri(&link.href, MAX_ATTACHMENT_BYTES) {
-            let filename = link
-                .filename
-                .unwrap_or_else(|| format!("attachment-{}.bin", out.len() + 1));
-            let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
-            if let Some(mime) = link.mime_type.or(data_mime) {
-                att = att.with_mime_type(mime);
+        match decode_data_uri(trimmed, MAX_ATTACHMENT_BYTES) {
+            Ok(decoded) => {
+                let filename = link
+                    .filename
+                    .unwrap_or_else(|| format!("attachment-{}.bin", out.len() + 1));
+                let mut att = PdfAttachment::new(filename, decoded.bytes).with_relationship(rel);
+                if let Some(mime) = link.mime_type.or(decoded.mime) {
+                    att = att.with_mime_type(mime);
+                }
+                if let Some(desc) = link.description {
+                    att = att.with_description(desc);
+                }
+                out.push(att);
+                continue;
             }
-            if let Some(desc) = link.description {
-                att = att.with_description(desc);
+            Err(DataUriError::Malformed) => {
+                if let Some(diag) = diagnostics {
+                    diag.push(Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        DiagnosticCode::MissingResource,
+                        "failed to decode data: URI attachment",
+                        Some(truncated_target(trimmed)),
+                        None,
+                    ));
+                }
+                continue;
             }
-            out.push(att);
-            continue;
+            Err(DataUriError::SizeLimitExceeded) => {
+                if let Some(diag) = diagnostics {
+                    diag.push(Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        DiagnosticCode::MissingResource,
+                        "data: URI attachment exceeds size limit",
+                        Some(truncated_target(trimmed)),
+                        None,
+                    ));
+                }
+                continue;
+            }
+            Err(DataUriError::NotDataUri) => {}
         }
 
-        if let Some(loader) = resource_loader
-            && let Some(bytes) = loader.load(ResourceKind::Attachment, link.href.trim())
-            && bytes.len() <= MAX_ATTACHMENT_BYTES
-        {
-            let filename = link.filename.unwrap_or_else(|| {
-                let stripped = link.href.split(['?', '#']).next().unwrap_or(&link.href);
-                stripped
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("attachment.bin")
-                    .to_owned()
-            });
-            let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
-            if let Some(mime) = link.mime_type {
-                att = att.with_mime_type(mime);
+        match load_virtual_resource(
+            resource_loader,
+            ResourceKind::Attachment,
+            trimmed,
+            MAX_ATTACHMENT_BYTES,
+        ) {
+            VirtualLoadResult::Loaded(bytes) => {
+                let filename = link.filename.unwrap_or_else(|| {
+                    let stripped = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+                    stripped
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("attachment.bin")
+                        .to_owned()
+                });
+                let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
+                if let Some(mime) = link.mime_type {
+                    att = att.with_mime_type(mime);
+                }
+                if let Some(desc) = link.description {
+                    att = att.with_description(desc);
+                }
+                out.push(att);
+                continue;
             }
-            if let Some(desc) = link.description {
-                att = att.with_description(desc);
+            VirtualLoadResult::SizeLimitExceeded { .. } => {
+                if let Some(diag) = diagnostics {
+                    diag.push(Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        DiagnosticCode::MissingResource,
+                        format!("attachment resource exceeds size limit: {trimmed}"),
+                        Some(trimmed.to_owned()),
+                        None,
+                    ));
+                }
+                continue;
             }
-            out.push(att);
-            continue;
+            VirtualLoadResult::NotFound => {}
         }
 
-        if let Some((path, bytes)) = load_local_asset(&link.href, base_dir, MAX_ATTACHMENT_BYTES) {
-            let filename = link.filename.unwrap_or_else(|| {
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("attachment.bin")
-                    .to_owned()
-            });
-            let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
-            if let Some(mime) = link.mime_type {
-                att = att.with_mime_type(mime);
+        match load_local_asset(trimmed, base_dir, MAX_ATTACHMENT_BYTES) {
+            Ok((path, bytes)) => {
+                let filename = link.filename.unwrap_or_else(|| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin")
+                        .to_owned()
+                });
+                let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
+                if let Some(mime) = link.mime_type {
+                    att = att.with_mime_type(mime);
+                }
+                if let Some(desc) = link.description {
+                    att = att.with_description(desc);
+                }
+                out.push(att);
             }
-            if let Some(desc) = link.description {
-                att = att.with_description(desc);
+            Err(err) => {
+                if let Some(diag) = diagnostics {
+                    let (code, msg) = match err {
+                        LocalAssetError::RemoteUrl => (
+                            DiagnosticCode::BlockedRemoteResource,
+                            format!(
+                                "blocked remote attachment resource in offline mode: {trimmed}"
+                            ),
+                        ),
+                        LocalAssetError::BlockedPath => (
+                            DiagnosticCode::MissingResource,
+                            format!("blocked disallowed local attachment path: {trimmed}"),
+                        ),
+                        LocalAssetError::SizeLimitExceeded => (
+                            DiagnosticCode::MissingResource,
+                            format!("attachment resource exceeds size limit: {trimmed}"),
+                        ),
+                        LocalAssetError::NoBaseDir
+                        | LocalAssetError::NotFound
+                        | LocalAssetError::IoError => (
+                            DiagnosticCode::MissingResource,
+                            format!("could not resolve attachment resource: {trimmed}"),
+                        ),
+                    };
+                    diag.push(Diagnostic::new(
+                        DiagnosticSeverity::Warning,
+                        code,
+                        msg,
+                        Some(trimmed.to_owned()),
+                        None,
+                    ));
+                }
             }
-            out.push(att);
-        } else if let Some(diag) = diagnostics {
-            let trimmed = link.href.trim();
-            let (code, msg) = if is_remote_url(trimmed) {
-                (
-                    DiagnosticCode::BlockedRemoteResource,
-                    format!("blocked remote attachment resource in offline mode: {trimmed}"),
-                )
-            } else {
-                (
-                    DiagnosticCode::MissingResource,
-                    format!("could not resolve attachment resource: {trimmed}"),
-                )
-            };
-            diag.push(Diagnostic::new(
-                DiagnosticSeverity::Warning,
-                code,
-                msg,
-                Some(trimmed.to_owned()),
-                None,
-            ));
         }
     }
     out
@@ -972,100 +1123,6 @@ fn extract_html_creation_date(doc: &DomDoc) -> Option<PdfDateTime> {
         }
     }
     None
-}
-
-fn load_local_asset(
-    url: &str,
-    base_dir: Option<&Path>,
-    max_bytes: usize,
-) -> Option<(PathBuf, Vec<u8>)> {
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
-        return None;
-    }
-
-    let base = base_dir?;
-    let stripped = url.split(['?', '#']).next().unwrap_or(url);
-    let clean = stripped.strip_prefix("file://").unwrap_or(stripped);
-    if clean.is_empty() {
-        return None;
-    }
-    let candidate = if Path::new(clean).is_absolute() {
-        Path::new(clean).to_path_buf()
-    } else {
-        base.join(clean)
-    };
-
-    let metadata = fs::metadata(&candidate).ok()?;
-    if !metadata.is_file() || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > max_bytes {
-        return None;
-    }
-    let bytes = fs::read(&candidate).ok()?;
-    Some((candidate, bytes))
-}
-
-fn decode_data_uri(url: &str, max_bytes: usize) -> Option<(Vec<u8>, Option<String>)> {
-    let rest = url.strip_prefix("data:").or_else(|| {
-        url.get(..5)
-            .filter(|p| p.eq_ignore_ascii_case("data:"))
-            .map(|_| &url[5..])
-    })?;
-    let (meta, payload) = rest.split_once(',')?;
-    let is_base64 = meta
-        .split(';')
-        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
-    let mime = meta
-        .split(';')
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("base64"))
-        .map(ToOwned::to_owned);
-
-    let bytes = if is_base64 {
-        let compact: String = payload
-            .chars()
-            .filter(|c| !c.is_ascii_whitespace())
-            .collect();
-        if compact.len() > max_bytes.saturating_mul(2) {
-            return None;
-        }
-        STANDARD
-            .decode(compact.as_bytes())
-            .or_else(|_| STANDARD_NO_PAD.decode(compact.as_bytes()))
-            .ok()?
-    } else {
-        percent_decode(payload)
-    };
-
-    (bytes.len() <= max_bytes).then_some((bytes, mime))
-}
-
-fn percent_decode(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-const fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Platform-portable microsecond stopwatch (no-op when `enabled` is `false` or on

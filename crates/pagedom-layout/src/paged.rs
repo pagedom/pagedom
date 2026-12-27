@@ -407,6 +407,7 @@ pub(crate) fn render_all_page_margin_boxes(
     font_cx: &mut ParleyFontContext,
     worker_sync: &WorkerFontSync,
     layout_cx: &mut LayoutContext<TextBrush>,
+    assets: crate::resources::AssetContext<'_>,
 ) {
     let total_pages = i32::try_from(pages.len()).unwrap_or(i32::MAX);
     #[cfg(not(feature = "parallel"))]
@@ -473,6 +474,7 @@ pub(crate) fn render_all_page_margin_boxes(
                     &eval_cx,
                     font_cx,
                     layout_cx,
+                    assets,
                 );
                 page.fragments.append(&mut margin_frags);
             }
@@ -584,6 +586,7 @@ pub(crate) fn render_all_page_margin_boxes(
                                 &eval_cx,
                                 fc,
                                 lc,
+                                assets,
                             )
                         })
                         .collect()
@@ -711,6 +714,7 @@ fn layout_page_margin_boxes(
     eval_cx: &PageEvalContext<'_>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    assets: crate::resources::AssetContext<'_>,
 ) -> Vec<Fragment> {
     let mut out = Vec::new();
     let pw = page_style.size.width.raw();
@@ -770,7 +774,7 @@ fn layout_page_margin_boxes(
             && let Some(prep) =
                 prepare_margin_box(style, eval_cx, rect.width.raw(), font_cx, layout_cx)
         {
-            render_margin_box_into(&prep, rect, font_cx, layout_cx, &mut out);
+            render_margin_box_into(&prep, rect, font_cx, layout_cx, assets, &mut out);
         }
     }
 
@@ -789,6 +793,7 @@ fn layout_page_margin_boxes(
             eval_cx,
             font_cx,
             layout_cx,
+            assets,
             &mut out,
         );
     }
@@ -808,6 +813,7 @@ fn layout_page_margin_boxes(
             eval_cx,
             font_cx,
             layout_cx,
+            assets,
             &mut out,
         );
     }
@@ -827,6 +833,7 @@ fn layout_page_margin_boxes(
             eval_cx,
             font_cx,
             layout_cx,
+            assets,
             &mut out,
         );
     }
@@ -846,6 +853,7 @@ fn layout_page_margin_boxes(
             eval_cx,
             font_cx,
             layout_cx,
+            assets,
             &mut out,
         );
     }
@@ -865,6 +873,7 @@ fn layout_horizontal_edge(
     eval_cx: &PageEvalContext<'_>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    assets: crate::resources::AssetContext<'_>,
     out: &mut Vec<Fragment>,
 ) {
     let left = boxes[0].and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
@@ -889,6 +898,7 @@ fn layout_horizontal_edge(
             },
             font_cx,
             layout_cx,
+            assets,
             out,
         );
     }
@@ -903,6 +913,7 @@ fn layout_horizontal_edge(
             },
             font_cx,
             layout_cx,
+            assets,
             out,
         );
     }
@@ -917,6 +928,7 @@ fn layout_horizontal_edge(
             },
             font_cx,
             layout_cx,
+            assets,
             out,
         );
     }
@@ -933,6 +945,7 @@ fn layout_vertical_edge(
     eval_cx: &PageEvalContext<'_>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    assets: crate::resources::AssetContext<'_>,
     out: &mut Vec<Fragment>,
 ) {
     let top = boxes[0].and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
@@ -963,6 +976,7 @@ fn layout_vertical_edge(
             },
             font_cx,
             layout_cx,
+            assets,
             out,
         );
     }
@@ -977,6 +991,7 @@ fn layout_vertical_edge(
             },
             font_cx,
             layout_cx,
+            assets,
             out,
         );
     }
@@ -991,6 +1006,7 @@ fn layout_vertical_edge(
             },
             font_cx,
             layout_cx,
+            assets,
             out,
         );
     }
@@ -1139,6 +1155,7 @@ fn render_margin_box_into(
     outer_rect: Rect,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    assets: crate::resources::AssetContext<'_>,
     out: &mut Vec<Fragment>,
 ) {
     let artifact_kind = margin_box_artifact_kind(prep.mb.kind);
@@ -1156,7 +1173,7 @@ fn render_margin_box_into(
         return;
     }
 
-    let bg_layers = resolve_background_layers(style, crate::resources::AssetContext::default());
+    let bg_layers = resolve_background_layers(style, assets);
     if style.visibility == pagedom_css::Visibility::Visible && has_visible_box(style, &bg_layers) {
         out.push(Fragment {
             rect: border_rect,
