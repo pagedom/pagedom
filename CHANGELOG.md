@@ -5,7 +5,7 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-28
 
 ### Security
 - **Crash, Hang, DoS, Finiteness & `x86_64`/`wasm32` Determinism Hardening (`pagedom-dom`, `pagedom-css`, `pagedom-layout`, `pagedom-paint`, `pagedom-pdf-backend`, `docs/refactor-plan.md` Step 2):**
