@@ -553,9 +553,29 @@ pub(crate) fn emit_fixed_elements(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) {
+    #[inline]
+    fn bits(v: f32) -> u32 {
+        if v == 0.0 {
+            0.0_f32.to_bits()
+        } else {
+            v.to_bits()
+        }
+    }
+
+    type FixedCacheKey = (usize, u32, u32, u32, u32);
+    type FixedCacheVal = (
+        i32,
+        Vec<Fragment>,
+        Vec<(Rect, String, Option<StructNodeId>)>,
+    );
+
     if fixed_elements.is_empty() || pages.is_empty() {
         return;
     }
+
+    let cache_enabled = pages.len() > 1;
+    let mut cache: std::collections::HashMap<FixedCacheKey, FixedCacheVal> =
+        std::collections::HashMap::new();
 
     let mut rendered_first = false;
     for (page_idx, page) in pages.iter().enumerate() {
@@ -568,16 +588,52 @@ pub(crate) fn emit_fixed_elements(
             width: page.style.content_width(),
             height: page.style.content_height(),
         };
-        for fixed in fixed_elements {
-            let (z_index, mut frags, outputs) =
-                layout_out_of_flow_box(&fixed.child, cb, cb.x, cb.y, font_cx, layout_cx);
-            // On repeated pages after the first, tag fixed fragments as pagination artifacts for PDF/UA.
-            if rendered_first {
-                mark_fragments_as_artifact(&mut frags, ArtifactKind::PaginationOther);
-            }
-            for (rect, href, sn) in outputs.explicit_links {
-                explicit_links.push((page_idx, rect, href, sn));
-            }
+        let cb_key_base = (
+            bits(cb.x.raw()),
+            bits(cb.y.raw()),
+            bits(cb.width.raw()),
+            bits(cb.height.raw()),
+        );
+        for (fixed_idx, fixed) in fixed_elements.iter().enumerate() {
+            let key = (
+                fixed_idx,
+                cb_key_base.0,
+                cb_key_base.1,
+                cb_key_base.2,
+                cb_key_base.3,
+            );
+            let (z_index, frags) =
+                if rendered_first && let Some((z, cached_frags, cached_links)) = cache.get(&key) {
+                    for (rect, href, sn) in cached_links {
+                        explicit_links.push((page_idx, *rect, href.clone(), *sn));
+                    }
+                    (*z, cached_frags.clone())
+                } else {
+                    let (z_index, mut frags, outputs) =
+                        layout_out_of_flow_box(&fixed.child, cb, cb.x, cb.y, font_cx, layout_cx);
+                    // On repeated pages after the first, tag fixed fragments as pagination artifacts for PDF/UA.
+                    if rendered_first {
+                        mark_fragments_as_artifact(&mut frags, ArtifactKind::PaginationOther);
+                    }
+                    if cache_enabled {
+                        let mut artifact_frags = frags.clone();
+                        if !rendered_first {
+                            mark_fragments_as_artifact(
+                                &mut artifact_frags,
+                                ArtifactKind::PaginationOther,
+                            );
+                        }
+                        for (rect, href, sn) in &outputs.explicit_links {
+                            explicit_links.push((page_idx, *rect, href.clone(), *sn));
+                        }
+                        cache.insert(key, (z_index, artifact_frags, outputs.explicit_links));
+                    } else {
+                        for (rect, href, sn) in outputs.explicit_links {
+                            explicit_links.push((page_idx, rect, href, sn));
+                        }
+                    }
+                    (z_index, frags)
+                };
             if let Some(slot) = page_layers.get_mut(page_idx) {
                 slot.push(LayeredGroup {
                     z_index,

@@ -23,7 +23,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 - [x] **Step P1:** CSS cascade indexing (`by_id`/`by_class`), `@property` fast path & `OwnedOrRef` boxing
 - [x] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → 328B) & `Arc<ComputedStyle>` sharing into layout
 - [x] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
-- [ ] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
+- [x] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
 - [ ] **Step P5:** Paint `DrawCommand` slimming (~280B → ≤88B) & PDF backend caching/zero-copy
 - [ ] **Step P6:** `Document`, Facade, WASM & Python zero-copy and caching wins
 
@@ -201,11 +201,11 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 
 - **Files:** `crates/pagedom-layout/src/lib.rs`, `block.rs`, `inline.rs`, `table.rs`, `taffy_layout.rs`, `paged.rs`, `positioned.rs`, `multicol.rs`, `media.rs`, `hyphenation.rs`, `accessibility.rs`
 - **Tasks:**
-  - [ ] **Font & Media caching:**
+  - [x] **Font & Media caching:**
     - `lib.rs:317-335` (`FontContext::isolated_copy`): clone the base font registry / share pre-discovered OS font index instead of calling `make_parley_font_context` (OS font scan + 10 fallback script prewarms) on every document with `@font-face`.
     - `lib.rs:258-277, 909-910`: store `Arc<[u8]>` alongside `Blob<u8>` at font registration time so `custom_font_bytes` / `custom_font_aliases` are O(1) `Arc::clone`s (or computed lazily only when SVGs exist).
     - `media.rs:499-618`: add a per-document decoded-image cache (`HashMap<String, Option<(ImageSource, Pt, Pt)>>`) sharing `Arc<Vec<u8>>` so repeated `<img>` / `background-image: url(...)` logos/icons are read and header-decoded once.
-  - [ ] **Eliminate redundant layout & shaping passes:**
+  - [x] **Eliminate redundant layout & shaping passes:**
     - `taffy_layout.rs:1530-1567`: reuse `measure_session` for `inline-flex`/`inline-grid` instead of dropping it and creating an empty `TaffySession::new()`.
     - `taffy_layout.rs:761, 1104, 2147`: cache `layout_unpaginated_table` output in `TaffySession` between Taffy measure and emit phases.
     - `block.rs:4228-4292`: avoid laying out every footnote twice when `footnote_counter_reset.is_some()`.
@@ -215,12 +215,25 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
     - `inline.rs:2254-2344`: cache `font_covers_text` / `resolve_special_glyph` / `resolve_ellipsis_glyph` results per `(font_family, font_size, weight, style)` instead of building a throwaway `parley::Layout` per list item/hyphenated block.
     - `block.rs:253-265`: index `id -> text` lazily once instead of `O(N)` full DOM scan per `target-text()`.
     - `block.rs:2913, 4587-4741`: memoize lookahead first-paragraph / `measure_min_start_height` shaping across nested `div > div > div > p` wrappers so the first paragraph isn't shaped `O(depth)` times.
-  - [ ] **Micro-allocation cleanup:**
+  - [x] **Micro-allocation cleanup:**
     - `hyphenation.rs:239-351, 438, 453-459`: use stack buffers for words `<= 62` chars (cutting 5 heap `Vec` allocs per word), remove redundant `is_unbreakable_token` (5 extra scans already covered by `is_word_letter`), precompute `last_letter_idx` (O(n) instead of O(n²)), return `Cow<'_, str>` from `strip_soft_hyphens`.
     - `accessibility.rs:220, 405-558`: limit `extract_document_metadata` to `<html>`/`<head>` (don't scan full `<body>`), borrow `active_lang: Option<&str>`, and use `eq_ignore_ascii_case` instead of allocating `el.tag.to_ascii_lowercase()` per element.
 - **Expected Impact:** Dramatic speedups on repeated-logo reports, `@font-face` docs, flex/grid/table hybrids, and hyphenated long-form books.
 - **Acceptance Criteria:**
   - Repeated-image and inline-SVG/`@font-face` benchmarks show major layout & font-stage speedups; determinism check passes.
+
+### Step P4 Results (Windows `x86_64`, `--release`, `--runs 10 --profile`)
+
+| Document | Layout (P3 → P4) | Layout Delta (vs P3 / P0) | Warm Med (P3 → P4) | Peak RSS (P3 → P4) | SHA-256 Match |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `03_repeated_images_tiled.html` | 40.53 → 9.04 ms | **4.48× faster** (`-77.7%` / `-89.5%` vs P0) | 167.50 → 142.04 ms (`-15.2%`) | 28.2 → 24.8 MiB (`-12.1%`) | exact (`0b15d9217fbc`) |
+| `04_svg_fontface_report.html` | 3.94 → 2.86 ms | **1.38× faster** (`-27.4%` / `-36.7%` vs P0) | 609.09 → 606.58 ms | 25.4 → 21.6 MiB (`-15.0%`) | exact (`7785760df4e7`) |
+| `01_utility_css.html` | 59.57 → 49.34 ms | **1.21× faster** (`-17.2%` / `-57.2%` vs P0) | 91.03 → 84.29 ms (`-7.4%`) | 31.7 → 32.2 MiB | exact (`89d42694d56e`) |
+| `02_financial_report.html` | 77.47 → 69.20 ms | **1.12× faster** (`-10.7%` / `-58.2%` vs P0) | 237.35 → 262.02 ms | 153.0 → 152.8 MiB | exact (`37445fc356b0`) |
+| `02_large_table.html` | 26.21 → 29.77 ms | `-55.9%` vs P0 | 108.25 → 105.35 ms (`-2.7%`) | 86.7 → 88.9 MiB | exact (`a982fa0cdaa2`) |
+| `03_resume_flex.html` | 3.58 (P0) → 2.15 ms | **1.67× faster** (`-39.9%` vs P0) | 12.76 (P0) → 8.69 ms (`-31.9%`) | 14.2 → 13.9 MiB | exact (`7319ac6a8875`) |
+
+- All 13 corpus, stress, and template PDFs verified byte-for-byte deterministic under both Standard (exact SHA-256 match vs Steps P0–P3) and `--pdf-ua`. Remaining time on `03_repeated_images_tiled.html` (`129.69 ms` PDF) and `04_svg_fontface_report.html` (`595.19 ms` PDF) is now isolated cleanly to the PDF backend targeted in Step P5.
 
 ---
 

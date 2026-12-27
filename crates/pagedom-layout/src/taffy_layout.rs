@@ -403,6 +403,8 @@ fn f32_bits(v: f32) -> u32 {
     }
 }
 
+type CachedTableLayout = (f32, Option<Vec<Fragment>>);
+
 /// Pure memoization cache scoped to a single immutable borrowed layout call.
 ///
 /// Keys are immutable node addresses and normalized IEEE-754 bit patterns.
@@ -419,7 +421,7 @@ struct TaffySession {
     fg_intrinsic_widths: HashMap<usize, (f32, f32)>,
     table_intrinsic_widths: HashMap<usize, (f32, f32)>,
     block_children_height_cache: HashMap<(usize, u32), f32>,
-    table_height_cache: HashMap<(usize, u32), f32>,
+    table_layout_cache: HashMap<(usize, u32), CachedTableLayout>,
     fg_height_cache: HashMap<(usize, u32), f32>,
 }
 
@@ -779,12 +781,14 @@ fn measure_taffy_leaf(
             };
             let clamped_w = content_w.max(1.0);
             let h_key = (table_ptr, f32_bits(clamped_w));
-            let h = if let Some(&cached_h) = session.table_height_cache.get(&h_key) {
+            let h = if let Some(&(cached_h, _)) = session.table_layout_cache.get(&h_key) {
                 cached_h
             } else {
-                let (computed_h, _) =
+                let (computed_h, frags) =
                     layout_unpaginated_table(table, Pt::ZERO, Pt(clamped_w), font_cx, layout_cx);
-                session.table_height_cache.insert(h_key, computed_h);
+                session
+                    .table_layout_cache
+                    .insert(h_key, (computed_h, Some(frags)));
                 computed_h
             };
             Size {
@@ -1122,12 +1126,14 @@ fn measure_block_children_height_cached(
 
                 let t_ptr = std::ptr::from_ref(nested_table) as usize;
                 let h_key = (t_ptr, f32_bits(width.raw()));
-                let t_h = if let Some(&cached_h) = session.table_height_cache.get(&h_key) {
+                let t_h = if let Some(&(cached_h, _)) = session.table_layout_cache.get(&h_key) {
                     cached_h
                 } else {
-                    let (computed_h, _) =
+                    let (computed_h, frags) =
                         layout_unpaginated_table(nested_table, Pt::ZERO, width, font_cx, layout_cx);
-                    session.table_height_cache.insert(h_key, computed_h);
+                    session
+                        .table_layout_cache
+                        .insert(h_key, (computed_h, Some(frags)));
                     computed_h
                 };
                 cursor_y += t_h;
@@ -1387,9 +1393,24 @@ fn layout_children_cached(
                     cursor_y += nested_table.style.margin.top.raw();
                 }
 
-                let (t_h, mut t_frags) =
-                    layout_unpaginated_table(nested_table, origin_x, width, font_cx, layout_cx);
-                translate_fragments(&mut t_frags, 0.0, cursor_y);
+                let t_ptr = std::ptr::from_ref(nested_table) as usize;
+                let h_key = (t_ptr, f32_bits(width.raw()));
+                let (t_h, t_frags) = if let Some((cached_h, frags_slot)) =
+                    session.table_layout_cache.get_mut(&h_key)
+                    && let Some(mut frags) = frags_slot.take()
+                {
+                    if origin_x.raw() != 0.0 || cursor_y != 0.0 {
+                        translate_fragments(&mut frags, origin_x.raw(), cursor_y);
+                    }
+                    (*cached_h, frags)
+                } else {
+                    let (h, mut frags) =
+                        layout_unpaginated_table(nested_table, origin_x, width, font_cx, layout_cx);
+                    if cursor_y != 0.0 {
+                        translate_fragments(&mut frags, 0.0, cursor_y);
+                    }
+                    (h, frags)
+                };
                 out.extend(t_frags);
 
                 cursor_y += t_h;
@@ -1597,6 +1618,8 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         override_box,
     );
 
+    let mut session = TaffySession::new();
+
     // Per CSS Flexbox §3 / Grid §3: `inline-flex` / `inline-grid` with `width: auto`
     // shrink-to-fit their content clamped to the available width.
     if override_box.and_then(|o| o.width).is_none()
@@ -1606,10 +1629,9 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         )
         && matches!(style.width, SizeValue::Auto)
     {
-        let mut measure_session = TaffySession::new();
         let (_, max_w) = measure_flex_grid_intrinsic_widths_cached(
             node,
-            &mut measure_session,
+            &mut session,
             paginator.font_cx,
             &mut paginator.layout_cx,
         );
@@ -1643,7 +1665,6 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         }
     }
 
-    let mut session = TaffySession::new();
     let computed = compute_taffy_tree_with_height(
         node,
         border_box_w,
@@ -2222,9 +2243,24 @@ fn emit_taffy_node_unsplit_at(
             wrap_unpaginated_box(box_rect, &block.style, &block.background_layers, inner, out);
         }
         TaffyItemCtx::Table(table) => {
-            let (_, mut t_frags) =
-                layout_unpaginated_table(table, Pt(abs_x), Pt(w.max(1.0)), font_cx, layout_cx);
-            translate_fragments(&mut t_frags, 0.0, abs_y);
+            let table_ptr = std::ptr::from_ref(*table) as usize;
+            let clamped_w = w.max(1.0);
+            let h_key = (table_ptr, f32_bits(clamped_w));
+            let t_frags = if let Some((_, frags_slot)) = session.table_layout_cache.get_mut(&h_key)
+                && let Some(mut frags) = frags_slot.take()
+            {
+                if abs_x != 0.0 || abs_y != 0.0 {
+                    translate_fragments(&mut frags, abs_x, abs_y);
+                }
+                frags
+            } else {
+                let (_, mut frags) =
+                    layout_unpaginated_table(table, Pt(abs_x), Pt(clamped_w), font_cx, layout_cx);
+                if abs_y != 0.0 {
+                    translate_fragments(&mut frags, 0.0, abs_y);
+                }
+                frags
+            };
             out.extend(t_frags);
         }
         TaffyItemCtx::Replaced(replaced) => {

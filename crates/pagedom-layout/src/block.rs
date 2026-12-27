@@ -1,7 +1,8 @@
 //! Block formatting context (BFC), box model, margin collapsing, and
 //! fragmentation-first line-level pagination with `orphans`/`widows` and `break-*`.
 
-use crate::resources::AssetContext;
+use crate::resources::{AssetContext, ImageCache};
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,9 +25,9 @@ use crate::book::{
 };
 use crate::floats::{ActiveFloat, FloatSpace, layout_float_box};
 use crate::inline::{
-    ActiveDecorations, InlineItem, PreparedInline, ShapedLineEntry, TextBrush,
-    shape_inline_entries_with_indent, shape_inline_entries_with_pseudos, shape_inline_items,
-    shape_inline_items_with_indent,
+    ActiveDecorations, GlyphProbeCacheGuard, InlineItem, PreparedInline, ShapedLineEntry,
+    TextBrush, shape_inline_entries_with_indent, shape_inline_entries_with_pseudos,
+    shape_inline_items, shape_inline_items_with_indent,
 };
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, compute_object_fit, load_image_src,
@@ -106,6 +107,8 @@ pub(crate) struct CounterEnv {
     lists: Vec<ListContext>,
     footnote_ordinal: i32,
     registry: pagedom_css::CounterStyleRegistry,
+    target_id_index: OnceCell<HashMap<String, NodeId>>,
+    target_text_cache: RefCell<HashMap<NodeId, String>>,
 }
 
 impl CounterEnv {
@@ -115,7 +118,38 @@ impl CounterEnv {
             lists: Vec::new(),
             footnote_ordinal: 0,
             registry,
+            target_id_index: OnceCell::new(),
+            target_text_cache: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn find_target_text(&self, doc: &Document, anchor: &str) -> String {
+        if anchor.is_empty() {
+            return String::new();
+        }
+        let id_index = self.target_id_index.get_or_init(|| {
+            let mut map = HashMap::new();
+            for id in doc.descendants(doc.root()) {
+                if let Some(el) = doc.element(id)
+                    && let Some(elem_id) = el.id()
+                    && !elem_id.is_empty()
+                {
+                    map.entry(elem_id.to_owned()).or_insert(id);
+                }
+            }
+            map
+        });
+        let Some(&target_node) = id_index.get(anchor) else {
+            return String::new();
+        };
+        if let Some(cached) = self.target_text_cache.borrow().get(&target_node) {
+            return cached.clone();
+        }
+        let text = collapse_ws(&doc.text_content(target_node));
+        self.target_text_cache
+            .borrow_mut()
+            .insert(target_node, text.clone());
+        text
     }
 
     fn format_counter(&self, style: CounterStyle, custom: Option<&str>, value: i32) -> String {
@@ -270,20 +304,6 @@ fn resolve_target_anchor(doc: &Document, elem_id: NodeId, target: &TargetRef) ->
     trimmed.strip_prefix('#').unwrap_or(trimmed).to_owned()
 }
 
-fn find_target_text(doc: &Document, anchor: &str) -> String {
-    if anchor.is_empty() {
-        return String::new();
-    }
-    for id in doc.descendants(doc.root()) {
-        if let Some(el) = doc.element(id)
-            && el.id() == Some(anchor)
-        {
-            return collapse_ws(&doc.text_content(id));
-        }
-    }
-    String::new()
-}
-
 /// Evaluates `::before` / `::after` `ContentValue` into structured [`InlineItem`]s
 /// (supporting literal text, `attr()`, `counter()`, `content()`, `target-text()`,
 /// `target-counter()`, and `leader()`).
@@ -368,7 +388,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
             }
             ContentItem::TargetText { target } => {
                 let anchor = resolve_target_anchor(doc, elem_id, target);
-                text_buf.push_str(&find_target_text(doc, &anchor));
+                text_buf.push_str(&counters.find_target_text(doc, &anchor));
             }
             ContentItem::TargetCounter {
                 target,
@@ -2188,6 +2208,10 @@ pub(crate) struct Paginator<'a> {
     pub(crate) col_schedule: Option<crate::multicol::ColumnHeightSchedule>,
     pub(crate) recorded_col_heights: Vec<f32>,
     active_pseudo_node: Option<NodeId>,
+    min_start_height_cache: HashMap<(usize, u32, bool), f32>,
+    block_height_cache: HashMap<(usize, u32, bool), f32>,
+    inline_min_height_cache: HashMap<(usize, u32), f32>,
+    prefetched_inline_entries: HashMap<(usize, u32), Vec<ShapedLineEntry>>,
 }
 
 impl<'a> Paginator<'a> {
@@ -2246,6 +2270,10 @@ impl<'a> Paginator<'a> {
             col_schedule: None,
             recorded_col_heights: Vec::new(),
             active_pseudo_node: None,
+            min_start_height_cache: HashMap::new(),
+            block_height_cache: HashMap::new(),
+            inline_min_height_cache: HashMap::new(),
+            prefetched_inline_entries: HashMap::new(),
         })
     }
 
@@ -2301,6 +2329,10 @@ impl<'a> Paginator<'a> {
             col_schedule: Some(schedule),
             recorded_col_heights: Vec::new(),
             active_pseudo_node: None,
+            min_start_height_cache: HashMap::new(),
+            block_height_cache: HashMap::new(),
+            inline_min_height_cache: HashMap::new(),
+            prefetched_inline_entries: HashMap::new(),
         }
     }
 
@@ -4085,14 +4117,23 @@ impl<'a> Paginator<'a> {
                 &mut self.layout_cx,
             )
         } else {
-            shape_inline_entries_with_indent(
-                items,
-                style,
-                apply_text_indent,
-                content_width,
-                self.font_cx,
-                &mut self.layout_cx,
-            )
+            let can_use_prefetched =
+                !apply_text_indent || style.text_indent().resolve(content_width).raw() == 0.0;
+            let prefetch_key = (items.as_ptr() as usize, normalize_pt_bits(content_width));
+            if can_use_prefetched
+                && let Some(cached) = self.prefetched_inline_entries.remove(&prefetch_key)
+            {
+                cached
+            } else {
+                shape_inline_entries_with_indent(
+                    items,
+                    style,
+                    apply_text_indent,
+                    content_width,
+                    self.font_cx,
+                    &mut self.layout_cx,
+                )
+            }
         };
         if entries.is_empty() {
             if !anchors.is_empty() || !string_sets.is_empty() {
@@ -4314,16 +4355,9 @@ impl<'a> Paginator<'a> {
             }
 
             // Commit per-page footnote ordinals and patch superscript call runs if reset per page.
+            // `prepare_line_footnotes` already laid out `committed` using the exact same preview
+            // ordinals on the active page, so we only advance the counter and patch call runs.
             if self.footnote_counter_reset.is_some() {
-                let mut re_committed = Vec::with_capacity(entry.footnotes.len());
-                let area_style = Arc::clone(&self.footnote_area_style);
-                let bw = area_style.borders.widths();
-                let inner_w = Pt((self.current_page().style.content_width().raw()
-                    - area_style.margin.horizontal().raw()
-                    - bw.horizontal().raw()
-                    - area_style.padding.horizontal().raw())
-                .max(1.0));
-                let mut fn_sum = 0.0_f32;
                 for fn_item in &entry.footnotes {
                     self.page_footnote_ordinal = self.page_footnote_ordinal.saturating_add(1);
                     let eff_ord = self.page_footnote_ordinal;
@@ -4349,24 +4383,7 @@ impl<'a> Paginator<'a> {
                             );
                         }
                     }
-                    let c = layout_footnote_entry(
-                        fn_item,
-                        eff_ord,
-                        &area_style,
-                        inner_w,
-                        self.font_cx,
-                        &mut self.layout_cx,
-                    );
-                    fn_sum += c.height;
-                    re_committed.push(c);
                 }
-                let chrome = if self.page_footnotes.is_empty() {
-                    footnote_area_chrome_height(&area_style)
-                } else {
-                    0.0
-                };
-                committed = re_committed;
-                delta_h = chrome + fn_sum;
             }
 
             if !recorded_meta {
@@ -4683,12 +4700,21 @@ impl<'a> Paginator<'a> {
         self.measure_block_height_inner(block, container_width, false)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn measure_block_height_inner(
         &mut self,
         block: &BlockNode,
         container_width: Pt,
         zero_horizontal_margins: bool,
     ) -> f32 {
+        let key = (
+            std::ptr::from_ref(block) as usize,
+            normalize_pt_bits(container_width),
+            zero_horizontal_margins,
+        );
+        if let Some(&cached) = self.block_height_cache.get(&key) {
+            return cached;
+        }
         let style = &block.style;
         let bw = style.borders.widths();
         let margin_h = if zero_horizontal_margins {
@@ -4704,7 +4730,9 @@ impl<'a> Paginator<'a> {
 
         let mut total = bw.vertical().raw() + style.padding.vertical().raw();
         if block.is_hr {
-            return total + 1.0;
+            let result = total + 1.0;
+            self.block_height_cache.insert(key, result);
+            return result;
         }
 
         let mut prev_margin = Pt::ZERO;
@@ -4783,7 +4811,9 @@ impl<'a> Paginator<'a> {
         } else {
             total
         };
-        resolve_block_target_height(style, estimated, v_chrome)
+        let result = resolve_block_target_height(style, estimated, v_chrome);
+        self.block_height_cache.insert(key, result);
+        result
     }
 
     /// Measures the minimum height needed to start this block without creating an empty sliver
@@ -4798,11 +4828,21 @@ impl<'a> Paginator<'a> {
         container_width: Pt,
         zero_horizontal_margins: bool,
     ) -> f32 {
+        let key = (
+            std::ptr::from_ref(block) as usize,
+            normalize_pt_bits(container_width),
+            zero_horizontal_margins,
+        );
+        if let Some(&cached) = self.min_start_height_cache.get(&key) {
+            return cached;
+        }
         let style = &block.style;
         let bw = style.borders.widths();
         let top_chrome = bw.top.raw() + style.padding.top.raw();
         if block.is_hr {
-            return top_chrome + bw.bottom.raw() + style.padding.bottom.raw() + 1.0;
+            let result = top_chrome + bw.bottom.raw() + style.padding.bottom.raw() + 1.0;
+            self.min_start_height_cache.insert(key, result);
+            return result;
         }
 
         let margin_h = if zero_horizontal_margins {
@@ -4840,7 +4880,9 @@ impl<'a> Paginator<'a> {
             }
         };
 
-        top_chrome + first_child_h
+        let result = top_chrome + first_child_h;
+        self.min_start_height_cache.insert(key, result);
+        result
     }
 
     fn measure_inline_min_height(
@@ -4849,18 +4891,40 @@ impl<'a> Paginator<'a> {
         style: &ComputedStyle,
         content_width: Pt,
     ) -> f32 {
-        let lines = shape_inline_items(
+        let key = (items.as_ptr() as usize, normalize_pt_bits(content_width));
+        if let Some(&cached) = self.inline_min_height_cache.get(&key) {
+            return cached;
+        }
+        let entries = shape_inline_entries_with_indent(
             items,
             style,
+            false,
             content_width,
             self.font_cx,
             &mut self.layout_cx,
         );
-        if lines.is_empty() {
-            return 0.0;
+        let min_h = if entries.is_empty() {
+            0.0
+        } else {
+            let orphans = usize::from(style.orphans.max(1)).min(entries.len());
+            entries[..orphans].iter().map(|e| e.line.height.raw()).sum()
+        };
+        self.inline_min_height_cache.insert(key, min_h);
+        if self.prefetched_inline_entries.len() >= 16 {
+            self.prefetched_inline_entries.clear();
         }
-        let orphans = usize::from(style.orphans.max(1)).min(lines.len());
-        lines[..orphans].iter().map(|l| l.height.raw()).sum()
+        self.prefetched_inline_entries.insert(key, entries);
+        min_h
+    }
+}
+
+#[inline]
+fn normalize_pt_bits(pt: Pt) -> u32 {
+    let v = pt.raw();
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
     }
 }
 
@@ -4896,6 +4960,14 @@ pub(crate) fn layout_tree(
         build_struct_tree(doc, style_tree, metadata.language.as_deref())
     } else {
         (StructTree::default(), DomTagMap::disabled())
+    };
+
+    let _probe_guard = GlyphProbeCacheGuard::start();
+    let fallback_image_cache = ImageCache::default();
+    let assets = if assets.image_cache.is_some() {
+        assets
+    } else {
+        assets.with_image_cache(Some(&fallback_image_cache))
     };
 
     let t_block_tree = Stopwatch::start();

@@ -10,6 +10,7 @@
 //! mapped back into the caller's original `&str`, and embedded patterns for English
 //! (`en` / `en-US` / `en-GB`), German (`de`), and French (`fr`).
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 /// Unicode soft hyphen (`&shy;`).
@@ -231,18 +232,9 @@ impl PatternTrie {
         }
     }
 
-    /// Evaluates Knuth-Liang priority levels for a lowercase alphabetic word.
-    ///
-    /// Returns a vector of length `chars.len() + 3` where `levels[k + 1]` is the
-    /// hyphenation level for splitting before character index `k`.
-    fn evaluate(&self, chars: &[char]) -> Vec<u8> {
-        let mut padded = Vec::with_capacity(chars.len() + 2);
-        padded.push('.');
-        padded.extend_from_slice(chars);
-        padded.push('.');
-
-        let mut out = vec![0u8; padded.len() + 1];
-
+    /// Evaluates Knuth-Liang priority levels for a dot-padded lowercase alphabetic word
+    /// (`.word.`) into `out` (which must have length `padded.len() + 1` and be zeroed).
+    fn evaluate_into(&self, padded: &[char], out: &mut [u8]) {
         for start in 0..padded.len() {
             let mut node_idx = 0usize;
             for &ch in &padded[start..] {
@@ -263,8 +255,6 @@ impl PatternTrie {
                 }
             }
         }
-
-        out
     }
 }
 
@@ -272,16 +262,6 @@ impl PatternTrie {
 #[inline]
 const fn is_hard_hyphen(ch: char) -> bool {
     matches!(ch, '-' | '\u{2010}')
-}
-
-/// Returns `true` if `text` looks like a URL, email address, file path, or code identifier
-/// that should not be automatically hyphenated.
-fn is_unbreakable_token(text: &str) -> bool {
-    text.contains("://")
-        || text.contains('@')
-        || text.contains('/')
-        || text.contains('\\')
-        || text.contains('_')
 }
 
 /// Returns `true` if `ch` is considered part of a hyphenatable alphabetic word core.
@@ -303,13 +283,59 @@ fn fold_char(ch: char) -> char {
 
 /// Computes automatic Knuth-Liang hyphenation byte offsets for a single pure-alphabetic core.
 fn auto_hyphenate_core(core: &str, base_offset: usize, lang: Language, out: &mut Vec<usize>) {
-    let mut lower_chars = Vec::new();
-    let mut byte_offsets = Vec::new();
+    const STACK_MAX_CHARS: usize = 62;
+
+    let mut padded_stack = ['.'; STACK_MAX_CHARS + 2];
+    let mut byte_offsets_stack = [0usize; STACK_MAX_CHARS];
+    let mut char_len = 0usize;
+    let mut overflowed = false;
+
     for (byte_idx, ch) in core.char_indices() {
-        lower_chars.push(fold_char(ch));
+        if char_len < STACK_MAX_CHARS {
+            padded_stack[char_len + 1] = fold_char(ch);
+            byte_offsets_stack[char_len] = base_offset + byte_idx;
+            char_len += 1;
+        } else {
+            overflowed = true;
+            break;
+        }
+    }
+
+    if !overflowed {
+        if char_len < MIN_AUTO_WORD_LEN {
+            return;
+        }
+        let (left_min, right_min) = lang.minima();
+        if char_len < left_min + right_min {
+            return;
+        }
+        padded_stack[char_len + 1] = '.';
+        let padded_len = char_len + 2;
+        let mut levels = [0u8; STACK_MAX_CHARS + 3];
+        lang.trie()
+            .evaluate_into(&padded_stack[..padded_len], &mut levels[..=padded_len]);
+        let max_k = char_len - right_min;
+        for k in left_min..=max_k {
+            if levels[k + 1] % 2 == 1 {
+                let offset = byte_offsets_stack[k];
+                if offset > 0 {
+                    out.push(offset);
+                }
+            }
+        }
+        return;
+    }
+
+    // Heap fallback for unusually long (> 62-char) alphabetic words.
+    let mut padded = Vec::with_capacity(core.len() + 2);
+    let mut byte_offsets = Vec::with_capacity(core.len());
+    padded.push('.');
+    for (byte_idx, ch) in core.char_indices() {
+        padded.push(fold_char(ch));
         byte_offsets.push(base_offset + byte_idx);
     }
-    let char_len = lower_chars.len();
+    padded.push('.');
+    let char_len = byte_offsets.len();
     if char_len < MIN_AUTO_WORD_LEN {
         return;
     }
@@ -319,7 +345,8 @@ fn auto_hyphenate_core(core: &str, base_offset: usize, lang: Language, out: &mut
         return;
     }
 
-    let levels = lang.trie().evaluate(&lower_chars);
+    let mut levels = vec![0u8; padded.len() + 1];
+    lang.trie().evaluate_into(&padded, &mut levels);
     let max_k = char_len - right_min;
     for k in left_min..=max_k {
         if levels[k + 1] % 2 == 1 {
@@ -352,6 +379,8 @@ pub fn hyphenation_points(word: &str, lang: Option<&str>, mode: HyphensMode) -> 
     let word_len = word.len();
 
     let mut seg_start = 0usize;
+    let mut seg_has_letter = false;
+    let mut last_letter_idx: Option<Option<usize>> = None;
     for (idx, ch) in word.char_indices() {
         if is_hard_hyphen(ch) {
             process_segment(
@@ -363,14 +392,21 @@ pub fn hyphenation_points(word: &str, lang: Option<&str>, mode: HyphensMode) -> 
                 &mut points,
             );
             let after = idx + ch.len_utf8();
-            if idx > 0
-                && after < word_len
-                && word[seg_start..idx].chars().any(is_word_letter)
-                && word[after..].chars().any(is_word_letter)
-            {
-                points.push(after);
+            if idx > 0 && after < word_len && seg_has_letter {
+                let last_idx = *last_letter_idx.get_or_insert_with(|| {
+                    word.char_indices()
+                        .rev()
+                        .find(|(_, c)| is_word_letter(*c))
+                        .map(|(i, _)| i)
+                });
+                if last_idx.is_some_and(|pos| pos >= after) {
+                    points.push(after);
+                }
             }
             seg_start = after;
+            seg_has_letter = false;
+        } else if !seg_has_letter && is_word_letter(ch) {
+            seg_has_letter = true;
         }
     }
 
@@ -435,12 +471,8 @@ fn process_segment(
         .map_or(segment.len(), |(idx, ch)| idx + ch.len_utf8());
 
     let core = &segment[core_start..core_end];
-    if is_unbreakable_token(core) {
-        return;
-    }
-
-    // Only auto-hyphenate pure alphabetic cores (skipping tokens with internal digits,
-    // apostrophes like "don't", slashes, etc.).
+    // Only auto-hyphenate pure alphabetic cores (automatically skips URLs, emails, paths,
+    // underscore identifiers, internal digits, apostrophes like "don't", etc.).
     if !core.chars().all(is_word_letter) {
         return;
     }
@@ -448,13 +480,14 @@ fn process_segment(
     auto_hyphenate_core(core, base_offset + core_start, language, out);
 }
 
-/// Removes all Unicode soft hyphen (`\u{00AD}`) characters from `text`.
+/// Removes all Unicode soft hyphen (`\u{00AD}`) characters from `text`, borrowing zero-copy
+/// when no soft hyphens are present.
 #[must_use]
-pub fn strip_soft_hyphens(text: &str) -> String {
+pub fn strip_soft_hyphens(text: &str) -> Cow<'_, str> {
     if text.contains(SOFT_HYPHEN) {
-        text.replace(SOFT_HYPHEN, "")
+        Cow::Owned(text.replace(SOFT_HYPHEN, ""))
     } else {
-        text.to_owned()
+        Cow::Borrowed(text)
     }
 }
 
@@ -863,11 +896,26 @@ mod tests {
 
     #[test]
     fn strip_soft_hyphens_removes_all_occurrences() {
-        assert_eq!(
-            strip_soft_hyphens("in\u{00AD}ter\u{00AD}na\u{00AD}tion\u{00AD}al"),
-            "international"
+        let stripped = strip_soft_hyphens("in\u{00AD}ter\u{00AD}na\u{00AD}tion\u{00AD}al");
+        assert!(matches!(stripped, Cow::Owned(_)));
+        assert_eq!(stripped, "international");
+
+        let plain = strip_soft_hyphens("plain text");
+        assert!(matches!(plain, Cow::Borrowed(_)));
+        assert_eq!(plain, "plain text");
+    }
+
+    #[test]
+    fn stack_and_heap_long_word_hyphenation_both_work() {
+        // 72-char pure-alphabetic German-style compound exceeding STACK_MAX_CHARS (62).
+        let long_word = "internationalizationdocumentationconfigurationdeterminismalgorithmically";
+        assert!(long_word.len() > 62);
+        let pts = hyphenation_points(long_word, Some("en"), HyphensMode::Auto);
+        assert!(
+            !pts.is_empty(),
+            "expected >62-char alphabetic word to hyphenate via heap fallback"
         );
-        assert_eq!(strip_soft_hyphens("plain text"), "plain text");
+        assert!(pts.windows(2).all(|w| w[0] < w[1]));
     }
 
     #[test]

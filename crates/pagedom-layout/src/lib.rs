@@ -28,6 +28,10 @@ use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(any(feature = "system-fonts", feature = "parallel"))]
+use std::sync::Mutex;
+#[cfg(feature = "system-fonts")]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pagedom_css::{
@@ -37,13 +41,13 @@ use pagedom_css::{
     PageStyle, Pt, RadialShape, RadialSize, StyleTree, TextDecorationStyle, TextShadow,
 };
 use pagedom_dom::Document;
-use parley::fontique::{
-    Blob, Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Script, SourceCache,
-};
+use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFamily, SourceCache};
+#[cfg(feature = "system-fonts")]
+use parley::fontique::{FallbackKey, Script};
 use thiserror::Error;
 
 use crate::fonts::OwnedFontOverride;
-use crate::resources::AssetContext;
+use crate::resources::{AssetContext, ImageCache};
 pub use accessibility::{
     ArtifactKind, DocumentMetadata, FragmentTag, ListNumbering, StructNode, StructNodeId,
     StructRole, StructTree, TableHeaderScope, TextDirection, extract_document_metadata,
@@ -91,6 +95,7 @@ const FALLBACK_GENERIC_FAMILIES: [GenericFamily; 9] = [
 /// to invoke OS font fallback (e.g., Fontconfig `FcFontMatch`) repeatedly. Seeding the
 /// default (`locale = None`) entry once per `Collection` makes all subsequent lookups hit
 /// the in-memory `FallbackMap` in O(1) with identical fallback results.
+#[cfg(feature = "system-fonts")]
 const PREWARM_FALLBACK_SCRIPTS: [[u8; 4]; 10] = [
     *b"Latn", *b"Zyyy", *b"Zinh", *b"Hani", *b"Cyrl", *b"Grek", *b"Arab", *b"Hebr", *b"Deva",
     *b"Thai",
@@ -98,16 +103,35 @@ const PREWARM_FALLBACK_SCRIPTS: [[u8; 4]; 10] = [
 
 fn make_parley_font_context(use_system_fonts: bool) -> parley::FontContext {
     let system_fonts = use_system_fonts && cfg!(feature = "system-fonts");
+    #[cfg(feature = "system-fonts")]
+    if system_fonts {
+        static BASE_SYSTEM_COLLECTION: OnceLock<Mutex<Collection>> = OnceLock::new();
+        let collection = BASE_SYSTEM_COLLECTION
+            .get_or_init(|| {
+                let options = CollectionOptions {
+                    shared: false,
+                    system_fonts: true,
+                };
+                let mut collection = Collection::new(options);
+                for tag in PREWARM_FALLBACK_SCRIPTS {
+                    let _ = collection
+                        .fallback_families(FallbackKey::new(Script::from_bytes(tag), None));
+                }
+                Mutex::new(collection)
+            })
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        return parley::FontContext {
+            collection,
+            source_cache: SourceCache::default(),
+        };
+    }
     let options = CollectionOptions {
         shared: false,
         system_fonts,
     };
-    let mut collection = Collection::new(options);
-    if system_fonts {
-        for tag in PREWARM_FALLBACK_SCRIPTS {
-            let _ = collection.fallback_families(FallbackKey::new(Script::from_bytes(tag), None));
-        }
-    }
+    let collection = Collection::new(options);
     parley::FontContext {
         collection,
         source_cache: SourceCache::default(),
@@ -125,6 +149,13 @@ fn populate_empty_generic_families(collection: &mut Collection, registered: &[Fa
     }
 }
 
+/// Registered custom SFNT font entry sharing its raw bytes across `fontique` and SVG forwarding.
+#[derive(Clone)]
+struct CustomFontEntry {
+    bytes: Arc<[u8]>,
+    info_override: Option<OwnedFontOverride>,
+}
+
 /// Custom font snapshot shared with Rayon worker threads so each worker can maintain
 /// its own lock-free, uncontended `parley::FontContext` + `LayoutContext`.
 #[derive(Default, Clone)]
@@ -134,7 +165,7 @@ pub(crate) struct WorkerFontSync {
     #[cfg(feature = "parallel")]
     use_system_fonts: bool,
     #[cfg(feature = "parallel")]
-    custom_fonts: Arc<Vec<(Blob<u8>, Option<OwnedFontOverride>)>>,
+    template: Option<Arc<Mutex<parley::FontContext>>>,
 }
 
 #[cfg(feature = "parallel")]
@@ -163,14 +194,13 @@ impl WorkerFontSync {
                 }
             };
             if needs_init {
-                let mut font_cx = make_parley_font_context(self.use_system_fonts);
-                for (blob, info_override) in self.custom_fonts.iter() {
-                    let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
-                    let registered = font_cx.collection.register_fonts(blob.clone(), ov);
-                    let family_ids: Vec<FamilyId> =
-                        registered.into_iter().map(|(id, _)| id).collect();
-                    populate_empty_generic_families(&mut font_cx.collection, &family_ids);
-                }
+                let font_cx = if let Some(tpl) = &self.template {
+                    tpl.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone()
+                } else {
+                    make_parley_font_context(self.use_system_fonts)
+                };
                 *slot = Some(LocalWorker {
                     font_cx,
                     layout_cx: parley::LayoutContext::new(),
@@ -179,6 +209,7 @@ impl WorkerFontSync {
                 });
             }
             let worker = slot.as_mut().expect("worker initialized");
+            let _probe_guard = inline::GlyphProbeCacheGuard::start();
             f(&mut worker.font_cx, &mut worker.layout_cx)
         })
     }
@@ -191,7 +222,7 @@ impl WorkerFontSync {
 #[derive(Clone)]
 pub struct FontContext {
     inner: parley::FontContext,
-    custom_fonts: Arc<Vec<(Blob<u8>, Option<OwnedFontOverride>)>>,
+    custom_fonts: Arc<Vec<CustomFontEntry>>,
     custom_epoch: u64,
     use_system_fonts: bool,
 }
@@ -258,7 +289,7 @@ impl FontContext {
     pub fn custom_font_bytes(&self) -> Vec<Arc<[u8]>> {
         self.custom_fonts
             .iter()
-            .map(|(blob, _)| Arc::<[u8]>::from(blob.data()))
+            .map(|entry| Arc::clone(&entry.bytes))
             .collect()
     }
 
@@ -269,9 +300,9 @@ impl FontContext {
     pub fn custom_font_aliases(&self) -> Vec<(String, Arc<[u8]>)> {
         self.custom_fonts
             .iter()
-            .filter_map(|(blob, ov)| {
-                let name = ov.as_ref()?.family_name.as_ref()?;
-                Some((name.clone(), Arc::<[u8]>::from(blob.data())))
+            .filter_map(|entry| {
+                let name = entry.info_override.as_ref()?.family_name.as_ref()?;
+                Some((name.clone(), Arc::clone(&entry.bytes)))
             })
             .collect()
     }
@@ -303,35 +334,26 @@ impl FontContext {
         sfnt: Vec<u8>,
         info_override: Option<OwnedFontOverride>,
     ) {
-        let blob: Blob<u8> = sfnt.into();
+        let bytes: Arc<[u8]> = Arc::from(sfnt);
+        let blob: Blob<u8> = Blob::new(Arc::new(Arc::clone(&bytes)));
         let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
-        let registered = self.inner.collection.register_fonts(blob.clone(), ov);
+        let registered = self.inner.collection.register_fonts(blob, ov);
         let family_ids: Vec<FamilyId> = registered.into_iter().map(|(id, _)| id).collect();
         populate_empty_generic_families(&mut self.inner.collection, &family_ids);
-        Arc::make_mut(&mut self.custom_fonts).push((blob, info_override));
+        Arc::make_mut(&mut self.custom_fonts).push(CustomFontEntry {
+            bytes,
+            info_override,
+        });
         self.custom_epoch = CUSTOM_FONT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
     /// Creates a fresh isolated [`FontContext`] containing all custom fonts already registered
-    /// on `self`, without sharing mutable `fontique` collection state.
+    /// on `self`, without sharing mutable `fontique` collection state or rescanning OS fonts.
     pub(crate) fn isolated_copy(&self) -> Self {
-        let mut isolated = Self {
-            inner: make_parley_font_context(self.use_system_fonts),
-            custom_fonts: Arc::new(Vec::new()),
-            custom_epoch: 0,
-            use_system_fonts: self.use_system_fonts,
-        };
-        for (blob, info_override) in self.custom_fonts.iter() {
-            let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
-            let registered = isolated.inner.collection.register_fonts(blob.clone(), ov);
-            let family_ids: Vec<FamilyId> = registered.into_iter().map(|(id, _)| id).collect();
-            populate_empty_generic_families(&mut isolated.inner.collection, &family_ids);
-            Arc::make_mut(&mut isolated.custom_fonts).push((blob.clone(), info_override.clone()));
-        }
-        if !self.custom_fonts.is_empty() {
-            isolated.custom_epoch = CUSTOM_FONT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
-        }
-        isolated
+        // `self.inner.collection` is always created with `CollectionOptions { shared: false }`,
+        // so `Clone` shares the pre-discovered OS font index via `Arc` while cloning the
+        // registered-font `CommonData` and prewarmed `FallbackCache` by value.
+        self.clone()
     }
 
     /// Returns a mutable reference to the underlying `parley::FontContext`.
@@ -347,7 +369,7 @@ impl FontContext {
             WorkerFontSync {
                 epoch: self.custom_epoch,
                 use_system_fonts: self.use_system_fonts,
-                custom_fonts: Arc::clone(&self.custom_fonts),
+                template: Some(Arc::new(Mutex::new(self.inner.clone()))),
             }
         }
         #[cfg(not(feature = "parallel"))]
@@ -877,7 +899,10 @@ pub fn layout_document_profiled_with_diagnostics(
     enable_tagging: bool,
     collector: Option<&DiagnosticCollector>,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
-    let assets = AssetContext::new(base_dir, resource_loader).with_diagnostics(collector);
+    let image_cache = ImageCache::default();
+    let assets = AssetContext::new(base_dir, resource_loader)
+        .with_diagnostics(collector)
+        .with_image_cache(Some(&image_cache));
     let mut scoped_font_cx = if style_tree.font_faces().is_empty() {
         None
     } else {
@@ -1015,7 +1040,14 @@ fn resolve_container_queries_in_layout(
     assets: AssetContext<'_>,
 ) -> Result<StyleTree, LayoutError> {
     const MAX_CONTAINER_PASSES: usize = 4;
-    let measure_assets = AssetContext::new(assets.base_dir, assets.loader);
+    let measure_cache = ImageCache::default();
+    let measure_assets = AssetContext::new(assets.base_dir, assets.loader).with_image_cache(
+        if assets.diagnostics.is_none() {
+            assets.image_cache.or(Some(&measure_cache))
+        } else {
+            Some(&measure_cache)
+        },
+    );
     let mut current_tree: Option<StyleTree> = None;
     let mut prev_sizes: std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)> =
         std::collections::HashMap::new();
@@ -1037,12 +1069,14 @@ fn resolve_container_queries_in_layout(
         if sizes.is_empty() {
             return Ok(current_tree.unwrap_or_else(|| base_style_tree.clone()));
         }
-        let converged = pass > 0 && sizes == prev_sizes;
+        if pass > 0 && sizes == prev_sizes {
+            break;
+        }
         let next_tree = tree_ref.resolve_with_container_sizes(doc, &sizes);
         let nested = has_nested_query_containers(doc, &next_tree);
         prev_sizes = sizes;
         current_tree = Some(next_tree);
-        if converged || !nested {
+        if !nested {
             break;
         }
     }
@@ -2761,6 +2795,81 @@ Beta</p>
             p2_text.contains("Line seven with second note")
                 && p2_text.contains("1. Second footnote pushed to next page if tight."),
             "expected line 7 and its reset-to-1 footnote together on page 2, got:\n{p2_text}"
+        );
+    }
+
+    #[test]
+    fn repeated_images_share_arc_via_document_image_cache() {
+        let png_uri = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
+        let html = format!(
+            r#"
+            <style>
+              .bg {{ width: 40pt; height: 40pt; background-image: url("{png_uri}"); }}
+            </style>
+            <img src="{png_uri}" width="20" height="20">
+            <img src="{png_uri}" width="20" height="20">
+            <div class="bg"></div>
+            "#
+        );
+        let layout = layout_html(&html, 4).unwrap();
+        let mut ptrs: Vec<*const Vec<u8>> = Vec::new();
+        for frag in &layout.pages[0].fragments {
+            match &frag.kind {
+                FragmentKind::Image {
+                    source: ImageSource::Png(arc),
+                    ..
+                } => ptrs.push(Arc::as_ptr(arc)),
+                FragmentKind::Box {
+                    background_layers, ..
+                } => {
+                    for layer in background_layers {
+                        if let ResolvedBackgroundLayer::Image {
+                            source: ImageSource::Png(arc),
+                            ..
+                        } = layer
+                        {
+                            ptrs.push(Arc::as_ptr(arc));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ptrs.len(), 3, "expected 2 <img> and 1 background-image");
+        assert!(
+            ptrs.windows(2).all(|w| w[0] == w[1]),
+            "expected all repeated image references to share the same Arc<Vec<u8>>"
+        );
+    }
+
+    #[test]
+    fn font_context_isolated_copy_shares_arc_and_does_not_leak_mutations() {
+        let mut base = FontContext::new_without_system_fonts();
+        base.register_sfnt_with_override(
+            vec![0x00, 0x01, 0x00, 0x00],
+            Some(OwnedFontOverride {
+                family_name: Some("BaseAlias".to_owned()),
+                ..OwnedFontOverride::default()
+            }),
+        );
+        let bytes_before = base.custom_font_bytes();
+        let aliases_before = base.custom_font_aliases();
+        assert_eq!(bytes_before.len(), 1);
+        assert_eq!(aliases_before.len(), 1);
+        assert!(Arc::ptr_eq(&bytes_before[0], &aliases_before[0].1));
+
+        let mut isolated = base.isolated_copy();
+        assert!(Arc::ptr_eq(
+            &isolated.custom_font_bytes()[0],
+            &bytes_before[0]
+        ));
+        isolated.register_sfnt_with_override(vec![0x00, 0x01, 0x00, 0x01], None);
+
+        assert_eq!(isolated.custom_font_count(), 2);
+        assert_eq!(
+            base.custom_font_count(),
+            1,
+            "isolated_copy mutations must not leak back to parent FontContext"
         );
     }
 }

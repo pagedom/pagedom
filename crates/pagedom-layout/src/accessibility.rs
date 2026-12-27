@@ -212,67 +212,86 @@ pub struct DocumentMetadata {
 }
 
 /// Extracts document-level metadata (`<title>`, `<html lang dir>`, `<meta>` tags)
-/// from a parsed HTML [`Document`].
+/// from a parsed HTML [`Document`], scanning only `<html>` and `<head>` without
+/// traversing `<body>` or inline `<svg>` subtrees.
 #[must_use]
 pub fn extract_document_metadata(doc: &Document) -> DocumentMetadata {
     let mut meta = DocumentMetadata::default();
+    walk_metadata_subtree(doc, doc.root(), &mut meta);
+    meta
+}
 
-    for id in doc.descendants(doc.root()) {
-        let Some(el) = doc.element(id) else {
-            continue;
-        };
-        if el.tag.eq_ignore_ascii_case("html") {
-            if meta.language.is_none() {
-                meta.language = extract_lang(el);
+fn walk_metadata_subtree(doc: &Document, id: NodeId, meta: &mut DocumentMetadata) {
+    match &doc.get(id).data {
+        NodeData::Document | NodeData::DocumentFragment => {
+            for child in doc.children(id) {
+                walk_metadata_subtree(doc, child, meta);
             }
-            if meta.text_direction.is_none()
-                && let Some(dir) = el.attr("dir")
-            {
-                let trimmed = dir.trim();
-                if trimmed.eq_ignore_ascii_case("rtl") {
-                    meta.text_direction = Some(TextDirection::RightToLeft);
-                } else if trimmed.eq_ignore_ascii_case("ltr") {
-                    meta.text_direction = Some(TextDirection::LeftToRight);
+        }
+        NodeData::Element(el) => {
+            if el.tag.eq_ignore_ascii_case("body") || el.tag.eq_ignore_ascii_case("svg") {
+                return;
+            }
+            if el.tag.eq_ignore_ascii_case("html") {
+                if meta.language.is_none() {
+                    meta.language = extract_lang(el).map(ToOwned::to_owned);
                 }
-            }
-        } else if el.tag.eq_ignore_ascii_case("title") && meta.title.is_none() {
-            // Only pick `<title>` outside `<svg>` (HTML document title, not inline SVG title).
-            if !is_inside_svg(doc, id) {
+                if meta.text_direction.is_none()
+                    && let Some(dir) = el.attr("dir")
+                {
+                    let trimmed = dir.trim();
+                    if trimmed.eq_ignore_ascii_case("rtl") {
+                        meta.text_direction = Some(TextDirection::RightToLeft);
+                    } else if trimmed.eq_ignore_ascii_case("ltr") {
+                        meta.text_direction = Some(TextDirection::LeftToRight);
+                    }
+                }
+                for child in doc.children(id) {
+                    walk_metadata_subtree(doc, child, meta);
+                }
+            } else if el.tag.eq_ignore_ascii_case("head") {
+                for child in doc.children(id) {
+                    walk_metadata_subtree(doc, child, meta);
+                }
+            } else if el.tag.eq_ignore_ascii_case("title") && meta.title.is_none() {
                 let text = collapse_ws(&doc.text_content(id));
                 if !text.is_empty() {
                     meta.title = Some(text);
                 }
-            }
-        } else if el.tag.eq_ignore_ascii_case("meta") {
-            let Some(name) = el.attr("name").map(str::trim) else {
-                continue;
-            };
-            let Some(content) = el.attr("content").map(str::trim) else {
-                continue;
-            };
-            if content.is_empty() {
-                continue;
-            }
-            if (name.eq_ignore_ascii_case("description") || name.eq_ignore_ascii_case("subject"))
-                && meta.description.is_none()
-            {
-                meta.description = Some(content.to_owned());
-            } else if name.eq_ignore_ascii_case("author") {
-                meta.authors.push(content.to_owned());
-            } else if name.eq_ignore_ascii_case("keywords") {
-                for kw in content.split(',') {
-                    let k = kw.trim();
-                    if !k.is_empty() {
-                        meta.keywords.push(k.to_owned());
-                    }
+            } else if el.tag.eq_ignore_ascii_case("meta") {
+                let Some(name) = el.attr("name").map(str::trim) else {
+                    return;
+                };
+                let Some(content) = el.attr("content").map(str::trim) else {
+                    return;
+                };
+                if content.is_empty() {
+                    return;
                 }
-            } else if name.eq_ignore_ascii_case("generator") && meta.creator.is_none() {
-                meta.creator = Some(content.to_owned());
+                if (name.eq_ignore_ascii_case("description")
+                    || name.eq_ignore_ascii_case("subject"))
+                    && meta.description.is_none()
+                {
+                    meta.description = Some(content.to_owned());
+                } else if name.eq_ignore_ascii_case("author") {
+                    meta.authors.push(content.to_owned());
+                } else if name.eq_ignore_ascii_case("keywords") {
+                    for kw in content.split(',') {
+                        let k = kw.trim();
+                        if !k.is_empty() {
+                            meta.keywords.push(k.to_owned());
+                        }
+                    }
+                } else if name.eq_ignore_ascii_case("generator") && meta.creator.is_none() {
+                    meta.creator = Some(content.to_owned());
+                }
             }
         }
+        NodeData::Text(_)
+        | NodeData::Doctype { .. }
+        | NodeData::Comment(_)
+        | NodeData::ProcessingInstruction { .. } => {}
     }
-
-    meta
 }
 
 /// Read-only mapping from DOM [`NodeId`] to semantic structure tags, safe to share
@@ -351,31 +370,52 @@ pub(crate) fn build_struct_tree(
         active_link: None,
         in_artifact: false,
         in_thead: false,
-        active_lang: doc_lang.map(ToOwned::to_owned),
+        active_lang: doc_lang,
     };
 
     for child in doc.children(start) {
-        walk_node(doc, style_tree, child, &ctx, &mut tree, &mut map);
+        walk_node(doc, style_tree, child, ctx, &mut tree, &mut map);
     }
 
     (tree, map)
 }
 
-#[derive(Clone)]
-struct WalkCtx {
+#[derive(Clone, Copy)]
+struct WalkCtx<'a> {
     parent_struct: StructNodeId,
     active_link: Option<StructNodeId>,
     in_artifact: bool,
     in_thead: bool,
-    active_lang: Option<String>,
+    active_lang: Option<&'a str>,
+}
+
+/// Lowercases an ASCII HTML tag name without heap allocation for already-lowercase
+/// tags (the `html5ever` fast path) or uppercase tags up to 32 bytes.
+#[inline]
+fn lowercase_tag_ascii<'a>(
+    tag: &'a str,
+    stack_buf: &'a mut [u8; 32],
+    heap_buf: &'a mut String,
+) -> &'a str {
+    if !tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        tag
+    } else if tag.len() <= stack_buf.len() {
+        for (dst, &src) in stack_buf.iter_mut().zip(tag.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_buf[..tag.len()]).unwrap_or(tag)
+    } else {
+        *heap_buf = tag.to_ascii_lowercase();
+        heap_buf.as_str()
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-fn walk_node(
-    doc: &Document,
+fn walk_node<'a>(
+    doc: &'a Document,
     style_tree: &StyleTree,
     node_id: NodeId,
-    ctx: &WalkCtx,
+    ctx: WalkCtx<'a>,
     tree: &mut StructTree,
     map: &mut DomTagMap,
 ) {
@@ -402,19 +442,20 @@ fn walk_node(
             if is_decorative_or_hidden(el) {
                 let art_ctx = WalkCtx {
                     in_artifact: true,
-                    ..ctx.clone()
+                    ..ctx
                 };
                 map.node_tags[node_id.index()] = FragmentTag::Artifact(ArtifactKind::Layout);
                 for child in doc.children(node_id) {
-                    walk_node(doc, style_tree, child, &art_ctx, tree, map);
+                    walk_node(doc, style_tree, child, art_ctx, tree, map);
                 }
                 return;
             }
 
-            let tag_lower = el.tag.to_ascii_lowercase();
-            let elem_lang =
-                extract_lang(el).filter(|l| ctx.active_lang.as_deref() != Some(l.as_str()));
-            let next_lang = elem_lang.clone().or_else(|| ctx.active_lang.clone());
+            let mut stack_tag = [0u8; 32];
+            let mut heap_tag = String::new();
+            let tag_lower = lowercase_tag_ascii(&el.tag, &mut stack_tag, &mut heap_tag);
+            let elem_lang = extract_lang(el).filter(|&l| ctx.active_lang != Some(l));
+            let next_lang = elem_lang.or(ctx.active_lang);
 
             // Decorative `<hr>` rule -> layout artifact.
             if tag_lower == "hr" {
@@ -436,7 +477,7 @@ fn walk_node(
                 let fig_id = tree.alloc(Some(ctx.parent_struct), StructRole::Figure);
                 let node = &mut tree.nodes[fig_id.index()];
                 node.alt_text = alt;
-                node.lang = elem_lang;
+                node.lang = elem_lang.map(ToOwned::to_owned);
                 node.id = el.id().map(ToOwned::to_owned);
                 map.node_tags[node_id.index()] = FragmentTag::Struct(fig_id);
                 map.link_nodes[node_id.index()] = ctx.active_link;
@@ -453,7 +494,7 @@ fn walk_node(
             // List items (`<li>` or `display: list-item`): create `LI -> [Lbl, LBody]`.
             if tag_lower == "li" || style.display == Display::ListItem {
                 let li_id = tree.alloc(Some(ctx.parent_struct), StructRole::ListItem);
-                tree.nodes[li_id.index()].lang = elem_lang;
+                tree.nodes[li_id.index()].lang = elem_lang.map(ToOwned::to_owned);
                 tree.nodes[li_id.index()].id = el.id().map(ToOwned::to_owned);
                 let lbl_id = tree.alloc(Some(li_id), StructRole::ListLabel);
                 let body_id = tree.alloc(Some(li_id), StructRole::ListBody);
@@ -465,10 +506,10 @@ fn walk_node(
                 let child_ctx = WalkCtx {
                     parent_struct: body_id,
                     active_lang: next_lang,
-                    ..ctx.clone()
+                    ..ctx
                 };
                 for child in doc.children(node_id) {
-                    walk_node(doc, style_tree, child, &child_ctx, tree, map);
+                    walk_node(doc, style_tree, child, child_ctx, tree, map);
                 }
                 return;
             }
@@ -486,7 +527,7 @@ fn walk_node(
                     },
                 );
                 let node = &mut tree.nodes[link_id.index()];
-                node.lang = elem_lang;
+                node.lang = elem_lang.map(ToOwned::to_owned);
                 node.id = el.id().map(ToOwned::to_owned);
                 map.node_tags[node_id.index()] = FragmentTag::Struct(link_id);
                 map.link_nodes[node_id.index()] = Some(link_id);
@@ -495,10 +536,10 @@ fn walk_node(
                     parent_struct: link_id,
                     active_link: Some(link_id),
                     active_lang: next_lang,
-                    ..ctx.clone()
+                    ..ctx
                 };
                 for child in doc.children(node_id) {
-                    walk_node(doc, style_tree, child, &child_ctx, tree, map);
+                    walk_node(doc, style_tree, child, child_ctx, tree, map);
                 }
                 return;
             }
@@ -509,7 +550,7 @@ fn walk_node(
                 style_tree,
                 node_id,
                 el,
-                &tag_lower,
+                tag_lower,
                 ctx.in_thead,
                 elem_lang.is_some(),
             );
@@ -519,7 +560,7 @@ fn walk_node(
                 let is_tbody_or_tfoot = matches!(role, StructRole::TBody | StructRole::TFoot);
                 let sid = tree.alloc(Some(ctx.parent_struct), role);
                 let node = &mut tree.nodes[sid.index()];
-                node.lang = elem_lang;
+                node.lang = elem_lang.map(ToOwned::to_owned);
                 node.id = el.id().map(ToOwned::to_owned);
                 if tag_lower == "abbr" || tag_lower == "acronym" {
                     node.expanded = el
@@ -558,7 +599,7 @@ fn walk_node(
                 active_lang: next_lang,
             };
             for child in doc.children(node_id) {
-                walk_node(doc, style_tree, child, &child_ctx, tree, map);
+                walk_node(doc, style_tree, child, child_ctx, tree, map);
             }
         }
         NodeData::Document | NodeData::DocumentFragment => {
@@ -835,12 +876,11 @@ fn extract_heading_title(doc: &Document, node_id: NodeId, el: &ElementData) -> S
     String::from("Heading")
 }
 
-fn extract_lang(el: &ElementData) -> Option<String> {
+fn extract_lang(el: &ElementData) -> Option<&str> {
     el.attr("lang")
         .or_else(|| el.attr("xml:lang"))
         .map(str::trim)
         .filter(|l| !l.is_empty())
-        .map(ToOwned::to_owned)
 }
 
 fn map_css_list_type(ty: &ListStyleType) -> ListNumbering {
@@ -961,19 +1001,6 @@ fn has_direct_non_empty_text(doc: &Document, node_id: NodeId) -> bool {
     false
 }
 
-fn is_inside_svg(doc: &Document, mut id: NodeId) -> bool {
-    while let Some(parent) = doc.get(id).parent {
-        if doc
-            .element(parent)
-            .is_some_and(|el| el.tag.eq_ignore_ascii_case("svg"))
-        {
-            return true;
-        }
-        id = parent;
-    }
-    false
-}
-
 /// Rewrites every fragment (and text run) inside `fragments` to carry an explicit
 /// [`ArtifactKind`] tag, used for `@page` margin boxes and repeated `<thead>`/`<tfoot>`.
 pub(crate) fn mark_fragments_as_artifact(fragments: &mut [crate::Fragment], kind: ArtifactKind) {
@@ -1037,7 +1064,9 @@ pub(crate) fn collect_accessibility_diagnostics(
             continue;
         }
 
-        let tag_lower = el.tag.to_ascii_lowercase();
+        let mut stack_tag = [0u8; 32];
+        let mut heap_tag = String::new();
+        let tag_lower = lowercase_tag_ascii(&el.tag, &mut stack_tag, &mut heap_tag);
         if tag_lower == "img" && !is_decorative_img(el) && extract_img_alt(el).is_none() {
             let target = el
                 .attr("src")
@@ -1053,7 +1082,7 @@ pub(crate) fn collect_accessibility_diagnostics(
             ));
         }
 
-        let heading_level = match tag_lower.as_str() {
+        let heading_level = match tag_lower {
             "h1" => Some(1),
             "h2" => Some(2),
             "h3" => Some(3),

@@ -7,6 +7,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(feature = "parallel")]
+use std::sync::Arc;
 
 use pagedom_css::{
     BoxSizing, ContentItem, ContentValue, MarginBoxKind, MarginBoxStyle, PageStyle, Pt,
@@ -300,8 +302,8 @@ struct PageMarginJob {
     prepress: crate::PrepressSettings,
     margin_boxes: Vec<MarginBoxStyle>,
     display_page: i32,
-    entry_strings: HashMap<String, String>,
-    entry_running: HashMap<String, BlockNode>,
+    entry_strings: Arc<HashMap<String, String>>,
+    entry_running: Arc<HashMap<String, BlockNode>>,
 }
 
 /// Extracts the explicit CSS `counter(page, <style>)` style from `@page` margin boxes
@@ -373,28 +375,25 @@ fn push_page_background(
         tag: FragmentTag::Artifact(ArtifactKind::Background),
     };
     if let Some(cmyk) = prepress.background_cmyk {
-        page.fragments.insert(
-            0,
-            Fragment {
-                rect: Rect::default(),
-                kind: FragmentKind::PopBoxCmyk,
-                tag: FragmentTag::None,
+        page.fragments.reserve(3);
+        page.fragments.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PushBoxCmyk {
+                background: Some(cmyk),
+                borders: pagedom_css::BorderCmykColors::default(),
             },
-        );
-        page.fragments.insert(0, bg_frag);
-        page.fragments.insert(
-            0,
-            Fragment {
-                rect: Rect::default(),
-                kind: FragmentKind::PushBoxCmyk {
-                    background: Some(cmyk),
-                    borders: pagedom_css::BorderCmykColors::default(),
-                },
-                tag: FragmentTag::None,
-            },
-        );
+            tag: FragmentTag::None,
+        });
+        page.fragments.push(bg_frag);
+        page.fragments.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBoxCmyk,
+            tag: FragmentTag::None,
+        });
+        page.fragments.rotate_right(3);
     } else {
-        page.fragments.insert(0, bg_frag);
+        page.fragments.push(bg_frag);
+        page.fragments.rotate_right(1);
     }
 }
 
@@ -493,8 +492,8 @@ pub(crate) fn render_all_page_margin_boxes(
     // then shape and lay out every page's margin boxes concurrently with Rayon.
     #[cfg(feature = "parallel")]
     {
-        let mut entry_strings: HashMap<String, String> = HashMap::new();
-        let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
+        let mut entry_strings: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
+        let mut entry_running: Arc<HashMap<String, BlockNode>> = Arc::new(HashMap::new());
         let mut current_display_page: i32 = 0;
         let mut jobs = Vec::with_capacity(pages.len());
 
@@ -528,18 +527,24 @@ pub(crate) fn render_all_page_margin_boxes(
                 prepress,
                 margin_boxes: resolved.margin_boxes,
                 display_page: current_display_page,
-                entry_strings: entry_strings.clone(),
-                entry_running: entry_running.clone(),
+                entry_strings: Arc::clone(&entry_strings),
+                entry_running: Arc::clone(&entry_running),
             });
 
-            if let Some(page_strings) = tracking.string_events.get(page_idx) {
+            if let Some(page_strings) = tracking.string_events.get(page_idx)
+                && !page_strings.is_empty()
+            {
+                let map = Arc::make_mut(&mut entry_strings);
                 for ev in page_strings {
-                    entry_strings.insert(ev.name.clone(), ev.value.clone());
+                    map.insert(ev.name.clone(), ev.value.clone());
                 }
             }
-            if let Some(page_running) = tracking.running_events.get(page_idx) {
+            if let Some(page_running) = tracking.running_events.get(page_idx)
+                && !page_running.is_empty()
+            {
+                let map = Arc::make_mut(&mut entry_running);
                 for ev in page_running {
-                    entry_running.insert(ev.name.clone(), ev.block.clone());
+                    map.insert(ev.name.clone(), ev.block.clone());
                 }
             }
         }

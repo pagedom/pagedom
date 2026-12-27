@@ -2444,8 +2444,103 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Special glyph resolution (`-`, `…` / `...`)
+// Special glyph resolution (`-`, `…` / `...`) with per-document probe caching
 // ---------------------------------------------------------------------------
+
+#[derive(Hash, PartialEq, Eq)]
+struct GlyphProbeKey {
+    font_family: Arc<[String]>,
+    font_size_bits: u32,
+    font_weight: u16,
+    font_style: u8,
+    letter_spacing_bits: u32,
+    word_spacing_bits: u32,
+    lang: Option<Arc<str>>,
+    features: Vec<([u8; 4], u16)>,
+    variations: Vec<([u8; 4], u32)>,
+    sample: String,
+}
+
+impl GlyphProbeKey {
+    fn from_style(style: &ComputedStyle, sample: &str) -> Self {
+        let features = build_font_features(style)
+            .into_iter()
+            .map(|f| (f.tag.to_bytes(), f.value))
+            .collect();
+        let variations = style
+            .font_variation_settings()
+            .iter()
+            .map(|v| (v.tag, normalize_f32_bits(v.value)))
+            .collect();
+        Self {
+            font_family: Arc::clone(&style.font_family),
+            font_size_bits: normalize_f32_bits(style.font_size.raw().max(0.1)),
+            font_weight: style.font_weight,
+            font_style: match style.font_style {
+                CssFontStyle::Normal => 0,
+                CssFontStyle::Italic => 1,
+                CssFontStyle::Oblique => 2,
+            },
+            letter_spacing_bits: normalize_f32_bits(style.letter_spacing.raw()),
+            word_spacing_bits: normalize_f32_bits(style.word_spacing.raw()),
+            lang: style.lang_arc(),
+            features,
+            variations,
+            sample: sample.to_owned(),
+        }
+    }
+}
+
+#[inline]
+fn normalize_f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+#[derive(Default)]
+struct GlyphProbeCache {
+    coverage: HashMap<GlyphProbeKey, bool>,
+    special: HashMap<GlyphProbeKey, Option<SpecialGlyph>>,
+}
+
+thread_local! {
+    static GLYPH_PROBE_CACHE: std::cell::RefCell<Option<GlyphProbeCache>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard enabling thread-local caching of `font_covers_text` / `resolve_special_glyph`
+/// probes for the duration of a single document layout (or worker chunk).
+pub(crate) struct GlyphProbeCacheGuard {
+    owned: bool,
+}
+
+impl GlyphProbeCacheGuard {
+    pub(crate) fn start() -> Self {
+        let owned = GLYPH_PROBE_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(GlyphProbeCache::default());
+                true
+            } else {
+                false
+            }
+        });
+        Self { owned }
+    }
+}
+
+impl Drop for GlyphProbeCacheGuard {
+    fn drop(&mut self) {
+        if self.owned {
+            GLYPH_PROBE_CACHE.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+}
 
 /// Returns `true` when `sample` shapes under `style` with at least one glyph and
 /// zero `.notdef` (`glyph_id == 0`) glyphs across all runs.
@@ -2458,6 +2553,22 @@ pub(crate) fn font_covers_text(
     if sample.is_empty() {
         return true;
     }
+    let cache_active = GLYPH_PROBE_CACHE.with(|cell| cell.borrow().is_some());
+    let key = if cache_active {
+        let k = GlyphProbeKey::from_style(style, sample);
+        let hit = GLYPH_PROBE_CACHE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|c| c.coverage.get(&k).copied())
+        });
+        if let Some(covered) = hit {
+            return covered;
+        }
+        Some(k)
+    } else {
+        None
+    };
+
     let families = to_parley_families(&style.font_family);
     let features = build_font_features(style);
     let variations = build_font_variations(style);
@@ -2480,15 +2591,22 @@ pub(crate) fn font_covers_text(
     let (mut layout, text) = builder.build();
     layout.break_all_lines(None);
     let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[], &[]);
-    let Some(first) = entries.first() else {
-        return false;
-    };
-    !first.line.runs.is_empty()
-        && first
-            .line
-            .runs
-            .iter()
-            .all(|r| !r.glyphs.is_empty() && r.glyphs.iter().all(|g| g.glyph_id != 0))
+    let covered = entries.first().is_some_and(|first| {
+        !first.line.runs.is_empty()
+            && first
+                .line
+                .runs
+                .iter()
+                .all(|r| !r.glyphs.is_empty() && r.glyphs.iter().all(|g| g.glyph_id != 0))
+    });
+    if let Some(k) = key {
+        GLYPH_PROBE_CACHE.with(|cell| {
+            if let Some(c) = cell.borrow_mut().as_mut() {
+                c.coverage.insert(k, covered);
+            }
+        });
+    }
+    covered
 }
 
 fn resolve_special_glyph(
@@ -2497,6 +2615,22 @@ fn resolve_special_glyph(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Option<SpecialGlyph> {
+    let cache_active = GLYPH_PROBE_CACHE.with(|cell| cell.borrow().is_some());
+    let key = if cache_active {
+        let k = GlyphProbeKey::from_style(style, sample);
+        let hit = GLYPH_PROBE_CACHE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .and_then(|c| c.special.get(&k).cloned())
+        });
+        if let Some(cached) = hit {
+            return cached;
+        }
+        Some(k)
+    } else {
+        None
+    };
+
     let families = to_parley_families(&style.font_family);
     let features = build_font_features(style);
     let variations = build_font_variations(style);
@@ -2519,17 +2653,25 @@ fn resolve_special_glyph(
     let (mut layout, text) = builder.build();
     layout.break_all_lines(None);
     let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[], &[]);
-    let run = entries.first()?.line.runs.first()?;
-    if run.glyphs.is_empty() || run.glyphs.iter().any(|g| g.glyph_id == 0) {
-        return None;
+    let resolved = entries
+        .first()
+        .and_then(|e| e.line.runs.first())
+        .filter(|run| !run.glyphs.is_empty() && run.glyphs.iter().all(|g| g.glyph_id != 0))
+        .map(|run| SpecialGlyph {
+            text: sample,
+            font: run.font.clone(),
+            font_size: run.font_size,
+            advance: run.advance.raw(),
+            glyphs: run.glyphs.clone(),
+        });
+    if let Some(k) = key {
+        GLYPH_PROBE_CACHE.with(|cell| {
+            if let Some(c) = cell.borrow_mut().as_mut() {
+                c.special.insert(k, resolved.clone());
+            }
+        });
     }
-    Some(SpecialGlyph {
-        text: sample,
-        font: run.font.clone(),
-        font_size: run.font_size,
-        advance: run.advance.raw(),
-        glyphs: run.glyphs.clone(),
-    })
+    resolved
 }
 
 fn resolve_ellipsis_glyph(
@@ -2810,7 +2952,7 @@ fn measure_hyphen_candidate(
     hyphen_advance: f32,
 ) -> f32 {
     let stripped = strip_soft_hyphens(candidate);
-    let (prefix_len, added_hyphen) = if raw_word.starts_with(stripped.as_str()) {
+    let (prefix_len, added_hyphen) = if raw_word.starts_with(stripped.as_ref()) {
         (stripped.len(), false)
     } else if let Some(base) = stripped.strip_suffix('-') {
         (base.len(), true)

@@ -6,8 +6,11 @@
 //! and `<link rel="attachment">` files) can supply a [`ResourceLoader`] instead of writing
 //! temporary files into `base_dir`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Mutex;
+
+use pagedom_css::Pt;
 
 /// Classification of an external asset requested during HTML/CSS rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,14 +115,55 @@ impl ResourceLoader for MemoryResourceLoader {
 }
 
 use crate::diagnostics::{Diagnostic, DiagnosticCollector};
+use crate::media::ImageSource;
+
+/// Decoded image entry stored in [`ImageCache`].
+pub(crate) type CachedImageEntry = Option<(ImageSource, Pt, Pt)>;
+
+/// Lookup result for [`ImageCache::get`].
+pub(crate) enum ImageCacheLookup {
+    Hit(CachedImageEntry),
+    Miss,
+}
+
+/// Per-document decoded-image cache so repeated `<img>`, CSS `background-image: url(...)`,
+/// and `list-style-image` references are read, decoded, and header-measured once and share
+/// the same underlying `Arc<Vec<u8>>`.
+#[derive(Default)]
+pub(crate) struct ImageCache {
+    entries: Mutex<HashMap<String, CachedImageEntry>>,
+}
+
+impl ImageCache {
+    #[must_use]
+    pub(crate) fn get(&self, key: &str) -> ImageCacheLookup {
+        match self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+        {
+            Some(entry) => ImageCacheLookup::Hit(entry.clone()),
+            None => ImageCacheLookup::Miss,
+        }
+    }
+
+    pub(crate) fn insert(&self, key: String, value: CachedImageEntry) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, value);
+    }
+}
 
 /// Internal `Copy` context bundling optional filesystem `base_dir`, virtual [`ResourceLoader`],
-/// and optional [`DiagnosticCollector`].
+/// optional [`DiagnosticCollector`], and optional per-document [`ImageCache`].
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AssetContext<'a> {
     pub base_dir: Option<&'a Path>,
     pub loader: Option<&'a dyn ResourceLoader>,
     pub diagnostics: Option<&'a DiagnosticCollector>,
+    pub image_cache: Option<&'a ImageCache>,
 }
 
 impl<'a> AssetContext<'a> {
@@ -132,6 +176,7 @@ impl<'a> AssetContext<'a> {
             base_dir,
             loader,
             diagnostics: None,
+            image_cache: None,
         }
     }
 
@@ -141,6 +186,12 @@ impl<'a> AssetContext<'a> {
         diagnostics: Option<&'a DiagnosticCollector>,
     ) -> Self {
         self.diagnostics = diagnostics;
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn with_image_cache(mut self, image_cache: Option<&'a ImageCache>) -> Self {
+        self.image_cache = image_cache;
         self
     }
 

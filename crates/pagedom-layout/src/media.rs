@@ -19,7 +19,7 @@ use pagedom_dom::{Document, NodeId};
 
 use crate::accessibility::DomTagMap;
 use crate::diagnostics::{Diagnostic, DiagnosticCode, DiagnosticSeverity, is_remote_url};
-use crate::resources::{AssetContext, ResourceKind};
+use crate::resources::{AssetContext, ImageCacheLookup, ResourceKind};
 use crate::{FragmentTag, Rect, ResolvedBackgroundLayer, StructNodeId};
 
 /// Defensive maximum size for a single raster/SVG image asset (64 MiB).
@@ -503,6 +503,25 @@ pub(crate) fn load_image_src(src: &str, assets: AssetContext<'_>) -> Option<(Ima
         return None;
     }
 
+    if let Some(cache) = assets.image_cache
+        && let ImageCacheLookup::Hit(cached) = cache.get(trimmed_src)
+    {
+        return cached;
+    }
+
+    let result = load_image_src_uncached(trimmed_src, assets);
+
+    if let Some(cache) = assets.image_cache {
+        cache.insert(trimmed_src.to_owned(), result.clone());
+    }
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+fn load_image_src_uncached(
+    trimmed_src: &str,
+    assets: AssetContext<'_>,
+) -> Option<(ImageSource, Pt, Pt)> {
     if let Some(rest) = trimmed_src.strip_prefix("data:").or_else(|| {
         trimmed_src
             .get(..5)
