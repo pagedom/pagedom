@@ -211,6 +211,9 @@ impl CounterStyleRegistry {
     /// Formats a counter representation **without** prefix/suffix (used by `counter()` / `counters()`).
     #[must_use]
     pub fn format_value(&self, name: &str, value: i32) -> String {
+        if self.rules.is_empty() {
+            return format_predefined_only(name, value, false);
+        }
         let mut visited = Vec::new();
         self.format_inner(name, value, false, &mut visited, 0)
     }
@@ -218,6 +221,9 @@ impl CounterStyleRegistry {
     /// Formats a list marker **with** prefix + representation + suffix (used by `list-style-type`).
     #[must_use]
     pub fn format_marker(&self, name: &str, value: i32) -> String {
+        if self.rules.is_empty() {
+            return format_predefined_only(name, value, true);
+        }
         let mut visited = Vec::new();
         self.format_inner(name, value, true, &mut visited, 0)
     }
@@ -230,121 +236,226 @@ impl CounterStyleRegistry {
         visited: &mut Vec<String>,
         depth: usize,
     ) -> String {
-        let key = name.to_ascii_lowercase();
-        if depth >= MAX_CHAIN_DEPTH || visited.contains(&key) {
+        let key = ascii_lowercase_cow(name);
+        if depth >= MAX_CHAIN_DEPTH || visited.iter().any(|v| v == key.as_ref()) {
             return if include_affixes {
                 format!("{value}. ")
             } else {
                 value.to_string()
             };
         }
-        visited.push(key.clone());
 
-        if let Some(rule) = self.rules.get(&key) {
+        if let Some(rule) = self.rules.get(key.as_ref()) {
+            visited.push(key.into_owned());
             let resolved = self.resolve_effective_rule(rule, 0);
-            let range = resolved.range.as_ref().unwrap_or(&CounterRange::Auto);
-            if !range.contains(value, &resolved.system) {
-                let fb = resolved.fallback.as_deref().unwrap_or("decimal");
+            if !resolved.range_contains(value) {
+                let fb = resolved.fallback.unwrap_or("decimal");
                 return self.format_inner(fb, value, include_affixes, visited, depth + 1);
             }
             let repr_opt = generate_representation(&resolved, value);
             if let Some(mut repr) = repr_opt {
-                if let Some(pad) = &resolved.pad {
+                if let Some((min_length, symbol)) = resolved.pad {
                     let uses_negative = matches!(
                         resolved.system,
-                        CounterSystem::Numeric | CounterSystem::Additive
+                        ResolvedSystem::Numeric | ResolvedSystem::Additive
                     );
                     repr = apply_pad(
                         repr,
-                        pad,
+                        min_length,
+                        symbol,
                         uses_negative && value < 0,
-                        resolved.negative.as_ref(),
+                        resolved.negative,
                     );
                 }
                 if include_affixes {
-                    let prefix = resolved.prefix.as_deref().unwrap_or("");
-                    let suffix = resolved.suffix.as_deref().unwrap_or(". ");
+                    let prefix = resolved.prefix.unwrap_or("");
+                    let suffix = resolved.suffix.unwrap_or(". ");
                     return format!("{prefix}{repr}{suffix}");
                 }
                 return repr;
             }
-            let fb = resolved.fallback.as_deref().unwrap_or("decimal");
+            let fb = resolved.fallback.unwrap_or("decimal");
             return self.format_inner(fb, value, include_affixes, visited, depth + 1);
         }
 
         // Fall back to predefined W3C CSS Counter Styles Level 3 built-ins.
-        if let Some((repr, prefix, suffix)) = format_predefined(&key, value) {
-            if include_affixes {
-                format!("{prefix}{repr}{suffix}")
-            } else {
-                repr
-            }
-        } else if include_affixes {
-            format!("{value}. ")
-        } else {
-            value.to_string()
-        }
+        format_predefined_only(key.as_ref(), value, include_affixes)
     }
 
-    fn resolve_effective_rule(&self, rule: &CounterStyleRule, depth: usize) -> ResolvedRule {
+    fn resolve_effective_rule<'a>(
+        &'a self,
+        rule: &'a CounterStyleRule,
+        depth: usize,
+    ) -> ResolvedRuleRef<'a> {
         if depth >= MAX_CHAIN_DEPTH {
-            return ResolvedRule::decimal();
+            return ResolvedRuleRef::decimal();
         }
         if let CounterSystem::Extends(base_name) = &rule.system {
-            let base_key = base_name.to_ascii_lowercase();
-            let base = if let Some(base_rule) = self.rules.get(&base_key) {
+            let base_key = ascii_lowercase_cow(base_name);
+            let base = if let Some(base_rule) = self.rules.get(base_key.as_ref()) {
                 self.resolve_effective_rule(base_rule, depth + 1)
             } else {
-                predefined_rule(&base_key).unwrap_or_else(ResolvedRule::decimal)
+                predefined_rule(base_key.as_ref()).unwrap_or_else(ResolvedRuleRef::decimal)
             };
-            return ResolvedRule {
+            return ResolvedRuleRef {
                 system: base.system,
                 symbols: base.symbols,
                 additive_symbols: base.additive_symbols,
-                negative: rule.negative.clone().or(base.negative),
-                prefix: rule.prefix.clone().or(base.prefix),
-                suffix: rule.suffix.clone().or(base.suffix),
-                range: rule.range.clone().or(base.range),
-                pad: rule.pad.clone().or(base.pad),
-                fallback: rule.fallback.clone().or(base.fallback),
+                negative: rule.negative.as_ref().or(base.negative),
+                prefix: rule.prefix.as_deref().or(base.prefix),
+                suffix: rule.suffix.as_deref().or(base.suffix),
+                range: rule.range.as_ref().map(RangeRef::Borrowed).or(base.range),
+                pad: rule
+                    .pad
+                    .as_ref()
+                    .map(|p| (p.min_length, p.symbol.as_str()))
+                    .or(base.pad),
+                fallback: rule.fallback.as_deref().or(base.fallback),
             };
         }
-        ResolvedRule {
-            system: rule.system.clone(),
-            symbols: rule.symbols.clone(),
-            additive_symbols: rule.additive_symbols.clone(),
-            negative: rule.negative.clone(),
-            prefix: rule.prefix.clone(),
-            suffix: rule.suffix.clone(),
-            range: rule.range.clone(),
-            pad: rule.pad.clone(),
-            fallback: rule.fallback.clone(),
+        ResolvedRuleRef {
+            system: ResolvedSystem::from_counter_system(&rule.system),
+            symbols: SymbolSlice::Owned(&rule.symbols),
+            additive_symbols: AdditiveSlice::Owned(&rule.additive_symbols),
+            negative: rule.negative.as_ref(),
+            prefix: rule.prefix.as_deref(),
+            suffix: rule.suffix.as_deref(),
+            range: rule.range.as_ref().map(RangeRef::Borrowed),
+            pad: rule.pad.as_ref().map(|p| (p.min_length, p.symbol.as_str())),
+            fallback: rule.fallback.as_deref(),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct ResolvedRule {
-    system: CounterSystem,
-    symbols: Vec<String>,
-    additive_symbols: Vec<(i32, String)>,
-    negative: Option<CounterNegative>,
-    prefix: Option<String>,
-    suffix: Option<String>,
-    range: Option<CounterRange>,
-    pad: Option<CounterPad>,
-    fallback: Option<String>,
+fn ascii_lowercase_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    }
 }
 
-impl ResolvedRule {
-    fn decimal() -> Self {
+fn format_predefined_only(name: &str, value: i32, include_affixes: bool) -> String {
+    if let Some((repr, prefix, suffix)) = format_predefined(name, value) {
+        if include_affixes {
+            format!("{prefix}{repr}{suffix}")
+        } else {
+            repr
+        }
+    } else if include_affixes {
+        format!("{value}. ")
+    } else {
+        value.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedSystem {
+    Cyclic,
+    Numeric,
+    Alphabetic,
+    Symbolic,
+    Additive,
+    Fixed { first_symbol_value: i32 },
+}
+
+impl ResolvedSystem {
+    fn from_counter_system(sys: &CounterSystem) -> Self {
+        match sys {
+            CounterSystem::Cyclic => Self::Cyclic,
+            CounterSystem::Numeric | CounterSystem::Extends(_) => Self::Numeric,
+            CounterSystem::Alphabetic => Self::Alphabetic,
+            CounterSystem::Symbolic => Self::Symbolic,
+            CounterSystem::Additive => Self::Additive,
+            CounterSystem::Fixed { first_symbol_value } => Self::Fixed {
+                first_symbol_value: *first_symbol_value,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SymbolSlice<'a> {
+    Owned(&'a [String]),
+    Static(&'static [&'static str]),
+}
+
+impl<'a> SymbolSlice<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned(s) => s.len(),
+            Self::Static(s) => s.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, idx: usize) -> &'a str {
+        match self {
+            Self::Owned(s) => s[idx].as_str(),
+            Self::Static(s) => s[idx],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AdditiveSlice<'a> {
+    Owned(&'a [(i32, String)]),
+    Static(&'static [(i32, &'static str)]),
+}
+
+impl<'a> AdditiveSlice<'a> {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Owned(s) => s.is_empty(),
+            Self::Static(s) => s.is_empty(),
+        }
+    }
+
+    fn find_zero(&self) -> Option<&'a str> {
+        match self {
+            Self::Owned(s) => s.iter().find(|(w, _)| *w == 0).map(|(_, sym)| sym.as_str()),
+            Self::Static(s) => s.iter().find(|(w, _)| *w == 0).map(|&(_, sym)| sym),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RangeRef<'a> {
+    Borrowed(&'a CounterRange),
+    Bounded(i32, i32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ResolvedRuleRef<'a> {
+    system: ResolvedSystem,
+    symbols: SymbolSlice<'a>,
+    additive_symbols: AdditiveSlice<'a>,
+    negative: Option<&'a CounterNegative>,
+    prefix: Option<&'a str>,
+    suffix: Option<&'a str>,
+    range: Option<RangeRef<'a>>,
+    pad: Option<(usize, &'a str)>,
+    fallback: Option<&'a str>,
+}
+
+const DECIMAL_DIGITS: &[&str] = &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const LOWER_GREEK: &[&str] = &[
+    "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ",
+    "υ", "φ", "χ", "ψ", "ω",
+];
+const CJK_DECIMAL: &[&str] = &["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+const ARABIC_INDIC: &[&str] = &["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
+const PERSIAN_DIGITS: &[&str] = &["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+
+impl ResolvedRuleRef<'_> {
+    const fn decimal() -> Self {
         Self {
-            system: CounterSystem::Numeric,
-            symbols: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-                .into_iter()
-                .map(ToString::to_string)
-                .collect(),
-            additive_symbols: Vec::new(),
+            system: ResolvedSystem::Numeric,
+            symbols: SymbolSlice::Static(DECIMAL_DIGITS),
+            additive_symbols: AdditiveSlice::Static(&[]),
             negative: None,
             prefix: None,
             suffix: None,
@@ -353,51 +464,78 @@ impl ResolvedRule {
             fallback: None,
         }
     }
+
+    fn range_contains(&self, value: i32) -> bool {
+        match self.range {
+            None => match self.system {
+                ResolvedSystem::Alphabetic | ResolvedSystem::Symbolic => value >= 1,
+                ResolvedSystem::Additive => value >= 0,
+                ResolvedSystem::Cyclic | ResolvedSystem::Numeric | ResolvedSystem::Fixed { .. } => {
+                    true
+                }
+            },
+            Some(RangeRef::Bounded(lo, hi)) => value >= lo && value <= hi,
+            Some(RangeRef::Borrowed(r)) => match r {
+                CounterRange::Auto => match self.system {
+                    ResolvedSystem::Alphabetic | ResolvedSystem::Symbolic => value >= 1,
+                    ResolvedSystem::Additive => value >= 0,
+                    ResolvedSystem::Cyclic
+                    | ResolvedSystem::Numeric
+                    | ResolvedSystem::Fixed { .. } => true,
+                },
+                CounterRange::Bounds(ranges) => ranges.iter().any(|&(lo, hi)| {
+                    let ge_lo = lo.is_none_or(|l| value >= l);
+                    let le_hi = hi.is_none_or(|h| value <= h);
+                    ge_lo && le_hi
+                }),
+            },
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
-fn generate_representation(rule: &ResolvedRule, value: i32) -> Option<String> {
+fn generate_representation(rule: &ResolvedRuleRef<'_>, value: i32) -> Option<String> {
     let uses_negative = matches!(
         rule.system,
-        CounterSystem::Numeric | CounterSystem::Additive
+        ResolvedSystem::Numeric | ResolvedSystem::Additive
     );
     let abs_val = value.unsigned_abs();
-    let base_repr = match &rule.system {
-        CounterSystem::Cyclic => {
+    let base_repr = match rule.system {
+        ResolvedSystem::Cyclic => {
             if rule.symbols.is_empty() {
                 return None;
             }
             let n = i64::try_from(rule.symbols.len()).unwrap_or(1);
             let idx = (i64::from(value) - 1).rem_euclid(n) as usize;
-            rule.symbols[idx].clone()
+            rule.symbols.get(idx).to_string()
         }
-        CounterSystem::Fixed { first_symbol_value } => {
-            let offset = i64::from(value) - i64::from(*first_symbol_value);
+        ResolvedSystem::Fixed { first_symbol_value } => {
+            let offset = i64::from(value) - i64::from(first_symbol_value);
             if offset < 0 || offset as usize >= rule.symbols.len() {
                 return None;
             }
-            rule.symbols[offset as usize].clone()
+            rule.symbols.get(offset as usize).to_string()
         }
-        CounterSystem::Numeric => {
+        ResolvedSystem::Numeric => {
             if rule.symbols.len() < 2 {
                 return None;
             }
             let base = rule.symbols.len() as u64;
             let mut v = u64::from(abs_val);
             if v == 0 {
-                rule.symbols[0].clone()
+                rule.symbols.get(0).to_string()
             } else {
                 let mut parts = Vec::new();
                 while v > 0 {
                     let digit = (v % base) as usize;
-                    parts.push(rule.symbols[digit].as_str());
+                    parts.push(rule.symbols.get(digit));
                     v /= base;
                 }
                 parts.reverse();
                 parts.concat()
             }
         }
-        CounterSystem::Alphabetic => {
+        ResolvedSystem::Alphabetic => {
             if rule.symbols.len() < 2 || value <= 0 {
                 return None;
             }
@@ -407,13 +545,13 @@ fn generate_representation(rule: &ResolvedRule, value: i32) -> Option<String> {
             while v > 0 {
                 v -= 1;
                 let digit = (v % base) as usize;
-                parts.push(rule.symbols[digit].as_str());
+                parts.push(rule.symbols.get(digit));
                 v /= base;
             }
             parts.reverse();
             parts.concat()
         }
-        CounterSystem::Symbolic => {
+        ResolvedSystem::Symbolic => {
             if rule.symbols.is_empty() || value <= 0 {
                 return None;
             }
@@ -424,30 +562,43 @@ fn generate_representation(rule: &ResolvedRule, value: i32) -> Option<String> {
             if repeat > MAX_SYMBOLIC_LEN {
                 return None;
             }
-            rule.symbols[chosen].repeat(repeat)
+            rule.symbols.get(chosen).repeat(repeat)
         }
-        CounterSystem::Additive => {
+        ResolvedSystem::Additive => {
             if rule.additive_symbols.is_empty() || value < 0 {
                 return None;
             }
             if value == 0 {
-                return rule
-                    .additive_symbols
-                    .iter()
-                    .find(|(w, _)| *w == 0)
-                    .map(|(_, s)| s.clone());
+                return rule.additive_symbols.find_zero().map(ToString::to_string);
             }
             let mut rem = value;
             let mut out = String::new();
-            for &(weight, ref sym) in &rule.additive_symbols {
+            let mut apply_entry = |weight: i32, sym: &str| -> bool {
                 if weight <= 0 {
-                    continue;
+                    return true;
                 }
                 while rem >= weight {
                     out.push_str(sym);
                     rem -= weight;
                     if out.len() > 256 {
-                        return None;
+                        return false;
+                    }
+                }
+                true
+            };
+            match rule.additive_symbols {
+                AdditiveSlice::Owned(list) => {
+                    for &(weight, ref sym) in list {
+                        if !apply_entry(weight, sym.as_str()) {
+                            return None;
+                        }
+                    }
+                }
+                AdditiveSlice::Static(list) => {
+                    for &(weight, sym) in list {
+                        if !apply_entry(weight, sym) {
+                            return None;
+                        }
                     }
                 }
             }
@@ -456,11 +607,10 @@ fn generate_representation(rule: &ResolvedRule, value: i32) -> Option<String> {
             }
             out
         }
-        CounterSystem::Extends(_) => return None,
     };
 
     if uses_negative && value < 0 {
-        let neg = rule.negative.as_ref();
+        let neg = rule.negative;
         let pre = neg.map_or("-", |n| n.prefix.as_str());
         let suf = neg.map_or("", |n| n.suffix.as_str());
         Some(format!("{pre}{base_repr}{suf}"))
@@ -471,16 +621,17 @@ fn generate_representation(rule: &ResolvedRule, value: i32) -> Option<String> {
 
 fn apply_pad(
     repr: String,
-    pad: &CounterPad,
+    min_length: usize,
+    symbol: &str,
     is_negative: bool,
     neg: Option<&CounterNegative>,
 ) -> String {
     let char_len = repr.chars().count();
-    if char_len >= pad.min_length || pad.symbol.is_empty() {
+    if char_len >= min_length || symbol.is_empty() {
         return repr;
     }
-    let needed = pad.min_length - char_len;
-    let padding = pad.symbol.repeat(needed);
+    let needed = min_length - char_len;
+    let padding = symbol.repeat(needed);
     if is_negative {
         let pre = neg.map_or("-", |n| n.prefix.as_str());
         if let Some(rest) = repr.strip_prefix(pre) {
@@ -538,79 +689,65 @@ pub fn is_predefined_counter_style(ident: &str) -> bool {
     )
 }
 
-fn predefined_rule(key: &str) -> Option<ResolvedRule> {
-    let make = |system: CounterSystem, syms: &[&str], suffix: &str| {
-        Some(ResolvedRule {
+fn predefined_rule(key: &str) -> Option<ResolvedRuleRef<'static>> {
+    const fn make(
+        system: ResolvedSystem,
+        syms: &'static [&'static str],
+        suffix: &'static str,
+    ) -> ResolvedRuleRef<'static> {
+        ResolvedRuleRef {
             system,
-            symbols: syms.iter().map(|s| (*s).to_string()).collect(),
-            additive_symbols: Vec::new(),
+            symbols: SymbolSlice::Static(syms),
+            additive_symbols: AdditiveSlice::Static(&[]),
             negative: None,
             prefix: None,
-            suffix: Some(suffix.to_string()),
+            suffix: Some(suffix),
             range: None,
             pad: None,
             fallback: None,
-        })
-    };
-    let make_additive = |table: &[(i32, &str)], range: (i32, i32), suffix: &str| {
-        Some(ResolvedRule {
-            system: CounterSystem::Additive,
-            symbols: Vec::new(),
-            additive_symbols: table.iter().map(|&(w, s)| (w, s.to_string())).collect(),
+        }
+    }
+    const fn make_additive(
+        table: &'static [(i32, &'static str)],
+        range: (i32, i32),
+        suffix: &'static str,
+    ) -> ResolvedRuleRef<'static> {
+        ResolvedRuleRef {
+            system: ResolvedSystem::Additive,
+            symbols: SymbolSlice::Static(&[]),
+            additive_symbols: AdditiveSlice::Static(table),
             negative: None,
             prefix: None,
-            suffix: Some(suffix.to_string()),
-            range: Some(CounterRange::Bounds(vec![(Some(range.0), Some(range.1))])),
+            suffix: Some(suffix),
+            range: Some(RangeRef::Bounded(range.0, range.1)),
             pad: None,
             fallback: None,
-        })
-    };
+        }
+    }
     match key {
-        "decimal" => Some(ResolvedRule::decimal()),
-        "decimal-leading-zero" => Some(ResolvedRule {
-            pad: Some(CounterPad {
-                min_length: 2,
-                symbol: "0".to_string(),
-            }),
-            ..ResolvedRule::decimal()
+        "decimal" => Some(ResolvedRuleRef::decimal()),
+        "decimal-leading-zero" => Some(ResolvedRuleRef {
+            pad: Some((2, "0")),
+            ..ResolvedRuleRef::decimal()
         }),
-        "lower-roman" => make_additive(LOWER_ROMAN_TABLE, (1, 3999), ". "),
-        "upper-roman" => make_additive(UPPER_ROMAN_TABLE, (1, 3999), ". "),
-        "lower-alpha" | "lower-latin" => make(CounterSystem::Alphabetic, LOWER_ALPHA, ". "),
-        "upper-alpha" | "upper-latin" => make(CounterSystem::Alphabetic, UPPER_ALPHA, ". "),
-        "hebrew" => make_additive(HEBREW_TABLE, (1, 1999), ". "),
-        "armenian" => make_additive(ARMENIAN_TABLE, (1, 9999), ". "),
-        "georgian" => make_additive(GEORGIAN_TABLE, (1, 19999), ". "),
-        "lower-greek" => make(
-            CounterSystem::Alphabetic,
-            &[
-                "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π",
-                "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω",
-            ],
-            ". ",
-        ),
-        "cjk-decimal" => make(
-            CounterSystem::Numeric,
-            &["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"],
-            "、",
-        ),
-        "arabic-indic" => make(
-            CounterSystem::Numeric,
-            &["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"],
-            ". ",
-        ),
-        "persian" => make(
-            CounterSystem::Numeric,
-            &["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"],
-            ". ",
-        ),
-        "hiragana" => make(CounterSystem::Alphabetic, HIRAGANA, "、"),
-        "katakana" => make(CounterSystem::Alphabetic, KATAKANA, "、"),
-        "disc" => make(CounterSystem::Cyclic, &["•"], " "),
-        "circle" => make(CounterSystem::Cyclic, &["◦"], " "),
-        "square" => make(CounterSystem::Cyclic, &["▪"], " "),
-        "disclosure-open" => make(CounterSystem::Cyclic, &["▾"], " "),
-        "disclosure-closed" => make(CounterSystem::Cyclic, &["▸"], " "),
+        "lower-roman" => Some(make_additive(LOWER_ROMAN_TABLE, (1, 3999), ". ")),
+        "upper-roman" => Some(make_additive(UPPER_ROMAN_TABLE, (1, 3999), ". ")),
+        "lower-alpha" | "lower-latin" => Some(make(ResolvedSystem::Alphabetic, LOWER_ALPHA, ". ")),
+        "upper-alpha" | "upper-latin" => Some(make(ResolvedSystem::Alphabetic, UPPER_ALPHA, ". ")),
+        "hebrew" => Some(make_additive(HEBREW_TABLE, (1, 1999), ". ")),
+        "armenian" => Some(make_additive(ARMENIAN_TABLE, (1, 9999), ". ")),
+        "georgian" => Some(make_additive(GEORGIAN_TABLE, (1, 19999), ". ")),
+        "lower-greek" => Some(make(ResolvedSystem::Alphabetic, LOWER_GREEK, ". ")),
+        "cjk-decimal" => Some(make(ResolvedSystem::Numeric, CJK_DECIMAL, "、")),
+        "arabic-indic" => Some(make(ResolvedSystem::Numeric, ARABIC_INDIC, ". ")),
+        "persian" => Some(make(ResolvedSystem::Numeric, PERSIAN_DIGITS, ". ")),
+        "hiragana" => Some(make(ResolvedSystem::Alphabetic, HIRAGANA, "、")),
+        "katakana" => Some(make(ResolvedSystem::Alphabetic, KATAKANA, "、")),
+        "disc" => Some(make(ResolvedSystem::Cyclic, &["•"], " ")),
+        "circle" => Some(make(ResolvedSystem::Cyclic, &["◦"], " ")),
+        "square" => Some(make(ResolvedSystem::Cyclic, &["▪"], " ")),
+        "disclosure-open" => Some(make(ResolvedSystem::Cyclic, &["▾"], " ")),
+        "disclosure-closed" => Some(make(ResolvedSystem::Cyclic, &["▸"], " ")),
         _ => None,
     }
 }
@@ -782,7 +919,8 @@ const KATAKANA: &[&str] = &[
 /// Formats a predefined W3C CSS Counter Styles Level 3 style into `(repr, prefix, suffix)`.
 #[must_use]
 pub fn format_predefined(key: &str, value: i32) -> Option<(String, &'static str, &'static str)> {
-    match key.to_ascii_lowercase().as_str() {
+    let lower = ascii_lowercase_cow(key);
+    match lower.as_ref() {
         "decimal" => Some((value.to_string(), "", ". ")),
         "decimal-leading-zero" => {
             let s = if (0..10).contains(&value) {
@@ -798,27 +936,12 @@ pub fn format_predefined(key: &str, value: i32) -> Option<(String, &'static str,
         "upper-roman" => Some((crate::format_roman(value, true), "", ". ")),
         "lower-alpha" | "lower-latin" => Some((crate::format_alpha(value, false), "", ". ")),
         "upper-alpha" | "upper-latin" => Some((crate::format_alpha(value, true), "", ". ")),
-        "lower-greek" => {
-            let syms = [
-                "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π",
-                "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω",
-            ];
-            Some((format_alphabetic_slice(value, &syms), "", ". "))
-        }
-        "cjk-decimal" => {
-            let syms = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
-            Some((format_numeric_slice(value, &syms), "", "、"))
-        }
+        "lower-greek" => Some((format_alphabetic_slice(value, LOWER_GREEK), "", ". ")),
+        "cjk-decimal" => Some((format_numeric_slice(value, CJK_DECIMAL), "", "、")),
         "hiragana" => Some((format_alphabetic_slice(value, HIRAGANA), "", "、")),
         "katakana" => Some((format_alphabetic_slice(value, KATAKANA), "", "、")),
-        "arabic-indic" => {
-            let syms = ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
-            Some((format_numeric_slice(value, &syms), "", ". "))
-        }
-        "persian" => {
-            let syms = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
-            Some((format_numeric_slice(value, &syms), "", ". "))
-        }
+        "arabic-indic" => Some((format_numeric_slice(value, ARABIC_INDIC), "", ". ")),
+        "persian" => Some((format_numeric_slice(value, PERSIAN_DIGITS), "", ". ")),
         "hebrew" => Some((format_hebrew(value), "", ". ")),
         "armenian" => Some((format_armenian(value), "", ". ")),
         "georgian" => Some((format_georgian(value), "", ". ")),

@@ -109,6 +109,33 @@ impl PseudoClass {
             | Self::NthLastOfType(_, _) => Specificity(0, 1, 0),
         }
     }
+
+    /// Returns `true` if matching this pseudo-class benefits from a precomputed [`DomIndex`].
+    #[must_use]
+    pub(crate) fn needs_dom_index(&self) -> bool {
+        match self {
+            Self::FirstChild
+            | Self::LastChild
+            | Self::OnlyChild
+            | Self::FirstOfType
+            | Self::LastOfType
+            | Self::OnlyOfType
+            | Self::NthChild(_, _)
+            | Self::NthLastChild(_, _)
+            | Self::NthOfType(_, _)
+            | Self::NthLastOfType(_, _) => true,
+            Self::Root | Self::Empty => false,
+            Self::Not(list) | Self::Is(list) | Self::Where(list) => {
+                list.iter().any(Selector::needs_dom_index)
+            }
+            Self::Has(list) => list.iter().any(|rel| {
+                matches!(
+                    rel.leading_combinator,
+                    Combinator::NextSibling | Combinator::SubsequentSibling
+                ) || rel.selector.needs_dom_index()
+            }),
+        }
+    }
 }
 
 /// Attribute selector matching operator (Selectors Level 4).
@@ -227,9 +254,7 @@ impl AttrSelector {
                     return false;
                 }
                 if ci {
-                    actual
-                        .to_ascii_lowercase()
-                        .contains(&expected.to_ascii_lowercase())
+                    contains_ascii_case_insensitive(actual, expected)
                 } else {
                     actual.contains(expected)
                 }
@@ -238,9 +263,29 @@ impl AttrSelector {
     }
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn ascii_lowercase_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.bytes().all(|b| !b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(s)
+    } else {
+        std::borrow::Cow::Owned(s.to_ascii_lowercase())
+    }
+}
+
 /// Precomputed O(1) element sibling links and 1-based child/type indices for fast
 /// structural pseudo-class and sibling combinator (`+`, `~`) matching.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DomIndex {
     elem_child_index: Vec<i32>,
     elem_child_index_from_last: Vec<i32>,
@@ -252,6 +297,11 @@ pub(crate) struct DomIndex {
 
 impl DomIndex {
     #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.elem_child_index.len()
+    }
+
+    #[must_use]
     pub(crate) fn build(doc: &Document) -> Self {
         let len = doc.len();
         let mut elem_child_index = vec![0_i32; len];
@@ -261,7 +311,7 @@ impl DomIndex {
         let mut prev_elem_sibling = vec![None; len];
         let mut next_elem_sibling = vec![None; len];
         let mut elem_children: Vec<NodeId> = Vec::new();
-        let mut tag_counts: std::collections::HashMap<String, i32> =
+        let mut tag_counts: std::collections::HashMap<std::borrow::Cow<'_, str>, i32> =
             std::collections::HashMap::new();
 
         for parent_idx in 0..len {
@@ -275,7 +325,7 @@ impl DomIndex {
                     elem_children.push(child_id);
                     let ci = child_id.index();
                     elem_child_index[ci] = i32::try_from(elem_children.len()).unwrap_or(i32::MAX);
-                    let key = el.tag.to_ascii_lowercase();
+                    let key = ascii_lowercase_cow(&el.tag);
                     let entry = tag_counts.entry(key).or_insert(0);
                     *entry = entry.saturating_add(1);
                     type_index[ci] = *entry;
@@ -295,10 +345,8 @@ impl DomIndex {
                     .saturating_sub(elem_child_index[ci])
                     .saturating_add(1);
                 if let Some(el) = doc.element(child_id) {
-                    let total_of_type = tag_counts
-                        .get(&el.tag.to_ascii_lowercase())
-                        .copied()
-                        .unwrap_or(0);
+                    let key = ascii_lowercase_cow(&el.tag);
+                    let total_of_type = tag_counts.get(&key).copied().unwrap_or(0);
                     type_index_from_last[ci] = total_of_type
                         .saturating_sub(type_index[ci])
                         .saturating_add(1);
@@ -350,6 +398,11 @@ impl CompoundSelector {
             spec = spec.add_saturating(pseudo.specificity());
         }
         spec
+    }
+
+    #[must_use]
+    pub(crate) fn needs_dom_index(&self) -> bool {
+        self.pseudos.iter().any(PseudoClass::needs_dom_index)
     }
 
     #[must_use]
@@ -541,6 +594,15 @@ pub struct Selector {
     pub specificity: Specificity,
 }
 
+/// Most-selective rightmost selector key for [`crate::cascade`] rule bucketing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BucketKey<'a> {
+    Id(&'a str),
+    Class(&'a str),
+    Tag(&'a str),
+    Universal,
+}
+
 impl Selector {
     #[must_use]
     pub fn new(first: CompoundSelector, rest: Vec<(Combinator, CompoundSelector)>) -> Self {
@@ -568,11 +630,31 @@ impl Selector {
         }
     }
 
-    /// Returns the rightmost compound selector's tag filter, if any (for rule bucketing).
+    /// Returns the most-selective key on the rightmost compound selector (`#id` > `.class` > `tag` > universal).
     #[must_use]
-    pub(crate) fn rightmost_tag(&self) -> Option<&str> {
+    pub(crate) fn bucket_key(&self) -> BucketKey<'_> {
         let compound = self.rest.last().map_or(&self.first, |(_, c)| c);
-        compound.tag.as_deref()
+        if let Some(id) = compound.id.as_deref() {
+            BucketKey::Id(id)
+        } else if let Some(cls) = compound.classes.first() {
+            BucketKey::Class(cls.as_str())
+        } else if let Some(tag) = compound.tag.as_deref() {
+            BucketKey::Tag(tag)
+        } else {
+            BucketKey::Universal
+        }
+    }
+
+    /// Returns `true` if matching this selector uses structural pseudo-classes or `+`/`~` combinators.
+    #[must_use]
+    pub(crate) fn needs_dom_index(&self) -> bool {
+        self.first.needs_dom_index()
+            || self.rest.iter().any(|(comb, comp)| {
+                matches!(
+                    comb,
+                    Combinator::NextSibling | Combinator::SubsequentSibling
+                ) || comp.needs_dom_index()
+            })
     }
 
     /// Returns `true` if this selector matches `node_id` inside `doc`.
@@ -581,6 +663,7 @@ impl Selector {
         self.matches_opt_index(doc, node_id, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn matches_indexed(
         &self,
         doc: &Document,
@@ -590,7 +673,7 @@ impl Selector {
         self.matches_opt_index(doc, node_id, Some(dom_index))
     }
 
-    fn matches_opt_index(
+    pub(crate) fn matches_opt_index(
         &self,
         doc: &Document,
         node_id: NodeId,
@@ -1621,9 +1704,21 @@ mod tests {
         assert!(!parse(r#"a[href$=".pdf"]"#)[0].matches(&doc, a1));
         assert!(parse(r#"a[href$=".pdf" i]"#)[0].matches(&doc, a1));
         assert!(!parse(r#"a[href$=".pdf" s]"#)[0].matches(&doc, a1));
-        // Substring *=
+        // Substring *= (case-sensitive and ASCII case-insensitive with UTF-8)
         assert!(parse(r#"a[class*="col-"]"#)[0].matches(&doc, a1));
         assert!(!parse(r#"a[class*="col-"]"#)[0].matches(&doc, a2));
+        assert!(!parse(r#"a[href*="report"]"#)[0].matches(&doc, a1));
+        assert!(parse(r#"a[href*="report" i]"#)[0].matches(&doc, a1));
+        assert!(parse(r#"a[href*="REPORT.pdf" i]"#)[0].matches(&doc, a1));
+        assert!(!parse(r#"a[href*="missing" i]"#)[0].matches(&doc, a1));
+        assert!(contains_ascii_case_insensitive(
+            "café-Report",
+            "café-report"
+        ));
+        assert!(!contains_ascii_case_insensitive(
+            "short",
+            "much-longer-needle"
+        ));
         // Word list ~=
         assert!(parse(r#"a[data-tags~="beta"]"#)[0].matches(&doc, a1));
         assert!(!parse(r#"a[data-tags~="beta"]"#)[0].matches(&doc, a2));

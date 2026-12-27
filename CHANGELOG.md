@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+- **CSS Cascade Indexing, `@property` Fast Path & `OwnedOrRef` Boxing (`pagedom-css`, `docs/perf-plan.md` Step P1):**
+  - Added `by_id` and `by_class` buckets to `BucketSet` / `RuleIndex` (keyed `#id` > first `.class` > `tag` > universal) and replaced linear rule-match deduplication with sort-and-coalesce in `collect_sheet`.
+  - Fixed the `@property` fast path in `apply_declarations_with_registry` to reuse `inherit_vars_with_registry` with `Arc::ptr_eq` sharing when `!has_custom`, eliminating per-element custom-property `HashMap` clones.
+  - Boxed large `Property` shorthand/geometry variants and `OwnedOrRef::Owned(Box<Property>)` (shrinking `OwnedOrRef` to 16 bytes), added Pass 0 presence flags to skip unused Pass 1a/1b declaration scans, skipped `DomIndex::build` when no structural pseudo-classes or `+`/`~` combinators exist, parallelized pseudo-element matching with Rayon, cached `RuleIndex`/`DomIndex` across `@container` re-resolution passes, and removed hot-path `String`/`Vec` allocations across `parse_property`, `DomIndex::build`, `[attr*=val i]`, `vars.rs`, and `counter_style.rs`.
+  - Benchmark delta (`01_utility_css.html`, 1,700+ utility rules, 4,179 DOM nodes, active `@property`): CSS cascade `57.35 ms -> 5.38 ms` (**10.66× faster**, `-90.6%`), CSS parse `5.25 ms -> 2.29 ms` (**2.29× faster**), warm total `263.83 ms -> 100.06 ms`, with 100% byte-for-byte identical SHA-256 PDF output across all 13 corpus, stress, and template documents (Standard & `PDF/UA-1`).
+
 ### Added
 - **Performance Baseline & Targeted Stress Benchmark Suite (`docs/perf-plan.md` Step P0):**
   - Added deterministic stress-fixture generator (`benchmarks/stress/generate.py`) producing 4 targeted HTML/CSS/SVG/`@font-face` stress fixtures (utility-CSS heavy with `@property`, 600×10 paginated table with repeating headers/links, 20-page repeated-image & tiled-background report, and 20-SVG custom `@font-face` report).

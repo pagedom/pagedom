@@ -206,7 +206,7 @@ fn expand_slice(
                 // Flush everything before this `var(...)`.
                 push_bounded(out, parser.slice(copied_until..before))?;
 
-                let var_result: Result<(String, Option<String>), cssparser::ParseError<'_, ()>> =
+                let var_result: Result<(String, Option<&str>), cssparser::ParseError<'_, ()>> =
                     parser.parse_nested_block(|args| {
                         args.skip_whitespace();
                         let prop_name = match args.next() {
@@ -217,8 +217,7 @@ fn expand_slice(
                         let fallback = if args.try_parse(Parser::expect_comma).is_ok() {
                             let fb_start = args.position();
                             while args.next_including_whitespace_and_comments().is_ok() {}
-                            let fb_raw = args.slice_from(fb_start).to_string();
-                            Some(fb_raw)
+                            Some(args.slice_from(fb_start))
                         } else if args.is_exhausted() {
                             None
                         } else {
@@ -228,31 +227,27 @@ fn expand_slice(
                     });
 
                 let (prop_name, fallback) = var_result.ok()?;
-                expand_var_call(&prop_name, fallback.as_deref(), vars, visiting, depth, out)?;
+                expand_var_call(&prop_name, fallback, vars, visiting, depth, out)?;
                 copied_until = parser.position();
             }
-            Token::Function(ref name) => {
+            Token::Function(_) => {
                 // Check if this non-var function (e.g. `calc(...)`, `rgb(...)`) contains `var(`.
                 let after_open = parser.position();
-                let open_str = parser.slice(before..after_open).to_string();
-                let inner_opt: Option<String> = parser
+                let inner_opt: Option<&str> = parser
                     .parse_nested_block(|nested| {
                         let inner_start = nested.position();
                         while nested.next_including_whitespace_and_comments().is_ok() {}
-                        let inner_raw = nested.slice_from(inner_start).to_string();
-                        Ok::<_, cssparser::ParseError<'_, ()>>(inner_raw)
+                        Ok::<_, cssparser::ParseError<'_, ()>>(nested.slice_from(inner_start))
                     })
                     .ok();
                 if let Some(inner_raw) = inner_opt
-                    && slice_might_contain_var(&inner_raw)
+                    && slice_might_contain_var(inner_raw)
                 {
                     push_bounded(out, parser.slice(copied_until..before))?;
-                    push_bounded(out, &open_str)?;
-                    expand_slice(&inner_raw, vars, visiting, depth + 1, out)?;
+                    push_bounded(out, parser.slice(before..after_open))?;
+                    expand_slice(inner_raw, vars, visiting, depth + 1, out)?;
                     push_bounded(out, ")")?;
                     copied_until = parser.position();
-                } else {
-                    let _ = name;
                 }
             }
             Token::ParenthesisBlock | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
@@ -262,20 +257,19 @@ fn expand_slice(
                     Token::CurlyBracketBlock => ("{", "}"),
                     _ => unreachable!(),
                 };
-                let inner_opt: Option<String> = parser
+                let inner_opt: Option<&str> = parser
                     .parse_nested_block(|nested| {
                         let inner_start = nested.position();
                         while nested.next_including_whitespace_and_comments().is_ok() {}
-                        let inner_raw = nested.slice_from(inner_start).to_string();
-                        Ok::<_, cssparser::ParseError<'_, ()>>(inner_raw)
+                        Ok::<_, cssparser::ParseError<'_, ()>>(nested.slice_from(inner_start))
                     })
                     .ok();
                 if let Some(inner_raw) = inner_opt
-                    && slice_might_contain_var(&inner_raw)
+                    && slice_might_contain_var(inner_raw)
                 {
                     push_bounded(out, parser.slice(copied_until..before))?;
                     push_bounded(out, open_ch)?;
-                    expand_slice(&inner_raw, vars, visiting, depth + 1, out)?;
+                    expand_slice(inner_raw, vars, visiting, depth + 1, out)?;
                     push_bounded(out, close_ch)?;
                     copied_until = parser.position();
                 }

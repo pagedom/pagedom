@@ -224,7 +224,7 @@ pub enum Property {
     BackgroundPosition(RawBackgroundPosition),
     BackgroundRepeat(BackgroundRepeat),
     BackgroundClip(BackgroundClip),
-    Background(RawBackgroundShorthand),
+    Background(Box<RawBackgroundShorthand>),
     BoxShadow(Vec<RawBoxShadow>),
     Opacity(f32),
     Visibility(Visibility),
@@ -260,7 +260,7 @@ pub enum Property {
     ListStylePosition(ListStylePosition),
     ListStyleImage(ListStyleImage),
     VerticalAlign(VerticalAlign),
-    Margin(MarginBoxLengths),
+    Margin(Box<MarginBoxLengths>),
     MarginTop(MarginLength),
     MarginRight(MarginLength),
     MarginBottom(MarginLength),
@@ -269,7 +269,7 @@ pub enum Property {
     MarginInlineEnd(MarginLength),
     MarginBlockStart(MarginLength),
     MarginBlockEnd(MarginLength),
-    Padding(BoxLengths),
+    Padding(Box<BoxLengths>),
     PaddingTop(Length),
     PaddingRight(Length),
     PaddingBottom(Length),
@@ -278,14 +278,14 @@ pub enum Property {
     PaddingInlineEnd(Length),
     PaddingBlockStart(Length),
     PaddingBlockEnd(Length),
-    Border(BorderShorthand),
-    BorderTop(BorderShorthand),
-    BorderRight(BorderShorthand),
-    BorderBottom(BorderShorthand),
-    BorderLeft(BorderShorthand),
-    BorderInlineStart(BorderShorthand),
-    BorderInlineEnd(BorderShorthand),
-    BorderWidth(BoxLengths),
+    Border(Box<BorderShorthand>),
+    BorderTop(Box<BorderShorthand>),
+    BorderRight(Box<BorderShorthand>),
+    BorderBottom(Box<BorderShorthand>),
+    BorderLeft(Box<BorderShorthand>),
+    BorderInlineStart(Box<BorderShorthand>),
+    BorderInlineEnd(Box<BorderShorthand>),
+    BorderWidth(Box<BoxLengths>),
     BorderTopWidth(Length),
     BorderRightWidth(Length),
     BorderBottomWidth(Length),
@@ -300,7 +300,7 @@ pub enum Property {
     BorderRightColor(ColorValue),
     BorderBottomColor(ColorValue),
     BorderLeftColor(ColorValue),
-    BorderRadius(BorderRadiusLengths),
+    BorderRadius(Box<BorderRadiusLengths>),
     BorderTopLeftRadius(Length),
     BorderTopRightRadius(Length),
     BorderBottomRightRadius(Length),
@@ -345,7 +345,7 @@ pub enum Property {
     Right(SizeLength),
     Bottom(SizeLength),
     Left(SizeLength),
-    Inset(MarginBoxLengths),
+    Inset(Box<MarginBoxLengths>),
     ZIndex(ZIndex),
     Float(FloatMode),
     Clear(ClearMode),
@@ -365,7 +365,7 @@ pub enum Property {
     ColumnCount(ColumnCount),
     ColumnWidth(RawColumnWidth),
     Columns(RawColumnsShorthand),
-    ColumnRule(BorderShorthand),
+    ColumnRule(Box<BorderShorthand>),
     ColumnRuleWidth(Length),
     ColumnRuleStyle(BorderStyle),
     ColumnRuleColor(ColorValue),
@@ -377,12 +377,12 @@ pub enum Property {
     WordSpacing(Length),
     BoxDecorationBreak(BoxDecorationBreak),
     TextOverflow(TextOverflow),
-    Outline(BorderShorthand),
+    Outline(Box<BorderShorthand>),
     OutlineWidth(Length),
     OutlineStyle(BorderStyle),
     OutlineColor(ColorValue),
     OutlineOffset(Length),
-    ClipPath(RawClipPath),
+    ClipPath(Box<RawClipPath>),
     // v0.4.0 properties:
     MixBlendMode(MixBlendMode),
     TextShadow(Vec<RawTextShadow>),
@@ -403,10 +403,10 @@ pub enum Property {
     InsetBlock(SizeLength, SizeLength),
     InsetBlockStart(SizeLength),
     InsetBlockEnd(SizeLength),
-    BorderInline(BorderShorthand),
-    BorderBlock(BorderShorthand),
-    BorderBlockStart(BorderShorthand),
-    BorderBlockEnd(BorderShorthand),
+    BorderInline(Box<BorderShorthand>),
+    BorderBlock(Box<BorderShorthand>),
+    BorderBlockStart(Box<BorderShorthand>),
+    BorderBlockEnd(Box<BorderShorthand>),
     BorderInlineWidth(Length),
     BorderBlockWidth(Length),
     BorderInlineStartWidth(Length),
@@ -2093,8 +2093,18 @@ pub(crate) fn parse_property(
     name: &str,
     input: &mut Parser<'_, '_>,
 ) -> Result<Property, crate::CssParseError> {
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
+    let mut stack_buf = [0_u8; 64];
+    let lower: &str = if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+        name
+    } else if name.len() <= stack_buf.len() && name.is_ascii() {
+        for (dst, &src) in stack_buf.iter_mut().zip(name.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&stack_buf[..name.len()]).map_err(|_| crate::CssParseError)?
+    } else {
+        return Err(crate::CssParseError);
+    };
+    match lower {
         "display" => parse_display(input).map(Property::Display),
         "box-sizing" => parse_box_sizing(input).map(Property::BoxSizing),
         "width" | "inline-size" => parse_size_length(input).map(Property::Width),
@@ -2107,7 +2117,9 @@ pub(crate) fn parse_property(
         }
         "aspect-ratio" => parse_aspect_ratio(input).map(Property::AspectRatio),
         "color" => parse_color(input).map(Property::Color),
-        "background" => parse_background_shorthand(input).map(Property::Background),
+        "background" => {
+            parse_background_shorthand(input).map(|v| Property::Background(Box::new(v)))
+        }
         "background-color" => parse_color(input).map(Property::BackgroundColor),
         "background-image" => parse_background_image_list(input).map(Property::BackgroundImage),
         "background-size" => parse_background_size(input).map(Property::BackgroundSize),
@@ -2169,7 +2181,7 @@ pub(crate) fn parse_property(
         "list-style-position" => parse_list_style_position(input).map(Property::ListStylePosition),
         "list-style-image" => parse_list_style_image(input).map(Property::ListStyleImage),
         "vertical-align" => parse_vertical_align(input).map(Property::VerticalAlign),
-        "margin" => parse_margin_box_shorthand(input).map(Property::Margin),
+        "margin" => parse_margin_box_shorthand(input).map(|v| Property::Margin(Box::new(v))),
         "margin-top" => parse_margin_length(input).map(Property::MarginTop),
         "margin-right" => parse_margin_length(input).map(Property::MarginRight),
         "margin-bottom" => parse_margin_length(input).map(Property::MarginBottom),
@@ -2182,7 +2194,7 @@ pub(crate) fn parse_property(
         "margin-inline-end" => parse_margin_length(input).map(Property::MarginInlineEnd),
         "margin-block-start" => parse_margin_length(input).map(Property::MarginBlockStart),
         "margin-block-end" => parse_margin_length(input).map(Property::MarginBlockEnd),
-        "padding" => parse_box_shorthand(input, false).map(Property::Padding),
+        "padding" => parse_box_shorthand(input, false).map(|v| Property::Padding(Box::new(v))),
         "padding-top" => parse_length(input).map(Property::PaddingTop),
         "padding-right" => parse_length(input).map(Property::PaddingRight),
         "padding-bottom" => parse_length(input).map(Property::PaddingBottom),
@@ -2193,17 +2205,29 @@ pub(crate) fn parse_property(
         "padding-inline-end" => parse_length(input).map(Property::PaddingInlineEnd),
         "padding-block-start" => parse_length(input).map(Property::PaddingBlockStart),
         "padding-block-end" => parse_length(input).map(Property::PaddingBlockEnd),
-        "border" => parse_border_shorthand(input).map(Property::Border),
-        "border-top" => parse_border_shorthand(input).map(Property::BorderTop),
-        "border-right" => parse_border_shorthand(input).map(Property::BorderRight),
-        "border-bottom" => parse_border_shorthand(input).map(Property::BorderBottom),
-        "border-left" => parse_border_shorthand(input).map(Property::BorderLeft),
-        "border-inline" => parse_border_shorthand(input).map(Property::BorderInline),
-        "border-block" => parse_border_shorthand(input).map(Property::BorderBlock),
-        "border-inline-start" => parse_border_shorthand(input).map(Property::BorderInlineStart),
-        "border-inline-end" => parse_border_shorthand(input).map(Property::BorderInlineEnd),
-        "border-block-start" => parse_border_shorthand(input).map(Property::BorderBlockStart),
-        "border-block-end" => parse_border_shorthand(input).map(Property::BorderBlockEnd),
+        "border" => parse_border_shorthand(input).map(|v| Property::Border(Box::new(v))),
+        "border-top" => parse_border_shorthand(input).map(|v| Property::BorderTop(Box::new(v))),
+        "border-right" => parse_border_shorthand(input).map(|v| Property::BorderRight(Box::new(v))),
+        "border-bottom" => {
+            parse_border_shorthand(input).map(|v| Property::BorderBottom(Box::new(v)))
+        }
+        "border-left" => parse_border_shorthand(input).map(|v| Property::BorderLeft(Box::new(v))),
+        "border-inline" => {
+            parse_border_shorthand(input).map(|v| Property::BorderInline(Box::new(v)))
+        }
+        "border-block" => parse_border_shorthand(input).map(|v| Property::BorderBlock(Box::new(v))),
+        "border-inline-start" => {
+            parse_border_shorthand(input).map(|v| Property::BorderInlineStart(Box::new(v)))
+        }
+        "border-inline-end" => {
+            parse_border_shorthand(input).map(|v| Property::BorderInlineEnd(Box::new(v)))
+        }
+        "border-block-start" => {
+            parse_border_shorthand(input).map(|v| Property::BorderBlockStart(Box::new(v)))
+        }
+        "border-block-end" => {
+            parse_border_shorthand(input).map(|v| Property::BorderBlockEnd(Box::new(v)))
+        }
         "border-inline-width" => parse_border_width(input).map(Property::BorderInlineWidth),
         "border-block-width" => parse_border_width(input).map(Property::BorderBlockWidth),
         "border-inline-start-width" => {
@@ -2234,7 +2258,9 @@ pub(crate) fn parse_property(
         "border-start-end-radius" => parse_length(input).map(Property::BorderStartEndRadius),
         "border-end-start-radius" => parse_length(input).map(Property::BorderEndStartRadius),
         "border-end-end-radius" => parse_length(input).map(Property::BorderEndEndRadius),
-        "border-width" => parse_box_shorthand(input, false).map(Property::BorderWidth),
+        "border-width" => {
+            parse_box_shorthand(input, false).map(|v| Property::BorderWidth(Box::new(v)))
+        }
         "border-top-width" => parse_border_width(input).map(Property::BorderTopWidth),
         "border-right-width" => parse_border_width(input).map(Property::BorderRightWidth),
         "border-bottom-width" => parse_border_width(input).map(Property::BorderBottomWidth),
@@ -2249,7 +2275,7 @@ pub(crate) fn parse_property(
         "border-right-color" => parse_color(input).map(Property::BorderRightColor),
         "border-bottom-color" => parse_color(input).map(Property::BorderBottomColor),
         "border-left-color" => parse_color(input).map(Property::BorderLeftColor),
-        "border-radius" => parse_border_radius(input).map(Property::BorderRadius),
+        "border-radius" => parse_border_radius(input).map(|v| Property::BorderRadius(Box::new(v))),
         "border-top-left-radius" => parse_length(input).map(Property::BorderTopLeftRadius),
         "border-top-right-radius" => parse_length(input).map(Property::BorderTopRightRadius),
         "border-bottom-right-radius" => parse_length(input).map(Property::BorderBottomRightRadius),
@@ -2298,7 +2324,7 @@ pub(crate) fn parse_property(
         "right" => parse_size_length(input).map(Property::Right),
         "bottom" => parse_size_length(input).map(Property::Bottom),
         "left" => parse_size_length(input).map(Property::Left),
-        "inset" => parse_margin_box_shorthand(input).map(Property::Inset),
+        "inset" => parse_margin_box_shorthand(input).map(|v| Property::Inset(Box::new(v))),
         "inset-inline" => parse_two_size_lengths(input).map(|(s, e)| Property::InsetInline(s, e)),
         "inset-inline-start" => parse_size_length(input).map(Property::InsetInlineStart),
         "inset-inline-end" => parse_size_length(input).map(Property::InsetInlineEnd),
@@ -2329,7 +2355,7 @@ pub(crate) fn parse_property(
         "column-count" => parse_column_count(input).map(Property::ColumnCount),
         "column-width" => parse_column_width(input).map(Property::ColumnWidth),
         "columns" => parse_columns_shorthand(input).map(Property::Columns),
-        "column-rule" => parse_border_shorthand(input).map(Property::ColumnRule),
+        "column-rule" => parse_border_shorthand(input).map(|v| Property::ColumnRule(Box::new(v))),
         "column-rule-width" => parse_border_width(input).map(Property::ColumnRuleWidth),
         "column-rule-style" => parse_border_style(input).map(Property::ColumnRuleStyle),
         "column-rule-color" => parse_color(input).map(Property::ColumnRuleColor),
@@ -2352,12 +2378,12 @@ pub(crate) fn parse_property(
         "text-overflow" => parse_text_overflow(input).map(Property::TextOverflow),
         "text-shadow" => parse_text_shadow(input).map(Property::TextShadow),
         "mix-blend-mode" => parse_mix_blend_mode(input).map(Property::MixBlendMode),
-        "outline" => parse_border_shorthand(input).map(Property::Outline),
+        "outline" => parse_border_shorthand(input).map(|v| Property::Outline(Box::new(v))),
         "outline-width" => parse_border_width(input).map(Property::OutlineWidth),
         "outline-style" => parse_border_style(input).map(Property::OutlineStyle),
         "outline-color" => parse_color(input).map(Property::OutlineColor),
         "outline-offset" => parse_length(input).map(Property::OutlineOffset),
-        "clip-path" => parse_clip_path(input).map(Property::ClipPath),
+        "clip-path" => parse_clip_path(input).map(|v| Property::ClipPath(Box::new(v))),
         "container-type" => parse_container_type(input).map(Property::ContainerType),
         "container-name" => parse_container_name(input).map(Property::ContainerName),
         "container" => parse_container_shorthand(input).map(|(n, t)| Property::Container(n, t)),

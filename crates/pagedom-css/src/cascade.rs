@@ -18,7 +18,7 @@ use crate::parser::{
     Declaration, FontFaceRule, PageRule, Property, Stylesheet, parse_inline_declarations,
     parse_property_from_str, parse_stylesheet,
 };
-use crate::selector::{DomIndex, PseudoElement, Specificity};
+use crate::selector::{BucketKey, DomIndex, PseudoElement, Specificity};
 use crate::values::{
     BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength,
     RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength, parse_box_shorthand,
@@ -83,33 +83,53 @@ pre { white-space: pre; }
 ::footnote-marker { content: counter(footnote) ". "; }
 "#;
 
-/// Tag-bucketed rule table for either normal elements or a specific pseudo-element.
-#[derive(Default)]
+/// Multi-bucket rule table keyed by rightmost selector `#id`, `.class`, `tag`, or universal.
+#[derive(Default, Debug, PartialEq, Eq)]
 struct BucketSet {
-    /// Rules whose selector has an explicit rightmost tag (lowercased ASCII).
+    /// Rules whose rightmost compound selector specifies `#id` (case-sensitive).
+    by_id: HashMap<String, Vec<(usize, usize)>>,
+    /// Rules whose rightmost compound selector specifies `.class` without `#id` (case-sensitive).
+    by_class: HashMap<String, Vec<(usize, usize)>>,
+    /// Rules whose rightmost compound selector specifies an explicit tag without `#id`/`.class` (lowercased ASCII).
     by_tag: HashMap<String, Vec<(usize, usize)>>,
-    /// Rules whose selector has no rightmost tag (universal / class-only / id-only / attr-only).
+    /// Rules whose rightmost compound selector has none of `#id`, `.class`, or tag.
     universal: Vec<(usize, usize)>,
 }
 
 impl BucketSet {
     fn is_empty(&self) -> bool {
-        self.by_tag.is_empty() && self.universal.is_empty()
+        self.by_id.is_empty()
+            && self.by_class.is_empty()
+            && self.by_tag.is_empty()
+            && self.universal.is_empty()
     }
 
-    fn insert(&mut self, tag: Option<&str>, entry: (usize, usize)) {
-        if let Some(t) = tag {
-            self.by_tag
-                .entry(t.to_ascii_lowercase())
-                .or_default()
-                .push(entry);
-        } else {
-            self.universal.push(entry);
+    fn insert(&mut self, key: BucketKey<'_>, entry: (usize, usize)) {
+        match key {
+            BucketKey::Id(id) => {
+                self.by_id.entry(id.to_string()).or_default().push(entry);
+            }
+            BucketKey::Class(cls) => {
+                self.by_class
+                    .entry(cls.to_string())
+                    .or_default()
+                    .push(entry);
+            }
+            BucketKey::Tag(t) => {
+                self.by_tag
+                    .entry(t.to_ascii_lowercase())
+                    .or_default()
+                    .push(entry);
+            }
+            BucketKey::Universal => {
+                self.universal.push(entry);
+            }
         }
     }
 }
 
-/// Pre-indexed stylesheet buckets keyed by rightmost selector tag name and pseudo-element.
+/// Pre-indexed stylesheet buckets keyed by rightmost selector `#id`/`.class`/`tag` and pseudo-element.
+#[derive(Debug, PartialEq, Eq)]
 struct RuleIndex {
     normal: BucketSet,
     before: BucketSet,
@@ -118,6 +138,8 @@ struct RuleIndex {
     footnote_marker: BucketSet,
     first_letter: BucketSet,
     first_line: BucketSet,
+    /// `true` if any rule uses structural pseudo-classes or `+`/`~` sibling combinators.
+    needs_dom_index: bool,
 }
 
 impl RuleIndex {
@@ -129,9 +151,13 @@ impl RuleIndex {
         let mut footnote_marker = BucketSet::default();
         let mut first_letter = BucketSet::default();
         let mut first_line = BucketSet::default();
+        let mut needs_dom_index = false;
 
         for (rule_order, rule) in sheet.rules.iter().enumerate() {
             for (sel_idx, selector) in rule.selectors.iter().enumerate() {
+                if !needs_dom_index && selector.needs_dom_index() {
+                    needs_dom_index = true;
+                }
                 let target = match selector.pseudo_element {
                     None => &mut normal,
                     Some(PseudoElement::Before) => &mut before,
@@ -141,7 +167,7 @@ impl RuleIndex {
                     Some(PseudoElement::FirstLetter) => &mut first_letter,
                     Some(PseudoElement::FirstLine) => &mut first_line,
                 };
-                target.insert(selector.rightmost_tag(), (rule_order, sel_idx));
+                target.insert(selector.bucket_key(), (rule_order, sel_idx));
             }
         }
         Self {
@@ -152,8 +178,18 @@ impl RuleIndex {
             footnote_marker,
             first_letter,
             first_line,
+            needs_dom_index,
         }
     }
+}
+
+/// Cached author stylesheet & prebuilt cascade indices retained only when `@container` rules exist.
+#[derive(Debug, PartialEq)]
+struct ContainerCache {
+    sheet: Stylesheet,
+    author_index: RuleIndex,
+    layer_ranks: HashMap<String, usize>,
+    dom_index: Option<DomIndex>,
 }
 
 /// Builds the CSS Cascade Level 5 total layer order from declared layer paths.
@@ -283,8 +319,8 @@ pub struct StyleTree {
     footnote_marker_styles: HashMap<NodeId, ComputedStyle>,
     first_letter_styles: HashMap<NodeId, ComputedStyle>,
     first_line_styles: HashMap<NodeId, ComputedStyle>,
-    /// Retained author stylesheet ONLY when `@container` rules are present (zero overhead otherwise).
-    container_sheet: Option<Arc<Stylesheet>>,
+    /// Retained author stylesheet & indices ONLY when `@container` rules are present (zero overhead otherwise).
+    container_cache: Option<Arc<ContainerCache>>,
 }
 
 impl StyleTree {
@@ -381,7 +417,7 @@ impl StyleTree {
     /// Returns `true` if the document stylesheet contained any `@container` rules.
     #[must_use]
     pub fn has_container_queries(&self) -> bool {
-        self.container_sheet.is_some()
+        self.container_cache.is_some()
     }
 
     /// Re-resolves the document's styles with measured container content-box `(width, height)`
@@ -392,11 +428,14 @@ impl StyleTree {
         doc: &Document,
         container_sizes: &HashMap<NodeId, (Pt, Pt)>,
     ) -> Self {
-        let Some(sheet) = &self.container_sheet else {
+        let Some(cache) = &self.container_cache else {
             return self.clone();
         };
-        let initial_page =
-            resolve_base_page_geometry(&sheet.page_rules, &self.layer_ranks, self.default_page);
+        let initial_page = resolve_base_page_geometry(
+            &cache.sheet.page_rules,
+            &cache.layer_ranks,
+            self.default_page,
+        );
         let eval_ctx = ContainerEvalContext {
             styles: &self.styles,
             sizes: container_sizes,
@@ -405,8 +444,14 @@ impl StyleTree {
             vw_100: initial_page.content_width(),
             vh_100: initial_page.content_height(),
         };
-        let mut resolved = resolve_styles_inner(doc, sheet, self.default_page, Some(&eval_ctx));
-        resolved.container_sheet = Some(Arc::clone(sheet));
+        let mut resolved = resolve_styles_inner(
+            doc,
+            &cache.sheet,
+            self.default_page,
+            Some(&eval_ctx),
+            Some(cache),
+        );
+        resolved.container_cache = Some(Arc::clone(cache));
         resolved
     }
 
@@ -515,7 +560,83 @@ pub fn resolve_styles(
     author_sheet: &Stylesheet,
     default_page: PageStyle,
 ) -> StyleTree {
-    resolve_styles_inner(doc, author_sheet, default_page, None)
+    resolve_styles_inner(doc, author_sheet, default_page, None, None)
+}
+
+#[derive(Default)]
+struct NodePseudoStyles {
+    before: Option<ComputedStyle>,
+    after: Option<ComputedStyle>,
+    first_letter: Option<ComputedStyle>,
+    first_line: Option<ComputedStyle>,
+    footnote_call: Option<ComputedStyle>,
+    footnote_marker: Option<ComputedStyle>,
+}
+
+impl NodePseudoStyles {
+    fn is_empty(&self) -> bool {
+        self.before.is_none()
+            && self.after.is_none()
+            && self.first_letter.is_none()
+            && self.first_line.is_none()
+            && self.footnote_call.is_none()
+            && self.footnote_marker.is_none()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_pseudo_bucket_style(
+    doc: &Document,
+    node_id: NodeId,
+    el: &pagedom_dom::ElementData,
+    base_style: &ComputedStyle,
+    units: CascadeUnits,
+    parent_vars: Option<Arc<HashMap<String, String>>>,
+    reg_opt: Option<&crate::PropertyRegistry>,
+    registered_defaults: Option<&Arc<HashMap<String, String>>>,
+    ua_sheet: &Stylesheet,
+    ua_bucket: &BucketSet,
+    author_sheet: &Stylesheet,
+    author_bucket: &BucketSet,
+    layer_ranks: &HashMap<String, usize>,
+    dom_index: Option<&DomIndex>,
+    container_ctx: Option<&ContainerEvalContext<'_>>,
+    reset_content: bool,
+) -> Option<ComputedStyle> {
+    let mut decls = Vec::new();
+    collect_sheet(
+        doc, node_id, el, ua_sheet, ua_bucket, None, dom_index, true, None, &mut decls,
+    );
+    collect_sheet(
+        doc,
+        node_id,
+        el,
+        author_sheet,
+        author_bucket,
+        Some(layer_ranks),
+        dom_index,
+        false,
+        container_ctx,
+        &mut decls,
+    );
+    if decls.is_empty() {
+        return None;
+    }
+    decls.sort_by_key(|d| d.key);
+    let mut ps = inherit_from(base_style);
+    ps.display = Display::Inline;
+    if reset_content {
+        ps.content = ContentValue::Normal;
+    }
+    let _ = apply_declarations_with_registry(
+        &mut ps,
+        &decls,
+        units,
+        parent_vars,
+        reg_opt,
+        registered_defaults,
+    );
+    Some(ps)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -524,11 +645,47 @@ fn resolve_styles_inner(
     author_sheet: &Stylesheet,
     default_page: PageStyle,
     container_ctx: Option<&ContainerEvalContext<'_>>,
+    cached: Option<&ContainerCache>,
 ) -> StyleTree {
     let ua = ua_stylesheet();
-    let author_index = RuleIndex::build(author_sheet);
-    let layer_ranks = compute_layer_ranks(&author_sheet.layers);
-    let dom_index = DomIndex::build(doc);
+    let owned_author_index: Option<RuleIndex>;
+    let owned_layer_ranks: Option<HashMap<String, usize>>;
+    let owned_dom_index: Option<DomIndex>;
+
+    let (author_index, layer_ranks, dom_index): (
+        &RuleIndex,
+        &HashMap<String, usize>,
+        Option<&DomIndex>,
+    ) = if let Some(cache) = cached {
+        owned_author_index = None;
+        owned_layer_ranks = None;
+        let needs_dom = ua.index.needs_dom_index || cache.author_index.needs_dom_index;
+        let cached_dom = cache.dom_index.as_ref().filter(|d| d.len() == doc.len());
+        if needs_dom && cached_dom.is_none() {
+            owned_dom_index = Some(DomIndex::build(doc));
+        } else {
+            owned_dom_index = None;
+        }
+        (
+            &cache.author_index,
+            &cache.layer_ranks,
+            owned_dom_index.as_ref().or(cached_dom),
+        )
+    } else {
+        owned_author_index = Some(RuleIndex::build(author_sheet));
+        owned_layer_ranks = Some(compute_layer_ranks(&author_sheet.layers));
+        let idx_ref = owned_author_index.as_ref().unwrap();
+        owned_dom_index = if ua.index.needs_dom_index || idx_ref.needs_dom_index {
+            Some(DomIndex::build(doc))
+        } else {
+            None
+        };
+        (
+            idx_ref,
+            owned_layer_ranks.as_ref().unwrap(),
+            owned_dom_index.as_ref(),
+        )
+    };
 
     let match_node = |idx: usize| -> Option<Vec<OrderedDecl<'_>>> {
         let node_id = NodeId::from_index(idx);
@@ -536,14 +693,13 @@ fn resolve_styles_inner(
             NodeData::Element(el) => Some(collect_matched_declarations(
                 doc,
                 node_id,
-                &el.tag,
-                el.inline_style(),
+                el,
                 &ua.sheet,
                 &ua.index,
                 author_sheet,
-                &author_index,
-                &layer_ranks,
-                &dom_index,
+                author_index,
+                layer_ranks,
+                dom_index,
                 container_ctx,
             )),
             _ => None,
@@ -571,7 +727,7 @@ fn resolve_styles_inner(
     // Pre-compute the base `@page` content area so `vw`/`vh`/`vmin`/`vmax` resolve against
     // the document's active page geometry rather than hardcoded A4 fallback dimensions.
     let initial_page =
-        resolve_base_page_geometry(&author_sheet.page_rules, &layer_ranks, default_page);
+        resolve_base_page_geometry(&author_sheet.page_rules, layer_ranks, default_page);
     let viewport_width = initial_page.content_width();
     let viewport_height = initial_page.content_height();
 
@@ -590,6 +746,8 @@ fn resolve_styles_inner(
         }
         Arc::new(defaults)
     });
+
+    let mut any_footnote = false;
 
     // Pre-order traversal guarantees parents are always resolved before children.
     for node_id in doc.descendants(doc.root()) {
@@ -619,13 +777,21 @@ fn resolve_styles_inner(
                         cascade_units,
                         parent_vars,
                         reg_opt,
+                        root_registered_defaults.as_ref(),
                     )
                 } else if let Some(reg) = reg_opt {
-                    inherit_vars_with_registry(parent_vars, reg, root_registered_defaults.as_ref())
+                    Some(inherit_vars_with_registry(
+                        parent_vars,
+                        reg,
+                        root_registered_defaults.as_ref(),
+                    ))
                 } else {
                     parent_vars
                 };
 
+                if computed.float_mode == FloatMode::Footnote {
+                    any_footnote = true;
+                }
                 if el.tag.eq_ignore_ascii_case("html") {
                     root_font_size = computed.font_size;
                     root_line_height = Pt(computed.font_size.raw() * computed.line_height);
@@ -657,240 +823,129 @@ fn resolve_styles_inner(
     let mut footnote_marker_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
     let mut first_letter_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
     let mut first_line_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
-    let empty_layers: HashMap<String, usize> = HashMap::new();
 
-    for node_id in doc.descendants(doc.root()) {
-        let NodeData::Element(el) = &doc.get(node_id).data else {
-            continue;
-        };
-        let parent_style = &styles[node_id.index()];
-        if parent_style.display == Display::None {
-            continue;
-        }
-        let is_footnote = parent_style.float_mode == FloatMode::Footnote;
-        if !has_before && !has_after && !has_first_letter && !has_first_line && !is_footnote {
-            continue;
-        }
-        let parent_vars = custom_vars[node_id.index()].clone();
-        let parent_units = CascadeUnits {
-            parent_em: parent_style.font_size,
-            parent_lh: Pt(parent_style.font_size.raw() * parent_style.line_height),
-            rem: root_font_size,
-            rlh: root_line_height,
-            vw_100: viewport_width,
-            vh_100: viewport_height,
-        };
+    if has_before || has_after || has_first_letter || has_first_line || any_footnote {
+        let compute_pseudos = |idx: usize| -> Option<(NodeId, NodePseudoStyles)> {
+            let node_id = NodeId::from_index(idx);
+            let NodeData::Element(el) = &doc.get(node_id).data else {
+                return None;
+            };
+            let parent_style = &styles[idx];
+            if parent_style.display == Display::None {
+                return None;
+            }
+            let is_footnote = parent_style.float_mode == FloatMode::Footnote;
+            if !has_before && !has_after && !has_first_letter && !has_first_line && !is_footnote {
+                return None;
+            }
+            let parent_vars = custom_vars[idx].clone();
+            let parent_units = CascadeUnits {
+                parent_em: parent_style.font_size,
+                parent_lh: Pt(parent_style.font_size.raw() * parent_style.line_height),
+                rem: root_font_size,
+                rlh: root_line_height,
+                vw_100: viewport_width,
+                vh_100: viewport_height,
+            };
+            let mut out = NodePseudoStyles::default();
 
-        if has_before {
-            let mut decls = Vec::new();
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                &ua.sheet,
-                &ua.index.before,
-                &empty_layers,
-                &dom_index,
-                true,
-                None,
-                &mut decls,
-            );
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                author_sheet,
-                &author_index.before,
-                &layer_ranks,
-                &dom_index,
-                false,
-                container_ctx,
-                &mut decls,
-            );
-            if !decls.is_empty() {
-                decls.sort_by_key(|d| d.key);
-                let mut ps = inherit_from(parent_style);
-                ps.display = Display::Inline;
-                ps.content = ContentValue::Normal;
-                let _ = apply_declarations_with_registry(
-                    &mut ps,
-                    &decls,
+            if has_before
+                && let Some(ps) = resolve_pseudo_bucket_style(
+                    doc,
+                    node_id,
+                    el,
+                    parent_style,
                     parent_units,
                     parent_vars.clone(),
                     reg_opt,
-                );
-                if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
-                    && ps.display != Display::None
-                {
-                    before_styles.insert(node_id, ps);
-                }
+                    root_registered_defaults.as_ref(),
+                    &ua.sheet,
+                    &ua.index.before,
+                    author_sheet,
+                    &author_index.before,
+                    layer_ranks,
+                    dom_index,
+                    container_ctx,
+                    true,
+                )
+                && !matches!(ps.content, ContentValue::Normal | ContentValue::None)
+                && ps.display != Display::None
+            {
+                out.before = Some(ps);
             }
-        }
 
-        if has_after {
-            let mut decls = Vec::new();
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                &ua.sheet,
-                &ua.index.after,
-                &empty_layers,
-                &dom_index,
-                true,
-                None,
-                &mut decls,
-            );
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                author_sheet,
-                &author_index.after,
-                &layer_ranks,
-                &dom_index,
-                false,
-                container_ctx,
-                &mut decls,
-            );
-            if !decls.is_empty() {
-                decls.sort_by_key(|d| d.key);
-                let mut ps = inherit_from(parent_style);
-                ps.display = Display::Inline;
-                ps.content = ContentValue::Normal;
-                let _ = apply_declarations_with_registry(
-                    &mut ps,
-                    &decls,
+            if has_after
+                && let Some(ps) = resolve_pseudo_bucket_style(
+                    doc,
+                    node_id,
+                    el,
+                    parent_style,
                     parent_units,
                     parent_vars.clone(),
                     reg_opt,
-                );
-                if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
-                    && ps.display != Display::None
-                {
-                    after_styles.insert(node_id, ps);
-                }
+                    root_registered_defaults.as_ref(),
+                    &ua.sheet,
+                    &ua.index.after,
+                    author_sheet,
+                    &author_index.after,
+                    layer_ranks,
+                    dom_index,
+                    container_ctx,
+                    true,
+                )
+                && !matches!(ps.content, ContentValue::Normal | ContentValue::None)
+                && ps.display != Display::None
+            {
+                out.after = Some(ps);
             }
-        }
 
-        if has_first_letter {
-            let mut decls = Vec::new();
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                &ua.sheet,
-                &ua.index.first_letter,
-                &empty_layers,
-                &dom_index,
-                true,
-                None,
-                &mut decls,
-            );
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                author_sheet,
-                &author_index.first_letter,
-                &layer_ranks,
-                &dom_index,
-                false,
-                container_ctx,
-                &mut decls,
-            );
-            if !decls.is_empty() {
-                decls.sort_by_key(|d| d.key);
-                let mut ps = inherit_from(parent_style);
-                ps.display = Display::Inline;
-                let _ = apply_declarations_with_registry(
-                    &mut ps,
-                    &decls,
+            if has_first_letter {
+                out.first_letter = resolve_pseudo_bucket_style(
+                    doc,
+                    node_id,
+                    el,
+                    parent_style,
                     parent_units,
                     parent_vars.clone(),
                     reg_opt,
+                    root_registered_defaults.as_ref(),
+                    &ua.sheet,
+                    &ua.index.first_letter,
+                    author_sheet,
+                    &author_index.first_letter,
+                    layer_ranks,
+                    dom_index,
+                    container_ctx,
+                    false,
                 );
-                first_letter_styles.insert(node_id, ps);
             }
-        }
 
-        if has_first_line {
-            let mut decls = Vec::new();
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                &ua.sheet,
-                &ua.index.first_line,
-                &empty_layers,
-                &dom_index,
-                true,
-                None,
-                &mut decls,
-            );
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                author_sheet,
-                &author_index.first_line,
-                &layer_ranks,
-                &dom_index,
-                false,
-                container_ctx,
-                &mut decls,
-            );
-            if !decls.is_empty() {
-                decls.sort_by_key(|d| d.key);
-                let mut ps = inherit_from(parent_style);
-                ps.display = Display::Inline;
-                let _ = apply_declarations_with_registry(
-                    &mut ps,
-                    &decls,
+            if has_first_line {
+                out.first_line = resolve_pseudo_bucket_style(
+                    doc,
+                    node_id,
+                    el,
+                    parent_style,
                     parent_units,
                     parent_vars.clone(),
                     reg_opt,
+                    root_registered_defaults.as_ref(),
+                    &ua.sheet,
+                    &ua.index.first_line,
+                    author_sheet,
+                    &author_index.first_line,
+                    layer_ranks,
+                    dom_index,
+                    container_ctx,
+                    false,
                 );
-                first_line_styles.insert(node_id, ps);
             }
-        }
 
-        if is_footnote {
-            // `::footnote-call` inherits from the footnote's parent (the call site in the body text).
-            let call_base_style = doc
-                .get(node_id)
-                .parent
-                .map_or(parent_style, |p| &styles[p.index()]);
-            let mut call_decls = Vec::new();
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                &ua.sheet,
-                &ua.index.footnote_call,
-                &empty_layers,
-                &dom_index,
-                true,
-                None,
-                &mut call_decls,
-            );
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                author_sheet,
-                &author_index.footnote_call,
-                &layer_ranks,
-                &dom_index,
-                false,
-                container_ctx,
-                &mut call_decls,
-            );
-            if !call_decls.is_empty() {
-                call_decls.sort_by_key(|d| d.key);
-                let mut ps = inherit_from(call_base_style);
-                ps.display = Display::Inline;
-                ps.content = ContentValue::Normal;
+            if is_footnote {
+                let call_base_style = doc
+                    .get(node_id)
+                    .parent
+                    .map_or(parent_style, |p| &styles[p.index()]);
                 let call_units = CascadeUnits {
                     parent_em: call_base_style.font_size,
                     parent_lh: Pt(call_base_style.font_size.raw() * call_base_style.line_height),
@@ -899,58 +954,92 @@ fn resolve_styles_inner(
                     vw_100: viewport_width,
                     vh_100: viewport_height,
                 };
-                let _ = apply_declarations_with_registry(
-                    &mut ps,
-                    &call_decls,
+                if let Some(ps) = resolve_pseudo_bucket_style(
+                    doc,
+                    node_id,
+                    el,
+                    call_base_style,
                     call_units,
                     parent_vars.clone(),
                     reg_opt,
-                );
-                if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
-                    footnote_call_styles.insert(node_id, ps);
+                    root_registered_defaults.as_ref(),
+                    &ua.sheet,
+                    &ua.index.footnote_call,
+                    author_sheet,
+                    &author_index.footnote_call,
+                    layer_ranks,
+                    dom_index,
+                    container_ctx,
+                    true,
+                ) && !matches!(ps.content, ContentValue::None)
+                    && ps.display != Display::None
+                {
+                    out.footnote_call = Some(ps);
                 }
-            }
 
-            let mut marker_decls = Vec::new();
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                &ua.sheet,
-                &ua.index.footnote_marker,
-                &empty_layers,
-                &dom_index,
-                true,
-                None,
-                &mut marker_decls,
-            );
-            collect_sheet(
-                doc,
-                node_id,
-                &el.tag,
-                author_sheet,
-                &author_index.footnote_marker,
-                &layer_ranks,
-                &dom_index,
-                false,
-                container_ctx,
-                &mut marker_decls,
-            );
-            if !marker_decls.is_empty() {
-                marker_decls.sort_by_key(|d| d.key);
-                let mut ps = inherit_from(parent_style);
-                ps.display = Display::Inline;
-                ps.content = ContentValue::Normal;
-                let _ = apply_declarations_with_registry(
-                    &mut ps,
-                    &marker_decls,
+                if let Some(ps) = resolve_pseudo_bucket_style(
+                    doc,
+                    node_id,
+                    el,
+                    parent_style,
                     parent_units,
                     parent_vars,
                     reg_opt,
-                );
-                if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
-                    footnote_marker_styles.insert(node_id, ps);
+                    root_registered_defaults.as_ref(),
+                    &ua.sheet,
+                    &ua.index.footnote_marker,
+                    author_sheet,
+                    &author_index.footnote_marker,
+                    layer_ranks,
+                    dom_index,
+                    container_ctx,
+                    true,
+                ) && !matches!(ps.content, ContentValue::None)
+                    && ps.display != Display::None
+                {
+                    out.footnote_marker = Some(ps);
                 }
+            }
+
+            if out.is_empty() {
+                None
+            } else {
+                Some((node_id, out))
+            }
+        };
+
+        #[cfg(feature = "parallel")]
+        let pseudo_results: Vec<(NodeId, NodePseudoStyles)> =
+            if doc.len() >= PARALLEL_CASCADE_THRESHOLD {
+                (0..doc.len())
+                    .into_par_iter()
+                    .filter_map(compute_pseudos)
+                    .collect()
+            } else {
+                (0..doc.len()).filter_map(compute_pseudos).collect()
+            };
+        #[cfg(not(feature = "parallel"))]
+        let pseudo_results: Vec<(NodeId, NodePseudoStyles)> =
+            (0..doc.len()).filter_map(compute_pseudos).collect();
+
+        for (node_id, ps) in pseudo_results {
+            if let Some(s) = ps.before {
+                before_styles.insert(node_id, s);
+            }
+            if let Some(s) = ps.after {
+                after_styles.insert(node_id, s);
+            }
+            if let Some(s) = ps.first_letter {
+                first_letter_styles.insert(node_id, s);
+            }
+            if let Some(s) = ps.first_line {
+                first_line_styles.insert(node_id, s);
+            }
+            if let Some(s) = ps.footnote_call {
+                footnote_call_styles.insert(node_id, s);
+            }
+            if let Some(s) = ps.footnote_marker {
+                footnote_marker_styles.insert(node_id, s);
             }
         }
     }
@@ -966,7 +1055,7 @@ fn resolve_styles_inner(
 
     let (page, first_page) = resolve_page_styles(
         &author_sheet.page_rules,
-        &layer_ranks,
+        layer_ranks,
         default_page,
         page_custom_vars.as_ref(),
         reg_opt,
@@ -974,13 +1063,26 @@ fn resolve_styles_inner(
         root_line_height,
     );
 
-    let container_sheet = if container_ctx.is_none()
+    let layer_ranks_owned = if let Some(owned) = owned_layer_ranks {
+        owned
+    } else if let Some(cache) = cached {
+        cache.layer_ranks.clone()
+    } else {
+        HashMap::new()
+    };
+    let container_cache = if cached.is_none()
+        && container_ctx.is_none()
         && author_sheet
             .rules
             .iter()
             .any(|r| !r.container_conditions.is_empty())
     {
-        Some(Arc::new(author_sheet.clone()))
+        Some(Arc::new(ContainerCache {
+            sheet: author_sheet.clone(),
+            author_index: owned_author_index.unwrap_or_else(|| RuleIndex::build(author_sheet)),
+            layer_ranks: layer_ranks_owned.clone(),
+            dom_index: owned_dom_index,
+        }))
     } else {
         None
     };
@@ -990,7 +1092,7 @@ fn resolve_styles_inner(
         first_page,
         default_page,
         page_rules: author_sheet.page_rules.clone(),
-        layer_ranks,
+        layer_ranks: layer_ranks_owned,
         font_faces: author_sheet.font_faces.clone(),
         counter_styles: crate::CounterStyleRegistry::from_rules(
             &author_sheet.counter_styles,
@@ -1009,7 +1111,7 @@ fn resolve_styles_inner(
         footnote_marker_styles,
         first_letter_styles,
         first_line_styles,
-        container_sheet,
+        container_cache,
     }
 }
 
@@ -1205,6 +1307,7 @@ fn resolve_page_for(
         initial_page_units,
         base_vars.cloned(),
         registry,
+        None,
     );
     // Apply literal descriptors and deferred `var()` descriptors per rule in sorted
     // `(layer_rank, specificity, rule_order)` order so an earlier `var()` never
@@ -1297,6 +1400,7 @@ fn resolve_page_for(
             fn_units,
             page_vars.clone(),
             registry,
+            None,
         );
         if !has_border_override {
             footnote_area.borders.top = default_border;
@@ -1355,6 +1459,7 @@ fn resolve_page_for(
             mb_units,
             page_vars.clone(),
             registry,
+            None,
         );
 
         // Per CSS Paged Media §4.2, a margin box is generated iff `content` is neither `normal` nor `none`.
@@ -1635,7 +1740,7 @@ struct MatchedDeclaration<'a> {
 
 enum OwnedOrRef<'a> {
     Ref(&'a Property),
-    Owned(Property),
+    Owned(Box<Property>),
 }
 
 impl OwnedOrRef<'_> {
@@ -1656,26 +1761,24 @@ struct OrderedDecl<'a> {
 fn collect_matched_declarations<'a>(
     doc: &Document,
     node_id: NodeId,
-    tag: &str,
-    inline_style: Option<&str>,
+    el: &pagedom_dom::ElementData,
     ua_sheet: &'a Stylesheet,
     ua_index: &RuleIndex,
     author_sheet: &'a Stylesheet,
     author_index: &RuleIndex,
     layer_ranks: &HashMap<String, usize>,
-    dom_index: &DomIndex,
+    dom_index: Option<&DomIndex>,
     container_ctx: Option<&ContainerEvalContext<'_>>,
 ) -> Vec<OrderedDecl<'a>> {
     let mut matched: Vec<OrderedDecl<'a>> = Vec::new();
-    let empty_layers: HashMap<String, usize> = HashMap::new();
 
     collect_sheet(
         doc,
         node_id,
-        tag,
+        el,
         ua_sheet,
         &ua_index.normal,
-        &empty_layers,
+        None,
         dom_index,
         true,
         None,
@@ -1684,17 +1787,17 @@ fn collect_matched_declarations<'a>(
     collect_sheet(
         doc,
         node_id,
-        tag,
+        el,
         author_sheet,
         &author_index.normal,
-        layer_ranks,
+        Some(layer_ranks),
         dom_index,
         false,
         container_ctx,
         &mut matched,
     );
 
-    if let Some(inline_css) = inline_style {
+    if let Some(inline_css) = el.inline_style() {
         let inline_decls: Vec<Declaration> = parse_inline_declarations(inline_css);
         for (decl_order, decl) in inline_decls.into_iter().enumerate() {
             let origin = if decl.important {
@@ -1710,7 +1813,7 @@ fn collect_matched_declarations<'a>(
                     rule_order: usize::MAX,
                     decl_order,
                 },
-                property: OwnedOrRef::Owned(decl.property),
+                property: OwnedOrRef::Owned(Box::new(decl.property)),
             });
         }
     }
@@ -1723,21 +1826,15 @@ fn collect_matched_declarations<'a>(
 fn collect_sheet<'a>(
     doc: &Document,
     node_id: NodeId,
-    tag: &str,
+    el: &pagedom_dom::ElementData,
     sheet: &'a Stylesheet,
     index: &BucketSet,
-    layer_ranks: &HashMap<String, usize>,
-    dom_index: &DomIndex,
+    layer_ranks: Option<&HashMap<String, usize>>,
+    dom_index: Option<&DomIndex>,
     is_ua: bool,
     container_ctx: Option<&ContainerEvalContext<'_>>,
     out: &mut Vec<OrderedDecl<'a>>,
 ) {
-    let tag_candidates = if tag.bytes().all(|b| !b.is_ascii_uppercase()) {
-        index.by_tag.get(tag)
-    } else {
-        index.by_tag.get(&tag.to_ascii_lowercase())
-    };
-
     let mut matched_rules: Vec<(usize, Specificity)> = Vec::new();
 
     let mut test_bucket = |bucket: &[(usize, usize)]| {
@@ -1752,30 +1849,57 @@ fn collect_sheet<'a>(
                 }
             }
             let selector = &rule.selectors[sel_idx];
-            if selector.matches_indexed(doc, node_id, dom_index) {
-                if let Some(existing) = matched_rules.iter_mut().find(|(ro, _)| *ro == rule_order) {
-                    if selector.specificity > existing.1 {
-                        existing.1 = selector.specificity;
-                    }
-                } else {
-                    matched_rules.push((rule_order, selector.specificity));
-                }
+            if selector.matches_opt_index(doc, node_id, dom_index) {
+                matched_rules.push((rule_order, selector.specificity));
             }
         }
     };
 
-    test_bucket(&index.universal);
-    if let Some(bucket) = tag_candidates {
+    if !index.universal.is_empty() {
+        test_bucket(&index.universal);
+    }
+    if !index.by_tag.is_empty() {
+        let tag_candidates = if el.tag.bytes().all(|b| !b.is_ascii_uppercase()) {
+            index.by_tag.get(el.tag.as_str())
+        } else {
+            index.by_tag.get(&el.tag.to_ascii_lowercase())
+        };
+        if let Some(bucket) = tag_candidates {
+            test_bucket(bucket);
+        }
+    }
+    if !index.by_id.is_empty()
+        && let Some(id) = el.id()
+        && let Some(bucket) = index.by_id.get(id)
+    {
         test_bucket(bucket);
     }
+    if !index.by_class.is_empty() {
+        for cls in el.classes() {
+            if let Some(bucket) = index.by_class.get(cls) {
+                test_bucket(bucket);
+            }
+        }
+    }
 
+    if matched_rules.len() > 1 {
+        // Group equal `rule_order`s with highest specificity first so we emit each rule once.
+        matched_rules.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    }
+
+    let mut prev_rule_order: Option<usize> = None;
     for (rule_order, specificity) in matched_rules {
+        if prev_rule_order == Some(rule_order) {
+            continue;
+        }
+        prev_rule_order = Some(rule_order);
         let rule = &sheet.rules[rule_order];
-        let layer_rank = rule
-            .layer
-            .as_deref()
-            .and_then(|name| layer_ranks.get(name))
-            .copied();
+        let layer_rank = layer_ranks.and_then(|ranks| {
+            rule.layer
+                .as_deref()
+                .and_then(|name| ranks.get(name))
+                .copied()
+        });
         for (decl_order, decl) in rule.declarations.iter().enumerate() {
             let (origin, layer_priority) = if is_ua {
                 let o = if decl.important {
@@ -1966,10 +2090,22 @@ fn inherit_vars_with_registry(
     parent_vars: Option<Arc<HashMap<String, String>>>,
     registry: &crate::PropertyRegistry,
     defaults: Option<&Arc<HashMap<String, String>>>,
-) -> Option<Arc<HashMap<String, String>>> {
+) -> Arc<HashMap<String, String>> {
     let Some(parent) = parent_vars else {
-        return defaults.cloned();
+        if let Some(d) = defaults {
+            return Arc::clone(d);
+        }
+        let mut map = HashMap::new();
+        for (name, reg) in registry.iter() {
+            if let Some(ref init) = reg.initial_value {
+                map.insert(name.clone(), init.clone());
+            }
+        }
+        return Arc::new(map);
     };
+    if defaults.is_some_and(|d| Arc::ptr_eq(&parent, d)) {
+        return parent;
+    }
     let mut needs_change = false;
     for (name, reg) in registry.iter() {
         if !reg.inherits && parent.get(name).map(String::as_str) != reg.initial_value.as_deref() {
@@ -1982,7 +2118,7 @@ fn inherit_vars_with_registry(
         }
     }
     if !needs_change {
-        return Some(parent);
+        return parent;
     }
     let mut map = (*parent).clone();
     for (name, reg) in registry.iter() {
@@ -1998,7 +2134,7 @@ fn inherit_vars_with_registry(
             map.insert(name.clone(), init.clone());
         }
     }
-    Some(Arc::new(map))
+    Arc::new(map)
 }
 
 /// Resolves a registered custom property on an element via memoized DFS with cycle detection,
@@ -2113,36 +2249,45 @@ fn apply_declarations_with_registry(
     units: CascadeUnits,
     parent_vars: Option<Arc<HashMap<String, String>>>,
     registry: Option<&crate::PropertyRegistry>,
+    registered_defaults: Option<&Arc<HashMap<String, String>>>,
 ) -> Option<Arc<HashMap<String, String>>> {
     // Pass 0 (fast-path skipped when no custom properties, `var()`, or `@property` exist):
-    // apply custom property definitions (`--*`) and expand `DeferredVar` declarations.
+    // scan for custom properties, `DeferredVar`, and Pass 1a/1b presence flags.
     let mut has_custom = false;
     let mut has_deferred = false;
+    let mut has_font_scheme_dir = false;
+    let mut has_color = false;
+    let mut has_line_height = false;
     for entry in decls {
         match entry.property.as_ref() {
             Property::Custom { .. } => has_custom = true,
             Property::DeferredVar { .. } => has_deferred = true,
+            Property::FontSize(_) | Property::ColorScheme(_) | Property::Direction(_) => {
+                has_font_scheme_dir = true;
+            }
+            Property::Color(_) => has_color = true,
+            Property::LineHeight(_) => has_line_height = true,
             _ => {}
         }
     }
 
     let node_vars: Option<Arc<HashMap<String, String>>> = if let Some(reg) = registry {
-        let mut map = parent_vars.as_deref().cloned().unwrap_or_default();
-        // Reset non-inheriting registered properties and seed missing initial values.
-        for (name, prop) in reg.iter() {
-            if !prop.inherits {
-                if let Some(ref init) = prop.initial_value {
-                    map.insert(name.clone(), init.clone());
-                } else {
-                    map.remove(name);
-                }
-            } else if !map.contains_key(name)
-                && let Some(ref init) = prop.initial_value
-            {
-                map.insert(name.clone(), init.clone());
-            }
-        }
         if has_custom {
+            let mut map = parent_vars.as_deref().cloned().unwrap_or_default();
+            // Reset non-inheriting registered properties and seed missing initial values.
+            for (name, prop) in reg.iter() {
+                if !prop.inherits {
+                    if let Some(ref init) = prop.initial_value {
+                        map.insert(name.clone(), init.clone());
+                    } else {
+                        map.remove(name);
+                    }
+                } else if !map.contains_key(name)
+                    && let Some(ref init) = prop.initial_value
+                {
+                    map.insert(name.clone(), init.clone());
+                }
+            }
             // Seed unregistered authored custom properties first so registered properties
             // can reference them via `var(...)`.
             for entry in decls {
@@ -2178,8 +2323,14 @@ fn apply_declarations_with_registry(
                     &mut visiting,
                 );
             }
+            Some(Arc::new(map))
+        } else {
+            Some(inherit_vars_with_registry(
+                parent_vars,
+                reg,
+                registered_defaults,
+            ))
         }
-        Some(Arc::new(map))
     } else if has_custom {
         let mut map = parent_vars.map_or_else(HashMap::new, |p| (*p).clone());
         for entry in decls {
@@ -2192,9 +2343,11 @@ fn apply_declarations_with_registry(
         parent_vars
     };
 
-    let empty_vars = HashMap::new();
     let expanded_buf: Vec<OwnedOrRef<'_>> = if has_deferred {
-        let vars_ref = node_vars.as_deref().unwrap_or(&empty_vars);
+        static EMPTY_VARS: OnceLock<HashMap<String, String>> = OnceLock::new();
+        let vars_ref = node_vars
+            .as_deref()
+            .unwrap_or_else(|| EMPTY_VARS.get_or_init(HashMap::new));
         let mut resolved = Vec::with_capacity(decls.len());
         for entry in decls {
             match entry.property.as_ref() {
@@ -2203,7 +2356,15 @@ fn apply_declarations_with_registry(
                     if let Some(substituted) = substitute_vars(raw_value, vars_ref)
                         && let Some(parsed) = parse_property_from_str(name, &substituted)
                     {
-                        resolved.push(OwnedOrRef::Owned(parsed));
+                        match &parsed {
+                            Property::FontSize(_)
+                            | Property::ColorScheme(_)
+                            | Property::Direction(_) => has_font_scheme_dir = true,
+                            Property::Color(_) => has_color = true,
+                            Property::LineHeight(_) => has_line_height = true,
+                            _ => {}
+                        }
+                        resolved.push(OwnedOrRef::Owned(Box::new(parsed)));
                     }
                 }
                 other => resolved.push(OwnedOrRef::Ref(other)),
@@ -2226,76 +2387,82 @@ fn apply_declarations_with_registry(
         }
     };
 
-    // Pass 1a: resolve `font-size`, `color`, and `direction` first so `em`, `currentColor`,
-    // and logical inline properties (`margin-inline-start`, `padding-inline-start`, etc.)
-    // resolve accurately.
-    let font_size_ctx = UnitContext {
-        em: units.parent_em,
-        rem: units.rem,
-        lh: units.parent_lh,
-        rlh: units.rlh,
-        vw_100: units.vw_100,
-        vh_100: units.vh_100,
-    };
-    let inherited_color = computed.color;
-    let inherited_cmyk = computed.cmyk_color;
-    iter_props(&mut |prop| match prop {
-        Property::FontSize(val) => {
-            computed.font_size = match val {
-                FontSizeValue::Length(len) => {
-                    len.resolve_with_context(font_size_ctx, units.parent_em)
-                }
-                FontSizeValue::Smaller => Pt(units.parent_em.raw() / 1.2),
-                FontSizeValue::Larger => Pt(units.parent_em.raw() * 1.2),
-            };
-            computed.svg_direct_props |= crate::SVG_PROP_FONT_SIZE;
-        }
-        Property::ColorScheme(cs) => {
-            computed.color_scheme = *cs;
-        }
-        Property::Direction(d) => {
-            computed.direction = *d;
-            computed.dir_auto = false;
-        }
-        _ => {}
-    });
+    // Pass 1a: resolve `font-size`, `color-scheme`, `direction`, and `color` first so `em`,
+    // `currentColor`, and logical inline properties resolve accurately.
+    if has_font_scheme_dir {
+        let font_size_ctx = UnitContext {
+            em: units.parent_em,
+            rem: units.rem,
+            lh: units.parent_lh,
+            rlh: units.rlh,
+            vw_100: units.vw_100,
+            vh_100: units.vh_100,
+        };
+        iter_props(&mut |prop| match prop {
+            Property::FontSize(val) => {
+                computed.font_size = match val {
+                    FontSizeValue::Length(len) => {
+                        len.resolve_with_context(font_size_ctx, units.parent_em)
+                    }
+                    FontSizeValue::Smaller => Pt(units.parent_em.raw() / 1.2),
+                    FontSizeValue::Larger => Pt(units.parent_em.raw() * 1.2),
+                };
+                computed.svg_direct_props |= crate::SVG_PROP_FONT_SIZE;
+            }
+            Property::ColorScheme(cs) => {
+                computed.color_scheme = *cs;
+            }
+            Property::Direction(d) => {
+                computed.direction = *d;
+                computed.dir_auto = false;
+            }
+            _ => {}
+        });
+    }
     let color_scheme = computed.color_scheme;
-    iter_props(&mut |prop| {
-        if let Property::Color(cv) = prop {
-            let (srgb, cmyk) =
-                cv.resolve_with_scheme(inherited_color, inherited_cmyk, color_scheme);
-            computed.color = srgb;
-            computed.cmyk_color = cmyk;
-            computed.svg_direct_props |= crate::SVG_PROP_COLOR;
-        }
-    });
+    if has_color {
+        let inherited_color = computed.color;
+        let inherited_cmyk = computed.cmyk_color;
+        iter_props(&mut |prop| {
+            if let Property::Color(cv) = prop {
+                let (srgb, cmyk) =
+                    cv.resolve_with_scheme(inherited_color, inherited_cmyk, color_scheme);
+                computed.color = srgb;
+                computed.cmyk_color = cmyk;
+                computed.svg_direct_props |= crate::SVG_PROP_COLOR;
+            }
+        });
+    }
 
     // Pass 1b: resolve `line-height` against the element's resolved `font-size` and parent's `lh`
     // so `lh` on all other properties reflects the element's own computed `line-height`.
-    let line_height_ctx = UnitContext {
-        em: computed.font_size,
-        rem: units.rem,
-        lh: units.parent_lh,
-        rlh: units.rlh,
-        vw_100: units.vw_100,
-        vh_100: units.vh_100,
-    };
-    iter_props(&mut |prop| {
-        if let Property::LineHeight(lh) = prop {
-            computed.line_height = match lh {
-                LineHeightValue::Normal => 1.2,
-                LineHeightValue::Number(n) => *n,
-                LineHeightValue::Length(len) => {
-                    let resolved = len.resolve_with_context(line_height_ctx, computed.font_size);
-                    if computed.font_size.raw() > 0.0 {
-                        resolved.raw() / computed.font_size.raw()
-                    } else {
-                        1.2
+    if has_line_height {
+        let line_height_ctx = UnitContext {
+            em: computed.font_size,
+            rem: units.rem,
+            lh: units.parent_lh,
+            rlh: units.rlh,
+            vw_100: units.vw_100,
+            vh_100: units.vh_100,
+        };
+        iter_props(&mut |prop| {
+            if let Property::LineHeight(lh) = prop {
+                computed.line_height = match lh {
+                    LineHeightValue::Normal => 1.2,
+                    LineHeightValue::Number(n) => *n,
+                    LineHeightValue::Length(len) => {
+                        let resolved =
+                            len.resolve_with_context(line_height_ctx, computed.font_size);
+                        if computed.font_size.raw() > 0.0 {
+                            resolved.raw() / computed.font_size.raw()
+                        } else {
+                            1.2
+                        }
                     }
-                }
-            };
-        }
-    });
+                };
+            }
+        });
+    }
 
     let ctx = UnitContext {
         em: computed.font_size,
@@ -4534,5 +4701,142 @@ mod tests {
             tree.resolve_page(1, Some("same"), false).bleed,
             PageBleed::Length(Pt::from_mm(4.0))
         );
+    }
+
+    #[test]
+    fn owned_or_ref_and_property_sizes_stay_compact() {
+        assert!(
+            std::mem::size_of::<OwnedOrRef<'_>>() <= 24,
+            "OwnedOrRef grew to {} bytes",
+            std::mem::size_of::<OwnedOrRef<'_>>()
+        );
+        assert!(
+            std::mem::size_of::<Property>() <= 80,
+            "Property grew to {} bytes",
+            std::mem::size_of::<Property>()
+        );
+    }
+
+    #[test]
+    fn bucket_index_routes_id_class_tag_and_deduplicates_multi_selector_rules() {
+        let css = r"
+            #hero { color: #112233; }
+            .card.primary { padding: 10pt; }
+            div, .card, #hero { margin-top: 8pt; }
+            .dup { margin-bottom: 6pt; }
+            p { font-size: 14pt; }
+            * { box-sizing: border-box; }
+        ";
+        let sheet = crate::parser::parse_stylesheet(css);
+        let index = RuleIndex::build(&sheet);
+        assert!(!index.needs_dom_index);
+        assert!(index.normal.by_id.contains_key("hero"));
+        assert!(index.normal.by_class.contains_key("card"));
+        assert!(index.normal.by_class.contains_key("dup"));
+        assert!(index.normal.by_tag.contains_key("div"));
+        assert!(index.normal.by_tag.contains_key("p"));
+        assert_eq!(index.normal.universal.len(), 1);
+
+        let html = r#"
+            <body>
+              <div id="hero" class="card primary dup dup"><p>Hi</p></div>
+            </body>
+        "#;
+        let doc = Document::parse_html(html).unwrap();
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+        let hero_id = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some("hero")))
+            .unwrap();
+        let p_id = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "p"))
+            .unwrap();
+
+        let hero = tree.get(hero_id);
+        assert_eq!(hero.color, Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(hero.padding.top, Pt(10.0));
+        assert_eq!(hero.margin.top, Pt(8.0));
+        assert_eq!(hero.margin.bottom, Pt(6.0));
+        assert_eq!(hero.box_sizing, crate::BoxSizing::BorderBox);
+        assert_eq!(tree.get(p_id).font_size, Pt(14.0));
+    }
+
+    #[test]
+    fn property_registry_fast_path_shares_arc_and_resets_non_inheriting() {
+        let html = r#"
+            <style>
+              @property --accent { syntax: '<color>'; inherits: true; initial-value: #112233; }
+              @property --local { syntax: '<length>'; inherits: false; initial-value: 4pt; }
+              .override { --accent: #445566; --local: 12pt; }
+              .use-vars { color: var(--accent); padding-top: var(--local); }
+            </style>
+            <body>
+              <div id="a" class="use-vars">
+                <div id="b" class="use-vars">
+                  <div id="c" class="override use-vars">
+                    <div id="d" class="use-vars">
+                      <div id="e" class="use-vars"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </body>
+        "#;
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+        let by_id = |id: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        };
+        let (node_a, node_b, node_c, node_d, node_e) =
+            (by_id("a"), by_id("b"), by_id("c"), by_id("d"), by_id("e"));
+
+        // `a` and `b` have no custom declarations and share the exact same Arc defaults map.
+        assert!(Arc::ptr_eq(
+            tree.custom_vars[node_a.index()].as_ref().unwrap(),
+            tree.custom_vars[node_b.index()].as_ref().unwrap()
+        ));
+        assert_eq!(tree.get(node_a).color, Color::rgb(0x11, 0x22, 0x33));
+        assert_eq!(tree.get(node_a).padding.top, Pt(4.0));
+
+        // `c` overrides both `--accent` (inherited) and `--local` (non-inherited).
+        assert_eq!(tree.get(node_c).color, Color::rgb(0x44, 0x55, 0x66));
+        assert_eq!(tree.get(node_c).padding.top, Pt(12.0));
+
+        // `d` inherits `--accent` (#445566) and resets `--local` back to 4pt.
+        assert_eq!(tree.get(node_d).color, Color::rgb(0x44, 0x55, 0x66));
+        assert_eq!(tree.get(node_d).padding.top, Pt(4.0));
+
+        // `e` shares `d`'s Arc directly (zero HashMap clone once non-inheriting holds initial).
+        assert!(Arc::ptr_eq(
+            tree.custom_vars[node_d.index()].as_ref().unwrap(),
+            tree.custom_vars[node_e.index()].as_ref().unwrap()
+        ));
+        assert_eq!(tree.get(node_e).color, Color::rgb(0x44, 0x55, 0x66));
+        assert_eq!(tree.get(node_e).padding.top, Pt(4.0));
+    }
+
+    #[test]
+    fn needs_dom_index_detects_structural_pseudos_and_sibling_combinators() {
+        let plain = crate::parser::parse_stylesheet("div > .a p:root:empty { color: red; }");
+        assert!(!RuleIndex::build(&plain).needs_dom_index);
+
+        let nth = crate::parser::parse_stylesheet("li:nth-child(2n) { color: red; }");
+        assert!(RuleIndex::build(&nth).needs_dom_index);
+
+        let sib = crate::parser::parse_stylesheet("h2 + p { margin-top: 0; }");
+        assert!(RuleIndex::build(&sib).needs_dom_index);
+
+        let nested = crate::parser::parse_stylesheet("div:is(.a, li:last-child) { color: blue; }");
+        assert!(RuleIndex::build(&nested).needs_dom_index);
+
+        let has_sib = crate::parser::parse_stylesheet("h2:has(~ .note) { color: green; }");
+        assert!(RuleIndex::build(&has_sib).needs_dom_index);
     }
 }

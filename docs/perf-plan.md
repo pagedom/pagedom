@@ -20,7 +20,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 ## Progress Tracker
 
 - [x] **Step P0:** Capture baseline numbers & add targeted performance stress fixtures
-- [ ] **Step P1:** CSS cascade indexing (`by_id`/`by_class`), `@property` fast path & `OwnedOrRef` boxing
+- [x] **Step P1:** CSS cascade indexing (`by_id`/`by_class`), `@property` fast path & `OwnedOrRef` boxing
 - [ ] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → ~250B) & `Arc<ComputedStyle>` sharing into layout
 - [ ] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
 - [ ] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
@@ -90,15 +90,15 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 
 - **Files:** `crates/pagedom-css/src/cascade.rs`, `parser.rs`, `selector.rs`, `vars.rs`, `counter_style.rs`
 - **Tasks:**
-  - [ ] **Add `by_id` and `by_class` buckets to `BucketSet`** (`cascade.rs:88-110`, `selector.rs:573-576`):
+  - [x] **Add `by_id` and `by_class` buckets to `BucketSet`** (`cascade.rs:88-110`, `selector.rs:573-576`):
     - Index each selector under its rightmost compound selector's `#id` first, else first `.class`, else `tag`, else `universal`.
     - On lookup in `collect_sheet`, probe `by_id` (for `el.id()`), `by_class` (for each token in `el.classes()`), `by_tag`, and `universal`, deduplicating rule matches without linear `.iter_mut().find()` scans (`cascade.rs:1756`).
-  - [ ] **Fix dead `@property` fast path** (`cascade.rs:623-627`, `L2129-2144`):
+  - [x] **Fix dead `@property` fast path** (`cascade.rs:623-627`, `L2129-2144`):
     - When `!has_custom`, avoid `parent_vars.clone()` and full `PropertyRegistry` iteration per element by reusing `inherit_vars_with_registry` (once non-inheriting properties hold initial values, share `Arc<HashMap<...>>` with zero clones).
-  - [ ] **Shrink `Property` & `OwnedOrRef<'a>`** (`parser.rs:210-462`, `cascade.rs:1636-1653`):
+  - [x] **Shrink `Property` & `OwnedOrRef<'a>`** (`parser.rs:210-462`, `cascade.rs:1636-1653`):
     - Box large `Property` variants (`RawBackgroundShorthand`, `RawClipPath`, `MarginBoxLengths`, `BoxLengths`, `BorderRadiusLengths`, `BorderShorthand`).
     - Change `OwnedOrRef::Owned(Property)` to `OwnedOrRef::Owned(Box<Property>)` so `size_of::<OwnedOrRef>()` drops from ~200B to 16B and `matched.sort_by_key` (`cascade.rs:1718`) swaps tiny elements.
-  - [ ] **Cut per-element overhead in selector & declaration passes:**
+  - [x] **Cut per-element overhead in selector & declaration passes:**
     - Skip `DomIndex::build` (`cascade.rs:531`) when no rule uses structural pseudo-classes or `+`/`~` combinators; avoid allocating `el.tag.to_ascii_lowercase()` twice per element (`selector.rs:278, 299`) when already lowercase.
     - Avoid `name.to_ascii_lowercase()` heap allocation per declaration in `parse_property` (`parser.rs:2096`) via stack buffer / ASCII fast path.
     - Track presence flags in Pass 0 of `apply_declarations_with_registry` (`cascade.rs:2121-3213`) to skip Passes 1a/1b when no `font-size`/`color`/`color-scheme`/`direction`/`line-height` declarations matched.
@@ -109,6 +109,18 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 - **Acceptance Criteria:**
   - Unit test asserting `size_of::<OwnedOrRef<'_>>() <= 24`.
   - Utility-CSS benchmark shows substantial cascade speedup; determinism check passes.
+
+### Step P1 Results (Windows `x86_64`, `--release`, `--runs 10 --profile`)
+
+| Document | CSS Parse (P0 → P1) | CSS Cascade (P0 → P1) | Cascade Delta | Warm Med (P0 → P1) | Peak RSS (P0 → P1) | SHA-256 Match |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `01_utility_css.html` | 5.25 → 2.29 ms | 57.35 → 5.38 ms | **10.66× faster** (`-90.6%`) | 263.83 → 100.06 ms | 43.1 → 41.0 MiB | exact (`89d42694d56e`) |
+| `02_large_table.html` | 0.42 → 0.22 ms | 29.91 → 20.46 ms | **1.46× faster** (`-31.6%`) | 206.64 → 154.96 ms | 150.5 → 149.3 MiB | exact (`a982fa0cdaa2`) |
+| `02_financial_report.html` | 0.81 → 0.62 ms | 58.40 → 44.18 ms | **1.32× faster** (`-24.3%`) | 427.50 → 325.78 ms | 288.0 → 283.9 MiB | exact (`37445fc356b0`) |
+| `03_repeated_images_tiled.html` | 0.15 → 0.10 ms | 1.80 → 0.88 ms | **2.05× faster** (`-51.1%`) | 245.79 → 167.88 ms | 30.8 → 30.2 MiB | exact (`0b15d9217fbc`) |
+| `04_svg_fontface_report.html` | 0.12 → 0.13 ms | 1.86 → 1.32 ms | **1.41× faster** (`-29.0%`) | 882.42 → 583.70 ms | 27.8 → 26.9 MiB | exact (`7785760df4e7`) |
+
+- `size_of::<OwnedOrRef<'_>>() == 16` (`<= 24`), `size_of::<Property>() <= 80`; all 13 corpus/stress/template PDFs verified byte-for-byte deterministic under Standard and `--pdf-ua`.
 
 ---
 
