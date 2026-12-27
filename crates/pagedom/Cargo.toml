@@ -17,6 +17,7 @@ parallel = [
     "pagedom-css/parallel",
     "pagedom-layout/parallel",
     "pagedom-paint/parallel",
+    "pagedom-pdf-backend/parallel",
 ]
 system-fonts = [
     "pagedom-layout/system-fonts",

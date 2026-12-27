@@ -24,7 +24,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 - [x] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → 328B) & `Arc<ComputedStyle>` sharing into layout
 - [x] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
 - [x] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
-- [ ] **Step P5:** Paint `DrawCommand` slimming (~280B → ≤88B) & PDF backend caching/zero-copy
+- [x] **Step P5:** Paint `DrawCommand` slimming (~280B → 64B) & PDF backend caching/zero-copy
 - [ ] **Step P6:** `Document`, Facade, WASM & Python zero-copy and caching wins
 
 ---
@@ -242,24 +242,39 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 
 - **Files:** `crates/pagedom-paint/src/lib.rs`, `crates/pagedom-pdf-backend/src/lib.rs`
 - **Tasks:**
-  - [ ] **Slim `DrawCommand` (`pagedom-paint/src/lib.rs:25-152, L373, L608-661`):**
+  - [x] **Slim `DrawCommand` (`pagedom-paint/src/lib.rs:25-152, L373, L608-661`):**
     - Introduce `PaintedGlyphRun` omitting layout-only fields (`x_offset`, `baseline_offset`, `advance`, `decorations`, `visible`, `text_shadows`, `link_href`, `struct_node`, `link_struct_node`) and sharing `Arc<GlyphRunData>` (`font`, `text`, `glyphs`) across the 9 blurred `text-shadow` passes.
-    - Box large variants (`DrawGlyphRun(Box<...>)`, `PushClipPath(Box<...>)`).
+    - Box large variants (`FillLinearGradient`, `FillRadialGradient`, `FillConicGradient`, `FillRoundedRing`, `PushClipPath`'s `ClipPath`, optional `DrawImage::clip_rect`, and optional `cmyk` overrides), shrinking `DrawCommand` to 64B (1 cache line) with `PaintedGlyphRun` inline at 24B.
     - Replace imperative `SetActiveCmyk` commands with self-contained color payloads on color-bearing commands (also reduces total command count).
-  - [ ] **O(1) image/SVG cache key fast path (`pagedom-pdf-backend/src/lib.rs:1325-1386, 2312-2357`):**
-    - Add a `HashMap<usize, ImageCacheKey>` / `SvgCacheKey` keyed by `Arc::as_ptr(bytes) as usize` (matching `blob_hashes` for fonts) so tiled `background-image`s (up to 65,536 tiles) and multi-page logos hash each `Arc<Vec<u8>>` buffer **once** instead of per draw, while preserving content-hash deduplication and full determinism.
-  - [ ] **Fix `resolve_svg_fontdb` (`pagedom-pdf-backend/src/lib.rs:2390-2476`):**
-    - Clone `shared_svg_fontdb()` instead of calling `db.load_system_fonts()` from scratch on every document when `metadata.svg_fonts` is non-empty.
+  - [x] **O(1) image/SVG cache key fast path (`pagedom-pdf-backend/src/lib.rs:1325-1386, 2312-2357`):**
+    - Add a `HashMap<(ImageCacheKind, usize), ImageCacheKey>` / `HashMap<usize, SvgCacheKey>` keyed by `Arc::as_ptr(bytes) as usize` (matching `blob_hashes` for fonts) so tiled `background-image`s (up to 65,536 tiles) and multi-page logos hash each `Arc<Vec<u8>>` buffer **once** instead of per draw, while preserving content-hash deduplication and full determinism.
+  - [x] **Fix `resolve_svg_fontdb` (`pagedom-pdf-backend/src/lib.rs:2390-2476`):**
+    - Clone `shared_svg_fontdb()` instead of calling `db.load_system_fonts()` from scratch on every document when `metadata.svg_fonts` is non-empty, and promote the core generic system families (`sans-serif`, `serif`, `monospace`) in `shared_svg_fontdb()` to in-memory `Source::Binary` once per process so `usvg` text layout/flattening never invokes thousands of per-glyph `File::open` + `mmap` syscalls.
     - Pass `Arc<[u8]>` zero-copy instead of `Arc::new(blob.to_vec())`.
     - Return `&ResolvedSvgFontDb` instead of cloning `aliases: Vec<(String, String)>` on every `DrawImage(Svg)`.
-  - [ ] **Cut PDF emission hot-loop allocations & add optional parallel pre-decode:**
-    - Reuse a page-scoped `glyph_buf: Vec<PdfGlyph<'_>>` across `DrawGlyphRun` calls (`L1220-1227`) and avoid `Vec` allocation on every variable-font cache lookup (`L2268-2276`).
+  - [x] **Cut PDF emission hot-loop allocations & add optional parallel pre-decode:**
+    - Reuse a document-scoped `glyph_buf: Vec<PdfGlyph<'_>>` across `DrawGlyphRun` calls (`L1220-1227`) and avoid `Vec` allocation on variable-font cache lookup (`L2268-2276`) via stack-allocated `FontVariationsKey::Inline` (up to 4 axes).
     - Store `PdfAttachment::data` as `Arc<[u8]>` to avoid full-buffer clone at `L1632`.
-    - Under an optional `parallel` feature in `pagedom-pdf-backend`, collect unique image/SVG keys across pages and pre-decode `KrillaImage::from_*` / `usvg::Tree::from_data` in parallel via Rayon before the sequential `krilla::Document` emission loop (100% deterministic).
+    - Under an optional `parallel` feature in `pagedom-pdf-backend` (wired into `pagedom/parallel`), collect unique image/SVG keys across pages and pre-decode `KrillaImage::from_*` / `usvg::Tree::from_data` in parallel via Rayon before the sequential `krilla::Document` emission loop (100% deterministic).
 - **Expected Impact:** >3× smaller display lists, massive speedup on tiled backgrounds & SVG-heavy docs, lower peak RSS during PDF serialization.
 - **Acceptance Criteria:**
-  - Unit test asserting `size_of::<DrawCommand>() <= 96`.
+  - Unit test asserting `size_of::<DrawCommand>() <= 96` (tightened to `<= 64`, `PaintedGlyphRun <= 24`).
   - Tiled-image and inline-SVG benchmarks show large paint/PDF speedups; determinism check passes.
+
+### Step P5 Results (Windows `x86_64`, `--release`, `--runs 10 --profile`)
+
+| Document | Paint (P0 → P5) | PDF (P0 → P5) | PDF Delta (vs P4 / P0) | Warm Med (P4 → P5) | Peak RSS (P4 → P5) | SHA-256 Match |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `04_svg_fontface_report.html` | 0.14 → 0.11 ms (`-21.4%`) | 832.70 → 22.52 ms | **26.4× faster** (`-96.2%` vs P4 `595.19 ms` / **37.0×**, `-97.3%` vs P0) | 606.58 → 33.82 ms (**17.9× faster**) | 21.6 → 36.8 MiB* | exact (`7785760df4e7`) |
+| `03_repeated_images_tiled.html` | 1.32 → 0.55 ms (`-58.3%`) | 154.34 → 30.68 ms | **4.23× faster** (`-76.3%` vs P4 `129.69 ms` / **5.03×**, `-80.1%` vs P0) | 142.04 → 42.89 ms (**3.31× faster**) | 24.8 → 21.1 MiB (`-14.9%`) | exact (`0b15d9217fbc`) |
+| `05_styled_svg_report.html` | 0.01 → 0.00 ms | 20.52 → 4.25 ms | **4.83× faster** (`-79.3%` vs P0) | 23.70 (P0) → 5.54 ms (**4.28× faster**) | 15.4 (P0) → 26.2 MiB* | exact (`e1c5cd420bdc`) |
+| `02_financial_report.html` | 4.89 → 3.36 ms (`-31.3%`) | 137.10 → 91.11 ms | **1.50× faster** (`-33.5%` vs P0) | 262.02 → 232.65 ms (`-11.2%`) | 152.8 → 152.9 MiB | exact (`37445fc356b0`) |
+| `02_large_table.html` | 2.22 → 1.23 ms (`-44.6%`) | 89.84 → 51.98 ms | **1.73× faster** (`-42.1%` vs P0) | 105.35 → 111.42 ms (`-46.1%` vs P0) | 88.9 → 88.0 MiB | exact (`a982fa0cdaa2`) |
+| `01_utility_css.html` | 0.75 → 0.42 ms (`-44.0%`) | 33.41 → 23.71 ms | **1.41× faster** (`-29.0%` vs P0) | 84.29 → 92.73 ms (`-64.9%` vs P0) | 32.2 → 32.6 MiB | exact (`89d42694d56e`) |
+
+- `size_of::<DrawCommand>() <= 64` bytes (down from ~280B, **>4.3× smaller**, fitting in a single 64-byte cache line) and `size_of::<PaintedGlyphRun>() <= 24` bytes; blurred `text-shadow` passes share 1 `Arc<GlyphRunData>` with zero deep clones.
+- `*` One-time per-process RSS increase of ~11–15 MiB on SVG documents reflects in-memory caching of the OS generic system font files (`sans-serif`, `serif`, `monospace`) in `shared_svg_fontdb()`, eliminating ~10,000 per-glyph `File::open` + `mmap` syscalls during `usvg` text layout/flattening.
+- All 13 corpus, stress, and template PDFs verified byte-for-byte deterministic under both Standard (exact SHA-256 match vs Steps P0–P4) and `--pdf-ua`.
 
 ---
 

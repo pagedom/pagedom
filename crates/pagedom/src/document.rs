@@ -349,7 +349,7 @@ impl Document {
 
         let mut seen_anchors: HashSet<String> = HashSet::new();
         let mut seen_struct_ids: HashSet<String> = HashSet::new();
-        let mut seen_attachments: HashMap<String, (Vec<u8>, Option<String>)> = HashMap::new();
+        let mut seen_attachments: HashMap<String, (Arc<[u8]>, Option<String>)> = HashMap::new();
         let mut seen_attachment_names: HashSet<String> = HashSet::new();
         let mut seen_font_keys: HashSet<(usize, u64)> = HashSet::new();
         let mut seen_alias_keys: HashSet<(String, usize, u64)> = HashSet::new();
@@ -554,7 +554,7 @@ impl Document {
                 _ => None,
             };
 
-            let mut combined = Vec::with_capacity(base_dl.commands.len() + ov_cmds.len() + 4);
+            let mut combined = Vec::with_capacity(base_dl.commands.len() + ov_cmds.len() + 2);
             match mode {
                 OverlayMode::Background => {
                     if let Some((tx, ty)) = needs_trim_translate {
@@ -564,12 +564,10 @@ impl Document {
                     if needs_trim_translate.is_some() {
                         combined.push(DrawCommand::PopTransform);
                     }
-                    combined.push(DrawCommand::SetActiveCmyk(None));
                     combined.extend(base_dl.commands.iter().cloned());
                 }
                 OverlayMode::Foreground => {
                     combined.extend(base_dl.commands.iter().cloned());
-                    combined.push(DrawCommand::SetActiveCmyk(None));
                     if let Some((tx, ty)) = needs_trim_translate {
                         combined.push(DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, tx, ty]));
                     }
@@ -577,7 +575,6 @@ impl Document {
                     if needs_trim_translate.is_some() {
                         combined.push(DrawCommand::PopTransform);
                     }
-                    combined.push(DrawCommand::SetActiveCmyk(None));
                 }
             }
 
@@ -758,28 +755,19 @@ fn offset_display_list_tags(dl: &mut PageDisplayList, offset: u32) {
         match cmd {
             DrawCommand::FillRect { tag, .. }
             | DrawCommand::FillRoundedRect { tag, .. }
-            | DrawCommand::FillLinearGradient { tag, .. }
-            | DrawCommand::FillRadialGradient { tag, .. }
-            | DrawCommand::FillConicGradient { tag, .. }
-            | DrawCommand::FillRoundedRing { tag, .. }
             | DrawCommand::StrokeRoundedRect { tag, .. }
             | DrawCommand::StrokeLine { tag, .. }
             | DrawCommand::StrokeWavyLine { tag, .. }
+            | DrawCommand::DrawGlyphRun { tag, .. }
             | DrawCommand::DrawImage { tag, .. } => shift_tag(tag),
-            DrawCommand::DrawGlyphRun { run, tag, .. } => {
-                shift_tag(tag);
-                if let Some(sid) = run.struct_node.as_mut() {
-                    sid.0 = sid.0.saturating_add(offset);
-                }
-                if let Some(sid) = run.link_struct_node.as_mut() {
-                    sid.0 = sid.0.saturating_add(offset);
-                }
-            }
+            DrawCommand::FillLinearGradient(g) => shift_tag(&mut g.tag),
+            DrawCommand::FillRadialGradient(g) => shift_tag(&mut g.tag),
+            DrawCommand::FillConicGradient(g) => shift_tag(&mut g.tag),
+            DrawCommand::FillRoundedRing(r) => shift_tag(&mut r.tag),
             DrawCommand::PushClip { .. }
             | DrawCommand::PushClipPath { .. }
             | DrawCommand::PushClipOut { .. }
             | DrawCommand::PopClip
-            | DrawCommand::SetActiveCmyk(_)
             | DrawCommand::PushOpacity(_)
             | DrawCommand::PopOpacity
             | DrawCommand::PushBlendMode(_)
@@ -800,25 +788,19 @@ fn rewrite_overlay_commands(
         match cmd {
             DrawCommand::FillRect { tag, .. }
             | DrawCommand::FillRoundedRect { tag, .. }
-            | DrawCommand::FillLinearGradient { tag, .. }
-            | DrawCommand::FillRadialGradient { tag, .. }
-            | DrawCommand::FillConicGradient { tag, .. }
-            | DrawCommand::FillRoundedRing { tag, .. }
             | DrawCommand::StrokeRoundedRect { tag, .. }
             | DrawCommand::StrokeLine { tag, .. }
             | DrawCommand::StrokeWavyLine { tag, .. }
+            | DrawCommand::DrawGlyphRun { tag, .. }
             | DrawCommand::DrawImage { tag, .. } => *tag = artifact_tag,
-            DrawCommand::DrawGlyphRun { run, tag, .. } => {
-                *tag = artifact_tag;
-                run.struct_node = None;
-                run.link_struct_node = None;
-                run.link_href = None;
-            }
+            DrawCommand::FillLinearGradient(g) => g.tag = artifact_tag,
+            DrawCommand::FillRadialGradient(g) => g.tag = artifact_tag,
+            DrawCommand::FillConicGradient(g) => g.tag = artifact_tag,
+            DrawCommand::FillRoundedRing(r) => r.tag = artifact_tag,
             DrawCommand::PushClip { .. }
             | DrawCommand::PushClipPath { .. }
             | DrawCommand::PushClipOut { .. }
             | DrawCommand::PopClip
-            | DrawCommand::SetActiveCmyk(_)
             | DrawCommand::PushOpacity(_)
             | DrawCommand::PopOpacity
             | DrawCommand::PushBlendMode(_)

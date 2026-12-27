@@ -11,7 +11,8 @@ description = "Pure-Rust deterministic PDF, XMP, and PDF/UA-1 accessibility back
 readme = "../../README.md"
 
 [features]
-default = ["system-fonts"]
+default = ["parallel", "system-fonts"]
+parallel = ["dep:rayon"]
 system-fonts = ["usvg/system-fonts", "usvg/memmap-fonts"]
 
 [dependencies]
@@ -20,6 +21,7 @@ pagedom-layout = { workspace = true, default-features = false }
 pagedom-paint = { workspace = true, default-features = false }
 krilla.workspace = true
 krilla-svg.workspace = true
+rayon = { workspace = true, optional = true }
 thiserror.workspace = true
 usvg = { workspace = true, default-features = false, features = ["text"] }
 

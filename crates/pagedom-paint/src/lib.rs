@@ -3,6 +3,8 @@
 //! Each page produces an independent [`PageDisplayList`] of low-level draw
 //! commands, making page rendering trivially parallelizable in later phases.
 
+use std::sync::Arc;
+
 use pagedom_css::{
     BackgroundClip, BackgroundOrigin, BackgroundPosition, BackgroundRepeat, BackgroundSize,
     BorderCmykColors, BorderSide, BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color,
@@ -11,14 +13,90 @@ use pagedom_css::{
     VerticalSide,
 };
 use pagedom_layout::{
-    ArtifactKind, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
-    PageFragment, Rect, ResolvedBackgroundLayer, RunDecorationLine, RunDecorations, ShapedGlyphRun,
+    ArtifactKind, FontRef, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
+    PageFragment, Rect, ResolvedBackgroundLayer, RunDecorationLine, ShapedGlyph, ShapedGlyphRun,
 };
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 /// Maximum background image tiles emitted along a single axis (defends against tiny-image abuse).
 const MAX_BG_TILES_PER_AXIS: usize = 256;
+
+/// Shared immutable glyph geometry and font metadata for a painted glyph run.
+///
+/// Wrapped in an [`Arc`] so blurred CSS `text-shadow` passes and the primary text
+/// run share the same `font`, `text`, and `glyphs` buffer with zero deep clones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlyphRunData {
+    pub font: FontRef,
+    pub font_size: Pt,
+    pub text: String,
+    pub glyphs: Vec<ShapedGlyph>,
+}
+
+/// Compact, paint-ready glyph run omitting layout-only fields (`x_offset`,
+/// `baseline_offset`, `advance`, `decorations`, `visible`, `text_shadows`,
+/// `link_href`, `struct_node`, `link_struct_node`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintedGlyphRun {
+    pub data: Arc<GlyphRunData>,
+    pub color: Color,
+    /// Optional exact `DeviceCMYK` text color (when authored with `device-cmyk(...)`).
+    pub cmyk_color: Option<Box<CmykColor>>,
+}
+
+/// Payload for [`DrawCommand::FillLinearGradient`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradientCommand {
+    pub rect: Rect,
+    pub radii: CornerRadii,
+    pub x1: Pt,
+    pub y1: Pt,
+    pub x2: Pt,
+    pub y2: Pt,
+    pub stops: Vec<(f32, Color)>,
+    pub repeating: bool,
+    pub tag: FragmentTag,
+}
+
+/// Payload for [`DrawCommand::FillRadialGradient`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialGradientCommand {
+    pub rect: Rect,
+    pub radii: CornerRadii,
+    pub cx: Pt,
+    pub cy: Pt,
+    pub rx: Pt,
+    pub ry: Pt,
+    pub stops: Vec<(f32, Color)>,
+    pub repeating: bool,
+    pub tag: FragmentTag,
+}
+
+/// Payload for [`DrawCommand::FillConicGradient`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConicGradientCommand {
+    pub rect: Rect,
+    pub radii: CornerRadii,
+    pub cx: Pt,
+    pub cy: Pt,
+    pub start_angle_deg: f32,
+    pub stops: Vec<(f32, Color)>,
+    pub repeating: bool,
+    pub tag: FragmentTag,
+}
+
+/// Payload for [`DrawCommand::FillRoundedRing`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoundedRingCommand {
+    pub outer_rect: Rect,
+    pub outer_radii: CornerRadii,
+    pub inner_rect: Rect,
+    pub inner_radii: CornerRadii,
+    pub color: Color,
+    pub cmyk: Option<Box<CmykColor>>,
+    pub tag: FragmentTag,
+}
 
 /// A backend-agnostic drawing primitive on a single page (top-left origin, PDF points).
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +105,7 @@ pub enum DrawCommand {
     FillRect {
         rect: Rect,
         color: Color,
+        cmyk: Option<Box<CmykColor>>,
         tag: FragmentTag,
     },
     /// Solid rounded rectangle fill.
@@ -34,52 +113,17 @@ pub enum DrawCommand {
         rect: Rect,
         radii: CornerRadii,
         color: Color,
+        cmyk: Option<Box<CmykColor>>,
         tag: FragmentTag,
     },
     /// Linear gradient fill clipped to a rectangle or rounded rectangle.
-    FillLinearGradient {
-        rect: Rect,
-        radii: CornerRadii,
-        x1: Pt,
-        y1: Pt,
-        x2: Pt,
-        y2: Pt,
-        stops: Vec<(f32, Color)>,
-        repeating: bool,
-        tag: FragmentTag,
-    },
+    FillLinearGradient(Box<LinearGradientCommand>),
     /// Radial (circular or elliptical) gradient fill clipped to a rectangle or rounded rectangle.
-    FillRadialGradient {
-        rect: Rect,
-        radii: CornerRadii,
-        cx: Pt,
-        cy: Pt,
-        rx: Pt,
-        ry: Pt,
-        stops: Vec<(f32, Color)>,
-        repeating: bool,
-        tag: FragmentTag,
-    },
+    FillRadialGradient(Box<RadialGradientCommand>),
     /// Conic (sweep) gradient fill clipped to a rectangle or rounded rectangle.
-    FillConicGradient {
-        rect: Rect,
-        radii: CornerRadii,
-        cx: Pt,
-        cy: Pt,
-        start_angle_deg: f32,
-        stops: Vec<(f32, Color)>,
-        repeating: bool,
-        tag: FragmentTag,
-    },
+    FillConicGradient(Box<ConicGradientCommand>),
     /// Even-odd ring between an outer rounded rect and an inner rounded rect (used for inset shadows).
-    FillRoundedRing {
-        outer_rect: Rect,
-        outer_radii: CornerRadii,
-        inner_rect: Rect,
-        inner_radii: CornerRadii,
-        color: Color,
-        tag: FragmentTag,
-    },
+    FillRoundedRing(Box<RoundedRingCommand>),
     /// Stroked rounded rectangle border (for uniform borders with `border-radius`).
     StrokeRoundedRect {
         rect: Rect,
@@ -87,6 +131,7 @@ pub enum DrawCommand {
         width: Pt,
         style: BorderStyle,
         color: Color,
+        cmyk: Option<Box<CmykColor>>,
         tag: FragmentTag,
     },
     /// Stroked straight line segment (used for dashed/dotted borders, rules, and text decorations).
@@ -98,6 +143,7 @@ pub enum DrawCommand {
         width: Pt,
         style: BorderStyle,
         color: Color,
+        cmyk: Option<Box<CmykColor>>,
         tag: FragmentTag,
     },
     /// Stroked wavy horizontal line segment (used for `text-decoration-style: wavy`).
@@ -113,20 +159,20 @@ pub enum DrawCommand {
     DrawGlyphRun {
         x: Pt,
         y: Pt,
-        run: ShapedGlyphRun,
+        run: PaintedGlyphRun,
         tag: FragmentTag,
     },
-    /// Raster PNG/JPEG image or inline vector SVG drawn into `rect` (optionally clipped).
+    /// Raster PNG/JPEG/WebP image or inline vector SVG drawn into `rect` (optionally clipped).
     DrawImage {
         rect: Rect,
-        clip_rect: Option<Rect>,
+        clip_rect: Option<Box<Rect>>,
         source: ImageSource,
         tag: FragmentTag,
     },
     /// Pushes a rectangular or rounded-rectangle clipping region.
     PushClip { rect: Rect, radii: CornerRadii },
     /// Pushes a CSS `clip-path` basic shape clipped against `rect` (popped by [`Self::PopClip`]).
-    PushClipPath { rect: Rect, shape: ClipPath },
+    PushClipPath { rect: Rect, shape: Box<ClipPath> },
     /// Pushes an even-odd inverse clip (`bounds` minus `hole_rect`, used for outset `box-shadow`).
     PushClipOut {
         bounds: Rect,
@@ -135,8 +181,6 @@ pub enum DrawCommand {
     },
     /// Pops the most recently pushed clipping region.
     PopClip,
-    /// Sets (or clears with `None`) the active `DeviceCMYK` override for the next solid fill/stroke/text command.
-    SetActiveCmyk(Option<CmykColor>),
     /// Pushes an isolated opacity transparency group (`0.0..=1.0`).
     PushOpacity(f32),
     /// Pops the most recently pushed opacity group.
@@ -166,16 +210,6 @@ pub struct PageDisplayList {
     pub bleed_box: Option<Rect>,
     pub commands: Vec<DrawCommand>,
     pub links: Vec<LinkAnnotation>,
-}
-
-fn push_with_cmyk(out: &mut Vec<DrawCommand>, cmyk: Option<CmykColor>, cmd: DrawCommand) {
-    if let Some(c) = cmyk {
-        out.push(DrawCommand::SetActiveCmyk(Some(c)));
-        out.push(cmd);
-        out.push(DrawCommand::SetActiveCmyk(None));
-    } else {
-        out.push(cmd);
-    }
 }
 
 /// Converts a laid-out [`PageFragment`] into a [`PageDisplayList`].
@@ -272,21 +306,23 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 
                     // 2. Solid background-color fill.
                     if background.a > 0 {
-                        let cmd = if border_radius.is_zero() {
-                            DrawCommand::FillRect {
+                        let cmyk = bg_cmyk.map(Box::new);
+                        if border_radius.is_zero() {
+                            commands.push(DrawCommand::FillRect {
                                 rect: fragment.rect,
                                 color: *background,
+                                cmyk,
                                 tag: fragment.tag,
-                            }
+                            });
                         } else {
-                            DrawCommand::FillRoundedRect {
+                            commands.push(DrawCommand::FillRoundedRect {
                                 rect: fragment.rect,
                                 radii: *border_radius,
                                 color: *background,
+                                cmyk,
                                 tag: fragment.tag,
-                            }
-                        };
-                        push_with_cmyk(&mut commands, bg_cmyk, cmd);
+                            });
+                        }
                     }
 
                     // 3. `background-image` layers (CSS paints last-listed layer at the bottom).
@@ -357,23 +393,29 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                     let base_y = Pt(fragment.rect.y.raw() + run.baseline_offset.raw());
 
                     if run.color.a > 0 && !run.glyphs.is_empty() {
+                        let data = Arc::new(GlyphRunData {
+                            font: run.font.clone(),
+                            font_size: run.font_size,
+                            text: run.text.clone(),
+                            glyphs: run.glyphs.clone(),
+                        });
                         if !run.text_shadows.is_empty() {
-                            emit_text_shadows(run, run_x, base_y, &mut commands);
+                            emit_text_shadows(run, &data, run_x, base_y, &mut commands);
                         }
                         let cmd_tag = match fragment.tag {
                             FragmentTag::Artifact(kind) => FragmentTag::Artifact(kind),
                             other => run.struct_node.map_or(other, FragmentTag::Struct),
                         };
-                        push_with_cmyk(
-                            &mut commands,
-                            run.cmyk_color,
-                            DrawCommand::DrawGlyphRun {
-                                x: run_x,
-                                y: base_y,
-                                run: run.clone(),
-                                tag: cmd_tag,
+                        commands.push(DrawCommand::DrawGlyphRun {
+                            x: run_x,
+                            y: base_y,
+                            run: PaintedGlyphRun {
+                                data,
+                                color: run.color,
+                                cmyk_color: run.cmyk_color.map(Box::new),
                             },
-                        );
+                            tag: cmd_tag,
+                        });
                     }
 
                     if !run.decorations.is_empty() && run.advance.raw() > 0.0 {
@@ -405,7 +447,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                 if fragment.rect.width.raw() > 0.0 && fragment.rect.height.raw() > 0.0 {
                     commands.push(DrawCommand::DrawImage {
                         rect: fragment.rect,
-                        clip_rect: *clip_rect,
+                        clip_rect: clip_rect.map(Box::new),
                         source: source.clone(),
                         tag: fragment.tag,
                     });
@@ -420,7 +462,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             FragmentKind::PushClipPath { shape } => {
                 commands.push(DrawCommand::PushClipPath {
                     rect: fragment.rect,
-                    shape: shape.clone(),
+                    shape: Box::new(shape.clone()),
                 });
             }
             FragmentKind::PopClip => commands.push(DrawCommand::PopClip),
@@ -489,26 +531,38 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 fn apply_color_matrix_to_commands(cmds: &mut [DrawCommand], mat: pagedom_css::ColorMatrix) {
     for cmd in cmds {
         match cmd {
-            DrawCommand::FillRect { color, .. }
-            | DrawCommand::FillRoundedRect { color, .. }
-            | DrawCommand::FillRoundedRing { color, .. }
-            | DrawCommand::StrokeRoundedRect { color, .. }
-            | DrawCommand::StrokeLine { color, .. }
-            | DrawCommand::StrokeWavyLine { color, .. } => {
+            DrawCommand::FillRect { color, cmyk, .. }
+            | DrawCommand::FillRoundedRect { color, cmyk, .. }
+            | DrawCommand::StrokeRoundedRect { color, cmyk, .. }
+            | DrawCommand::StrokeLine { color, cmyk, .. } => {
+                *color = mat.apply(*color);
+                *cmyk = None;
+            }
+            DrawCommand::FillRoundedRing(ring) => {
+                ring.color = mat.apply(ring.color);
+                ring.cmyk = None;
+            }
+            DrawCommand::StrokeWavyLine { color, .. } => {
                 *color = mat.apply(*color);
             }
-            DrawCommand::FillLinearGradient { stops, .. }
-            | DrawCommand::FillRadialGradient { stops, .. }
-            | DrawCommand::FillConicGradient { stops, .. } => {
-                for (_, c) in stops {
+            DrawCommand::FillLinearGradient(g) => {
+                for (_, c) in &mut g.stops {
+                    *c = mat.apply(*c);
+                }
+            }
+            DrawCommand::FillRadialGradient(g) => {
+                for (_, c) in &mut g.stops {
+                    *c = mat.apply(*c);
+                }
+            }
+            DrawCommand::FillConicGradient(g) => {
+                for (_, c) in &mut g.stops {
                     *c = mat.apply(*c);
                 }
             }
             DrawCommand::DrawGlyphRun { run, .. } => {
                 run.color = mat.apply(run.color);
-            }
-            DrawCommand::SetActiveCmyk(opt) => {
-                *opt = None;
+                run.cmyk_color = None;
             }
             DrawCommand::DrawImage { .. }
             | DrawCommand::PushClip { .. }
@@ -593,7 +647,13 @@ fn compute_background_clip_rect(
 
 /// Emits CSS `text-shadow` passes in reverse author order behind a glyph run, tagged as
 /// pagination/decorative artifacts so PDF/UA screen readers never duplicate shadowed text.
-fn emit_text_shadows(run: &ShapedGlyphRun, run_x: Pt, base_y: Pt, out: &mut Vec<DrawCommand>) {
+fn emit_text_shadows(
+    run: &ShapedGlyphRun,
+    data: &Arc<GlyphRunData>,
+    run_x: Pt,
+    base_y: Pt,
+    out: &mut Vec<DrawCommand>,
+) {
     let shadow_tag = FragmentTag::Artifact(ArtifactKind::Layout);
     for shadow in run.text_shadows.iter().rev() {
         let base_color = shadow.color.unwrap_or(run.color);
@@ -605,18 +665,14 @@ fn emit_text_shadows(run: &ShapedGlyphRun, run_x: Pt, base_y: Pt, out: &mut Vec<
         let blur = shadow.blur_radius.raw().max(0.0);
 
         if blur <= 0.25 {
-            let mut srun = run.clone();
-            srun.color = base_color;
-            srun.cmyk_color = None;
-            srun.text_shadows.clear();
-            srun.decorations = RunDecorations::default();
-            srun.link_href = None;
-            srun.struct_node = None;
-            srun.link_struct_node = None;
             out.push(DrawCommand::DrawGlyphRun {
                 x: Pt(ox),
                 y: Pt(oy),
-                run: srun,
+                run: PaintedGlyphRun {
+                    data: Arc::clone(data),
+                    color: base_color,
+                    cmyk_color: None,
+                },
                 tag: shadow_tag,
             });
         } else {
@@ -635,28 +691,28 @@ fn emit_text_shadows(run: &ShapedGlyphRun, run_x: Pt, base_y: Pt, out: &mut Vec<
                 (diag, -diag),
                 (-diag, -diag),
             ];
-            let mut template = run.clone();
-            template.cmyk_color = None;
-            template.text_shadows.clear();
-            template.decorations = RunDecorations::default();
-            template.link_href = None;
-            template.struct_node = None;
-            template.link_struct_node = None;
-
-            template.color = Color::rgba(base_color.r, base_color.g, base_color.b, ring_alpha);
+            let ring_color = Color::rgba(base_color.r, base_color.g, base_color.b, ring_alpha);
             for (dx, dy) in offsets {
                 out.push(DrawCommand::DrawGlyphRun {
                     x: Pt(ox + dx),
                     y: Pt(oy + dy),
-                    run: template.clone(),
+                    run: PaintedGlyphRun {
+                        data: Arc::clone(data),
+                        color: ring_color,
+                        cmyk_color: None,
+                    },
                     tag: shadow_tag,
                 });
             }
-            template.color = Color::rgba(base_color.r, base_color.g, base_color.b, core_alpha);
+            let core_color = Color::rgba(base_color.r, base_color.g, base_color.b, core_alpha);
             out.push(DrawCommand::DrawGlyphRun {
                 x: Pt(ox),
                 y: Pt(oy),
-                run: template,
+                run: PaintedGlyphRun {
+                    data: Arc::clone(data),
+                    color: core_color,
+                    cmyk_color: None,
+                },
                 tag: shadow_tag,
             });
         }
@@ -694,7 +750,6 @@ fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<D
             (x1 + gap, y1, x1 + gap + len, y1),
             (x1, y1 + gap, x1, y1 + gap + len),
         ];
-        out.push(DrawCommand::SetActiveCmyk(reg_cmyk));
         for (lx1, ly1, lx2, ly2) in lines {
             out.push(DrawCommand::StrokeLine {
                 x1: Pt(lx1),
@@ -704,10 +759,10 @@ fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<D
                 width: stroke_w,
                 style: BorderStyle::Solid,
                 color: Color::BLACK,
+                cmyk: reg_cmyk.map(Box::new),
                 tag,
             });
         }
-        out.push(DrawCommand::SetActiveCmyk(None));
     }
 
     if marks.cross {
@@ -722,7 +777,6 @@ fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<D
         ];
         let r = 3.5_f32;
         let arm = 5.5_f32;
-        out.push(DrawCommand::SetActiveCmyk(reg_cmyk));
         for (cx, cy) in centers {
             out.push(DrawCommand::StrokeRoundedRect {
                 rect: Rect {
@@ -735,6 +789,7 @@ fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<D
                 width: stroke_w,
                 style: BorderStyle::Solid,
                 color: Color::BLACK,
+                cmyk: reg_cmyk.map(Box::new),
                 tag,
             });
             out.push(DrawCommand::StrokeLine {
@@ -745,6 +800,7 @@ fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<D
                 width: stroke_w,
                 style: BorderStyle::Solid,
                 color: Color::BLACK,
+                cmyk: reg_cmyk.map(Box::new),
                 tag,
             });
             out.push(DrawCommand::StrokeLine {
@@ -755,10 +811,10 @@ fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<D
                 width: stroke_w,
                 style: BorderStyle::Solid,
                 color: Color::BLACK,
+                cmyk: reg_cmyk.map(Box::new),
                 tag,
             });
         }
-        out.push(DrawCommand::SetActiveCmyk(None));
     }
 }
 
@@ -830,15 +886,13 @@ fn emit_outline(
             bottom_right: adjust_radius(radii.bottom_right, -delta),
             bottom_left: adjust_radius(radii.bottom_left, -delta),
         };
-        if cmyk.is_some() {
-            out.push(DrawCommand::SetActiveCmyk(cmyk));
-        }
         out.push(DrawCommand::StrokeRoundedRect {
             rect: outer,
             radii: outer_radii,
             width: Pt(stripe),
             style: BorderStyle::Solid,
             color: side.color,
+            cmyk: cmyk.map(Box::new),
             tag,
         });
         out.push(DrawCommand::StrokeRoundedRect {
@@ -847,26 +901,21 @@ fn emit_outline(
             width: Pt(stripe),
             style: BorderStyle::Solid,
             color: side.color,
+            cmyk: cmyk.map(Box::new),
             tag,
         });
-        if cmyk.is_some() {
-            out.push(DrawCommand::SetActiveCmyk(None));
-        }
         return;
     }
 
-    push_with_cmyk(
-        out,
-        cmyk,
-        DrawCommand::StrokeRoundedRect {
-            rect: stroke_rect,
-            radii,
-            width: Pt(w),
-            style: side.style,
-            color: side.color,
-            tag,
-        },
-    );
+    out.push(DrawCommand::StrokeRoundedRect {
+        rect: stroke_rect,
+        radii,
+        width: Pt(w),
+        style: side.style,
+        color: side.color,
+        cmyk: cmyk.map(Box::new),
+        tag,
+    });
 }
 
 /// Minimum page count before `paint_document` fans out across Rayon worker threads.
@@ -915,6 +964,7 @@ fn emit_text_decoration_line(
                     height: Pt(t),
                 },
                 color: dec.color,
+                cmyk: None,
                 tag,
             });
         }
@@ -929,6 +979,7 @@ fn emit_text_decoration_line(
                     height: Pt(line_t),
                 },
                 color: dec.color,
+                cmyk: None,
                 tag,
             });
             out.push(DrawCommand::FillRect {
@@ -939,6 +990,7 @@ fn emit_text_decoration_line(
                     height: Pt(line_t),
                 },
                 color: dec.color,
+                cmyk: None,
                 tag,
             });
         }
@@ -951,6 +1003,7 @@ fn emit_text_decoration_line(
                 width: Pt(t),
                 style: BorderStyle::Dashed,
                 color: dec.color,
+                cmyk: None,
                 tag,
             });
         }
@@ -963,6 +1016,7 @@ fn emit_text_decoration_line(
                 width: Pt(t),
                 style: BorderStyle::Dotted,
                 color: dec.color,
+                cmyk: None,
                 tag,
             });
         }
@@ -1061,6 +1115,7 @@ fn emit_outset_shadows(
                 out.push(DrawCommand::FillRect {
                     rect: base_rect,
                     color: shadow.color,
+                    cmyk: None,
                     tag,
                 });
             } else {
@@ -1068,6 +1123,7 @@ fn emit_outset_shadows(
                     rect: base_rect,
                     radii: base_radii,
                     color: shadow.color,
+                    cmyk: None,
                     tag,
                 });
             }
@@ -1093,6 +1149,7 @@ fn emit_outset_shadows(
                     out.push(DrawCommand::FillRect {
                         rect: shell_rect,
                         color: layer_color,
+                        cmyk: None,
                         tag,
                     });
                 } else {
@@ -1100,6 +1157,7 @@ fn emit_outset_shadows(
                         rect: shell_rect,
                         radii: shell_radii,
                         color: layer_color,
+                        cmyk: None,
                         tag,
                     });
                 }
@@ -1162,14 +1220,15 @@ fn emit_inset_shadows(
         if blur <= 0.1 {
             let inner = expand_rect(shifted, -spread);
             let inner_radii = adjust_radii(pad_radii, -spread);
-            out.push(DrawCommand::FillRoundedRing {
+            out.push(DrawCommand::FillRoundedRing(Box::new(RoundedRingCommand {
                 outer_rect: outer_bounds,
                 outer_radii: CornerRadii::default(),
                 inner_rect: inner,
                 inner_radii,
                 color: shadow.color,
+                cmyk: None,
                 tag,
-            });
+            })));
         } else {
             let steps = (blur * 0.75).ceil().clamp(6.0, 14.0) as usize;
             let target_alpha = f32::from(shadow.color.a) / 255.0;
@@ -1182,14 +1241,15 @@ fn emit_inset_shadows(
                 let shrink = spread + blur * (1.0 - frac * 1.35);
                 let inner = expand_rect(shifted, -shrink);
                 let inner_radii = adjust_radii(pad_radii, -shrink);
-                out.push(DrawCommand::FillRoundedRing {
+                out.push(DrawCommand::FillRoundedRing(Box::new(RoundedRingCommand {
                     outer_rect: outer_bounds,
                     outer_radii: CornerRadii::default(),
                     inner_rect: inner,
                     inner_radii,
                     color: layer_color,
+                    cmyk: None,
                     tag,
-                });
+                })));
             }
         }
     }
@@ -1253,17 +1313,19 @@ fn emit_background_layer(
             let (norm_stops, gx1, gy1, gx2, gy2) =
                 normalize_linear_stops(stops, grad_len, x1, y1, x2, y2, *repeating);
             if norm_stops.len() >= 2 {
-                out.push(DrawCommand::FillLinearGradient {
-                    rect: paint_rect,
-                    radii,
-                    x1: Pt(gx1),
-                    y1: Pt(gy1),
-                    x2: Pt(gx2),
-                    y2: Pt(gy2),
-                    stops: norm_stops,
-                    repeating: *repeating,
-                    tag,
-                });
+                out.push(DrawCommand::FillLinearGradient(Box::new(
+                    LinearGradientCommand {
+                        rect: paint_rect,
+                        radii,
+                        x1: Pt(gx1),
+                        y1: Pt(gy1),
+                        x2: Pt(gx2),
+                        y2: Pt(gy2),
+                        stops: norm_stops,
+                        repeating: *repeating,
+                        tag,
+                    },
+                )));
             }
         }
         ResolvedBackgroundLayer::RadialGradient {
@@ -1279,17 +1341,19 @@ fn emit_background_layer(
             let ref_len = rx.max(ry).max(1e-3);
             let norm_stops = normalize_stops(stops, ref_len);
             if norm_stops.len() >= 2 && rx > 0.0 && ry > 0.0 {
-                out.push(DrawCommand::FillRadialGradient {
-                    rect: paint_rect,
-                    radii,
-                    cx: Pt(cx),
-                    cy: Pt(cy),
-                    rx: Pt(rx),
-                    ry: Pt(ry),
-                    stops: norm_stops,
-                    repeating: *repeating,
-                    tag,
-                });
+                out.push(DrawCommand::FillRadialGradient(Box::new(
+                    RadialGradientCommand {
+                        rect: paint_rect,
+                        radii,
+                        cx: Pt(cx),
+                        cy: Pt(cy),
+                        rx: Pt(rx),
+                        ry: Pt(ry),
+                        stops: norm_stops,
+                        repeating: *repeating,
+                        tag,
+                    },
+                )));
             }
         }
         ResolvedBackgroundLayer::ConicGradient {
@@ -1302,16 +1366,18 @@ fn emit_background_layer(
             let cy = origin_rect.y.raw() + position.y.resolve(origin_rect.height).raw();
             let norm_stops = normalize_stops(stops, 100.0);
             if norm_stops.len() >= 2 {
-                out.push(DrawCommand::FillConicGradient {
-                    rect: paint_rect,
-                    radii,
-                    cx: Pt(cx),
-                    cy: Pt(cy),
-                    start_angle_deg: *from_angle,
-                    stops: norm_stops,
-                    repeating: *repeating,
-                    tag,
-                });
+                out.push(DrawCommand::FillConicGradient(Box::new(
+                    ConicGradientCommand {
+                        rect: paint_rect,
+                        radii,
+                        cx: Pt(cx),
+                        cy: Pt(cy),
+                        start_angle_deg: *from_angle,
+                        stops: norm_stops,
+                        repeating: *repeating,
+                        tag,
+                    },
+                )));
             }
         }
         ResolvedBackgroundLayer::Image {
@@ -1688,18 +1754,15 @@ fn emit_box_borders_with_cmyk(
                 bottom_right: Pt((radii.bottom_right.raw() - half).max(0.0)),
                 bottom_left: Pt((radii.bottom_left.raw() - half).max(0.0)),
             };
-            push_with_cmyk(
-                out,
-                cmyk.top,
-                DrawCommand::StrokeRoundedRect {
-                    rect: inset_rect,
-                    radii: inset_radii,
-                    width: Pt(bw),
-                    style: side.style,
-                    color: side.color,
-                    tag,
-                },
-            );
+            out.push(DrawCommand::StrokeRoundedRect {
+                rect: inset_rect,
+                radii: inset_radii,
+                width: Pt(bw),
+                style: side.style,
+                color: side.color,
+                cmyk: cmyk.top.map(Box::new),
+                tag,
+            });
             return;
         }
     }
@@ -1722,41 +1785,19 @@ fn emit_borders_with_cmyk(
         return;
     }
 
-    if let Some(c) = cmyk.top {
-        out.push(DrawCommand::SetActiveCmyk(Some(c)));
-        emit_horizontal_border(x, y, w, borders.top, true, tag, out);
-        out.push(DrawCommand::SetActiveCmyk(None));
-    } else {
-        emit_horizontal_border(x, y, w, borders.top, true, tag, out);
-    }
-    if let Some(c) = cmyk.bottom {
-        out.push(DrawCommand::SetActiveCmyk(Some(c)));
-        emit_horizontal_border(x, y + h, w, borders.bottom, false, tag, out);
-        out.push(DrawCommand::SetActiveCmyk(None));
-    } else {
-        emit_horizontal_border(x, y + h, w, borders.bottom, false, tag, out);
-    }
-    if let Some(c) = cmyk.left {
-        out.push(DrawCommand::SetActiveCmyk(Some(c)));
-        emit_vertical_border(x, y, h, borders.left, true, tag, out);
-        out.push(DrawCommand::SetActiveCmyk(None));
-    } else {
-        emit_vertical_border(x, y, h, borders.left, true, tag, out);
-    }
-    if let Some(c) = cmyk.right {
-        out.push(DrawCommand::SetActiveCmyk(Some(c)));
-        emit_vertical_border(x + w, y, h, borders.right, false, tag, out);
-        out.push(DrawCommand::SetActiveCmyk(None));
-    } else {
-        emit_vertical_border(x + w, y, h, borders.right, false, tag, out);
-    }
+    emit_horizontal_border(x, y, w, borders.top, cmyk.top, true, tag, out);
+    emit_horizontal_border(x, y + h, w, borders.bottom, cmyk.bottom, false, tag, out);
+    emit_vertical_border(x, y, h, borders.left, cmyk.left, true, tag, out);
+    emit_vertical_border(x + w, y, h, borders.right, cmyk.right, false, tag, out);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_horizontal_border(
     x: f32,
     edge_y: f32,
     length: f32,
     side: BorderSide,
+    cmyk: Option<CmykColor>,
     inward_down: bool,
     tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
@@ -1779,6 +1820,7 @@ fn emit_horizontal_border(
                     height: Pt(bw),
                 },
                 color: side.color,
+                cmyk: cmyk.map(Box::new),
                 tag,
             });
         }
@@ -1793,6 +1835,7 @@ fn emit_horizontal_border(
                         height: Pt(stripe),
                     },
                     color: side.color,
+                    cmyk: cmyk.map(Box::new),
                     tag,
                 });
                 out.push(DrawCommand::FillRect {
@@ -1803,6 +1846,7 @@ fn emit_horizontal_border(
                         height: Pt(stripe),
                     },
                     color: side.color,
+                    cmyk: cmyk.map(Box::new),
                     tag,
                 });
             } else {
@@ -1814,6 +1858,7 @@ fn emit_horizontal_border(
                         height: Pt(bw),
                     },
                     color: side.color,
+                    cmyk: cmyk.map(Box::new),
                     tag,
                 });
             }
@@ -1828,17 +1873,20 @@ fn emit_horizontal_border(
                 width: Pt(bw),
                 style: side.style,
                 color: side.color,
+                cmyk: cmyk.map(Box::new),
                 tag,
             });
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_vertical_border(
     edge_x: f32,
     y: f32,
     length: f32,
     side: BorderSide,
+    cmyk: Option<CmykColor>,
     inward_right: bool,
     tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
@@ -1861,6 +1909,7 @@ fn emit_vertical_border(
                     height: Pt(length),
                 },
                 color: side.color,
+                cmyk: cmyk.map(Box::new),
                 tag,
             });
         }
@@ -1875,6 +1924,7 @@ fn emit_vertical_border(
                         height: Pt(length),
                     },
                     color: side.color,
+                    cmyk: cmyk.map(Box::new),
                     tag,
                 });
                 out.push(DrawCommand::FillRect {
@@ -1885,6 +1935,7 @@ fn emit_vertical_border(
                         height: Pt(length),
                     },
                     color: side.color,
+                    cmyk: cmyk.map(Box::new),
                     tag,
                 });
             } else {
@@ -1896,6 +1947,7 @@ fn emit_vertical_border(
                         height: Pt(length),
                     },
                     color: side.color,
+                    cmyk: cmyk.map(Box::new),
                     tag,
                 });
             }
@@ -1910,6 +1962,7 @@ fn emit_vertical_border(
                 width: Pt(bw),
                 style: side.style,
                 color: side.color,
+                cmyk: cmyk.map(Box::new),
                 tag,
             });
         }
@@ -2080,7 +2133,7 @@ mod tests {
         assert!(
             dl.commands
                 .iter()
-                .any(|c| matches!(c, DrawCommand::FillLinearGradient { .. }))
+                .any(|c| matches!(c, DrawCommand::FillLinearGradient(_)))
         );
         assert!(
             dl.commands
@@ -2090,7 +2143,7 @@ mod tests {
         assert!(
             dl.commands
                 .iter()
-                .any(|c| matches!(c, DrawCommand::FillRoundedRing { .. }))
+                .any(|c| matches!(c, DrawCommand::FillRoundedRing(_)))
         );
         assert!(
             dl.commands
@@ -2139,5 +2192,100 @@ mod tests {
             outer_r > inner_r,
             "outer double outline radius ({outer_r}) must exceed inner ({inner_r})"
         );
+    }
+
+    #[test]
+    fn draw_command_size_stays_within_budget() {
+        let size = std::mem::size_of::<DrawCommand>();
+        assert!(
+            size <= 64,
+            "DrawCommand grew to {size} bytes (budget <= 64 bytes, plan <= 96 bytes)"
+        );
+        let run_size = std::mem::size_of::<PaintedGlyphRun>();
+        assert!(
+            run_size <= 24,
+            "PaintedGlyphRun grew to {run_size} bytes (budget <= 24 bytes)"
+        );
+    }
+
+    #[test]
+    fn blurred_text_shadow_shares_glyph_run_data_arc() {
+        use pagedom_css::TextShadow;
+        use pagedom_layout::{RunDecorations, ShapedGlyph, ShapedGlyphRun};
+
+        let font = FontRef {
+            id: 1,
+            data: Arc::new(Vec::<u8>::new()),
+            index: 0,
+            variations: Vec::new(),
+        };
+        let run = ShapedGlyphRun {
+            font,
+            font_size: Pt(12.0),
+            color: Color::BLACK,
+            x_offset: Pt::ZERO,
+            baseline_offset: Pt(10.0),
+            advance: Pt(10.0),
+            text: String::from("Hi"),
+            glyphs: vec![ShapedGlyph {
+                glyph_id: 1,
+                x_advance: 6.0,
+                x_offset: 0.0,
+                y_offset: 0.0,
+                text_range: 0..1,
+            }],
+            decorations: RunDecorations::default(),
+            visible: true,
+            cmyk_color: None,
+            text_shadows: vec![TextShadow {
+                offset_x: Pt(1.0),
+                offset_y: Pt(1.0),
+                blur_radius: Pt(3.0),
+                color: Some(Color::rgba(0, 0, 0, 120)),
+            }],
+            link_href: None,
+            struct_node: None,
+            link_struct_node: None,
+        };
+        let page = PageFragment {
+            page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
+            page_name: None,
+            is_blank: false,
+            style: PageStyle::default(),
+            prepress: pagedom_layout::PrepressSettings::default(),
+            links: Vec::new(),
+            fragments: vec![Fragment {
+                rect: Rect {
+                    x: Pt(10.0),
+                    y: Pt(10.0),
+                    width: Pt(50.0),
+                    height: Pt(14.0),
+                },
+                kind: FragmentKind::TextLine {
+                    runs: vec![run],
+                    baseline: Pt(10.0),
+                },
+                tag: FragmentTag::None,
+            }],
+        };
+
+        let dl = paint_page(&page);
+        let glyph_cmds: Vec<&PaintedGlyphRun> = dl
+            .commands
+            .iter()
+            .filter_map(|c| match c {
+                DrawCommand::DrawGlyphRun { run, .. } => Some(run),
+                _ => None,
+            })
+            .collect();
+        // 8 halo ring + 1 core + 1 main text run = 10 commands sharing 1 Arc<GlyphRunData>.
+        assert_eq!(glyph_cmds.len(), 10);
+        let first_ptr = Arc::as_ptr(&glyph_cmds[0].data);
+        for g in &glyph_cmds[1..] {
+            assert_eq!(Arc::as_ptr(&g.data), first_ptr);
+        }
+        assert_eq!(Arc::strong_count(&glyph_cmds[0].data), 10);
     }
 }

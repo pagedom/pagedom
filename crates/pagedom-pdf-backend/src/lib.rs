@@ -50,6 +50,8 @@ use pagedom_layout::{
     StructTree, TableHeaderScope as LayoutTableHeaderScope, TextDirection as LayoutTextDirection,
 };
 use pagedom_paint::{DrawCommand, PageDisplayList};
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
 use thiserror::Error;
 
 /// Target PDF conformance / accessibility / archival profile.
@@ -523,8 +525,8 @@ impl AttachmentRelationship {
 pub struct PdfAttachment {
     /// Embedded filename displayed in PDF viewers (e.g., `"factur-x.xml"`).
     pub filename: String,
-    /// Raw file payload bytes.
-    pub data: Vec<u8>,
+    /// Shared raw file payload bytes.
+    pub data: Arc<[u8]>,
     /// MIME media type (e.g., `"text/xml"`, `"application/json"`). Required for PDF/A-3b.
     pub mime_type: Option<String>,
     /// Human-readable description of the attachment. Required for PDF/A-3b and PDF/UA-1.
@@ -541,9 +543,15 @@ impl PdfAttachment {
     /// Creates a new embedded file attachment with the given filename and payload bytes.
     #[must_use]
     pub fn new(filename: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
+        Self::from_shared(filename, Arc::from(data.into()))
+    }
+
+    /// Creates a new embedded file attachment backed by an existing shared byte buffer.
+    #[must_use]
+    pub fn from_shared(filename: impl Into<String>, data: Arc<[u8]>) -> Self {
         Self {
             filename: filename.into(),
-            data: data.into(),
+            data,
             mime_type: None,
             description: None,
             relationship: AttachmentRelationship::Unspecified,
@@ -558,7 +566,7 @@ impl PdfAttachment {
     pub fn factur_x(xml: impl Into<Vec<u8>>) -> Self {
         Self {
             filename: String::from("factur-x.xml"),
-            data: xml.into(),
+            data: Arc::from(xml.into()),
             mime_type: Some(String::from("text/xml")),
             description: Some(String::from("Factur-X / ZUGFeRD electronic invoice XML")),
             relationship: AttachmentRelationship::Alternative,
@@ -657,7 +665,43 @@ pub enum PdfError {
     Serialization(String),
 }
 
-type FontCacheKey = (u64, u32, Vec<([u8; 4], u32)>);
+/// Stack-allocated OpenType variation axis key for up to 4 axes (zero heap allocation
+/// on variable-font cache lookups for common CSS axes like `wght`/`wdth`/`ital`/`opsz`).
+const INLINE_FONT_VARIATIONS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FontVariationsKey {
+    Inline {
+        len: u8,
+        axes: [([u8; 4], u32); INLINE_FONT_VARIATIONS],
+    },
+    Heap(Box<[([u8; 4], u32)]>),
+}
+
+impl FontVariationsKey {
+    fn from_slice(variations: &[([u8; 4], f32)]) -> Self {
+        if variations.len() <= INLINE_FONT_VARIATIONS {
+            let mut axes = [([0_u8; 4], 0_u32); INLINE_FONT_VARIATIONS];
+            for (dst, &(tag, val)) in axes.iter_mut().zip(variations) {
+                *dst = (tag, val.to_bits());
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            Self::Inline {
+                len: variations.len() as u8,
+                axes,
+            }
+        } else {
+            Self::Heap(
+                variations
+                    .iter()
+                    .map(|&(tag, val)| (tag, val.to_bits()))
+                    .collect(),
+            )
+        }
+    }
+}
+
+type FontCacheKey = (u64, u32, FontVariationsKey);
 
 /// Adapter bridging Pagedom's layout-space [`ShapedGlyph`] (PDF points, Y-down)
 /// to `krilla`'s normalized [`Glyph`] trait (em-relative, Y-up).
@@ -792,9 +836,24 @@ pub fn emit_pdf_with_metadata(
     let mut blob_hashes: HashMap<u64, u64> = HashMap::new();
     let mut static_font_cache: HashMap<(u64, u32), Font> = HashMap::new();
     let mut custom_svg_fontdb: Option<ResolvedSvgFontDb> = None;
+    let mut image_ptr_keys: HashMap<(ImageCacheKind, usize), ImageCacheKey> = HashMap::new();
     let mut image_cache: HashMap<ImageCacheKey, Option<KrillaImage>> = HashMap::new();
+    let mut svg_ptr_keys: HashMap<usize, SvgCacheKey> = HashMap::new();
     let mut svg_cache: HashMap<SvgCacheKey, Option<Arc<usvg::Tree>>> = HashMap::new();
+    let mut glyph_buf: Vec<PdfGlyph<'_>> = Vec::new();
     let page_count = pages.len();
+
+    #[cfg(feature = "parallel")]
+    predecode_media_parallel(
+        pages,
+        metadata,
+        interpolate_images,
+        &mut custom_svg_fontdb,
+        &mut image_ptr_keys,
+        &mut image_cache,
+        &mut svg_ptr_keys,
+        &mut svg_cache,
+    );
 
     let allow_device_cmyk = !metadata.standard.is_pdf_a();
     let emit_page_labels = pages.iter().enumerate().any(|(i, p)| {
@@ -844,11 +903,15 @@ pub fn emit_pdf_with_metadata(
         let mut opacity_stack: Vec<bool> = Vec::new();
         let mut blend_stack: Vec<bool> = Vec::new();
         let mut transform_stack: Vec<bool> = Vec::new();
-        let mut active_cmyk: Option<CmykColor> = None;
 
         for cmd in &page_dl.commands {
             match cmd {
-                DrawCommand::FillRect { rect, color, tag } => {
+                DrawCommand::FillRect {
+                    rect,
+                    color,
+                    cmyk,
+                    tag,
+                } => {
                     if color.a == 0 {
                         continue;
                     }
@@ -866,7 +929,11 @@ pub fn emit_pdf_with_metadata(
                         if tagging_enabled {
                             surface.start_tagged(make_artifact_content_tag(*tag, Some(krect)));
                         }
-                        surface.set_fill(Some(make_fill(*color, active_cmyk, allow_device_cmyk)));
+                        surface.set_fill(Some(make_fill(
+                            *color,
+                            cmyk.as_deref().copied(),
+                            allow_device_cmyk,
+                        )));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
                         if tagging_enabled {
@@ -878,6 +945,7 @@ pub fn emit_pdf_with_metadata(
                     rect,
                     radii,
                     color,
+                    cmyk,
                     tag,
                 } => {
                     if color.a == 0 {
@@ -893,7 +961,11 @@ pub fn emit_pdf_with_metadata(
                             );
                             surface.start_tagged(make_artifact_content_tag(*tag, krect));
                         }
-                        surface.set_fill(Some(make_fill(*color, active_cmyk, allow_device_cmyk)));
+                        surface.set_fill(Some(make_fill(
+                            *color,
+                            cmyk.as_deref().copied(),
+                            allow_device_cmyk,
+                        )));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
                         if tagging_enabled {
@@ -901,43 +973,33 @@ pub fn emit_pdf_with_metadata(
                         }
                     }
                 }
-                DrawCommand::FillLinearGradient {
-                    rect,
-                    radii,
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    stops,
-                    repeating,
-                    tag,
-                } => {
-                    if stops.len() < 2 {
+                DrawCommand::FillLinearGradient(g) => {
+                    if g.stops.len() < 2 {
                         continue;
                     }
-                    if let Some(path) = build_box_path(*rect, *radii) {
+                    if let Some(path) = build_box_path(g.rect, g.radii) {
                         let grad = LinearGradient {
-                            x1: x1.raw(),
-                            y1: y1.raw(),
-                            x2: x2.raw(),
-                            y2: y2.raw(),
+                            x1: g.x1.raw(),
+                            y1: g.y1.raw(),
+                            x2: g.x2.raw(),
+                            y2: g.y2.raw(),
                             transform: Transform::identity(),
-                            spread_method: if *repeating {
+                            spread_method: if g.repeating {
                                 SpreadMethod::Repeat
                             } else {
                                 SpreadMethod::Pad
                             },
-                            stops: make_gradient_stops(stops),
+                            stops: make_gradient_stops(&g.stops),
                             anti_alias: true,
                         };
                         if tagging_enabled {
                             let krect = KrillaRect::from_xywh(
-                                rect.x.raw(),
-                                rect.y.raw(),
-                                rect.width.raw(),
-                                rect.height.raw(),
+                                g.rect.x.raw(),
+                                g.rect.y.raw(),
+                                g.rect.width.raw(),
+                                g.rect.height.raw(),
                             );
-                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                            surface.start_tagged(make_artifact_content_tag(g.tag, krect));
                         }
                         surface.set_fill(Some(Fill {
                             paint: grad.into(),
@@ -951,21 +1013,11 @@ pub fn emit_pdf_with_metadata(
                         }
                     }
                 }
-                DrawCommand::FillRadialGradient {
-                    rect,
-                    radii,
-                    cx,
-                    cy,
-                    rx,
-                    ry,
-                    stops,
-                    repeating,
-                    tag,
-                } => {
-                    if stops.len() < 2 || rx.raw() <= 0.0 || ry.raw() <= 0.0 {
+                DrawCommand::FillRadialGradient(g) => {
+                    if g.stops.len() < 2 || g.rx.raw() <= 0.0 || g.ry.raw() <= 0.0 {
                         continue;
                     }
-                    if let Some(path) = build_box_path(*rect, *radii) {
+                    if let Some(path) = build_box_path(g.rect, g.radii) {
                         let grad = RadialGradient {
                             fx: 0.0,
                             fy: 0.0,
@@ -974,29 +1026,29 @@ pub fn emit_pdf_with_metadata(
                             cy: 0.0,
                             cr: 1.0,
                             transform: Transform::from_row(
-                                rx.raw(),
+                                g.rx.raw(),
                                 0.0,
                                 0.0,
-                                ry.raw(),
-                                cx.raw(),
-                                cy.raw(),
+                                g.ry.raw(),
+                                g.cx.raw(),
+                                g.cy.raw(),
                             ),
-                            spread_method: if *repeating {
+                            spread_method: if g.repeating {
                                 SpreadMethod::Repeat
                             } else {
                                 SpreadMethod::Pad
                             },
-                            stops: make_gradient_stops(stops),
+                            stops: make_gradient_stops(&g.stops),
                             anti_alias: true,
                         };
                         if tagging_enabled {
                             let krect = KrillaRect::from_xywh(
-                                rect.x.raw(),
-                                rect.y.raw(),
-                                rect.width.raw(),
-                                rect.height.raw(),
+                                g.rect.x.raw(),
+                                g.rect.y.raw(),
+                                g.rect.width.raw(),
+                                g.rect.height.raw(),
                             );
-                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                            surface.start_tagged(make_artifact_content_tag(g.tag, krect));
                         }
                         surface.set_fill(Some(Fill {
                             paint: grad.into(),
@@ -1010,46 +1062,37 @@ pub fn emit_pdf_with_metadata(
                         }
                     }
                 }
-                DrawCommand::FillConicGradient {
-                    rect,
-                    radii,
-                    cx,
-                    cy,
-                    start_angle_deg,
-                    stops,
-                    repeating,
-                    tag,
-                } => {
-                    if stops.len() < 2 {
+                DrawCommand::FillConicGradient(g) => {
+                    if g.stops.len() < 2 {
                         continue;
                     }
-                    if let Some(path) = build_box_path(*rect, *radii) {
+                    if let Some(path) = build_box_path(g.rect, g.radii) {
                         let grad = SweepGradient {
-                            cx: cx.raw(),
-                            cy: cy.raw(),
+                            cx: g.cx.raw(),
+                            cy: g.cy.raw(),
                             start_angle: 0.0,
                             end_angle: 360.0,
                             transform: Transform::from_rotate_at(
-                                start_angle_deg - 90.0,
-                                cx.raw(),
-                                cy.raw(),
+                                g.start_angle_deg - 90.0,
+                                g.cx.raw(),
+                                g.cy.raw(),
                             ),
-                            spread_method: if *repeating {
+                            spread_method: if g.repeating {
                                 SpreadMethod::Repeat
                             } else {
                                 SpreadMethod::Pad
                             },
-                            stops: make_gradient_stops(stops),
+                            stops: make_gradient_stops(&g.stops),
                             anti_alias: true,
                         };
                         if tagging_enabled {
                             let krect = KrillaRect::from_xywh(
-                                rect.x.raw(),
-                                rect.y.raw(),
-                                rect.width.raw(),
-                                rect.height.raw(),
+                                g.rect.x.raw(),
+                                g.rect.y.raw(),
+                                g.rect.width.raw(),
+                                g.rect.height.raw(),
                             );
-                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                            surface.start_tagged(make_artifact_content_tag(g.tag, krect));
                         }
                         surface.set_fill(Some(Fill {
                             paint: grad.into(),
@@ -1063,30 +1106,24 @@ pub fn emit_pdf_with_metadata(
                         }
                     }
                 }
-                DrawCommand::FillRoundedRing {
-                    outer_rect,
-                    outer_radii,
-                    inner_rect,
-                    inner_radii,
-                    color,
-                    tag,
-                } => {
-                    if color.a == 0 {
+                DrawCommand::FillRoundedRing(r) => {
+                    if r.color.a == 0 {
                         continue;
                     }
                     if let Some(path) =
-                        build_ring_path(*outer_rect, *outer_radii, *inner_rect, *inner_radii)
+                        build_ring_path(r.outer_rect, r.outer_radii, r.inner_rect, r.inner_radii)
                     {
                         if tagging_enabled {
                             let krect = KrillaRect::from_xywh(
-                                outer_rect.x.raw(),
-                                outer_rect.y.raw(),
-                                outer_rect.width.raw(),
-                                outer_rect.height.raw(),
+                                r.outer_rect.x.raw(),
+                                r.outer_rect.y.raw(),
+                                r.outer_rect.width.raw(),
+                                r.outer_rect.height.raw(),
                             );
-                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                            surface.start_tagged(make_artifact_content_tag(r.tag, krect));
                         }
-                        let mut fill = make_fill(*color, active_cmyk, allow_device_cmyk);
+                        let mut fill =
+                            make_fill(r.color, r.cmyk.as_deref().copied(), allow_device_cmyk);
                         fill.rule = FillRule::EvenOdd;
                         surface.set_fill(Some(fill));
                         surface.set_stroke(None);
@@ -1102,6 +1139,7 @@ pub fn emit_pdf_with_metadata(
                     width,
                     style,
                     color,
+                    cmyk,
                     tag,
                 } => {
                     if color.a == 0
@@ -1125,7 +1163,7 @@ pub fn emit_pdf_with_metadata(
                             *color,
                             width.raw(),
                             *style,
-                            active_cmyk,
+                            cmyk.as_deref().copied(),
                             allow_device_cmyk,
                         )));
                         surface.draw_path(&path);
@@ -1142,6 +1180,7 @@ pub fn emit_pdf_with_metadata(
                     width,
                     style,
                     color,
+                    cmyk,
                     tag,
                 } => {
                     if color.a == 0
@@ -1162,7 +1201,7 @@ pub fn emit_pdf_with_metadata(
                             *color,
                             width.raw(),
                             *style,
-                            active_cmyk,
+                            cmyk.as_deref().copied(),
                             allow_device_cmyk,
                         )));
                         surface.draw_path(&path);
@@ -1206,25 +1245,26 @@ pub fn emit_pdf_with_metadata(
                     }
                 }
                 DrawCommand::DrawGlyphRun { x, y, run, tag } => {
-                    if run.color.a == 0 || run.glyphs.is_empty() || run.font_size.raw() <= 0.0 {
+                    let run_data = run.data.as_ref();
+                    if run.color.a == 0
+                        || run_data.glyphs.is_empty()
+                        || run_data.font_size.raw() <= 0.0
+                    {
                         continue;
                     }
                     let font = resolve_krilla_font(
-                        &run.font,
+                        &run_data.font,
                         &mut blob_hashes,
                         &mut static_font_cache,
                         &mut font_cache,
                     )?;
-                    let font_size = run.font_size.raw();
+                    let font_size = run_data.font_size.raw();
                     let inv_font_size = 1.0 / font_size;
-                    let glyphs: Vec<PdfGlyph<'_>> = run
-                        .glyphs
-                        .iter()
-                        .map(|g| PdfGlyph {
-                            glyph: g,
-                            inv_font_size,
-                        })
-                        .collect();
+                    glyph_buf.clear();
+                    glyph_buf.extend(run_data.glyphs.iter().map(|g| PdfGlyph {
+                        glyph: g,
+                        inv_font_size,
+                    }));
 
                     if tagging_enabled {
                         match *tag {
@@ -1248,15 +1288,15 @@ pub fn emit_pdf_with_metadata(
 
                     surface.set_fill(Some(make_fill(
                         run.color,
-                        active_cmyk.or(run.cmyk_color),
+                        run.cmyk_color.as_deref().copied(),
                         allow_device_cmyk,
                     )));
                     surface.set_stroke(None);
                     surface.draw_glyphs(
                         Point::from_xy(x.raw(), y.raw()),
-                        &glyphs,
+                        &glyph_buf,
                         font,
-                        &run.text,
+                        &run_data.text,
                         font_size,
                         false,
                     );
@@ -1302,7 +1342,7 @@ pub fn emit_pdf_with_metadata(
                     }
 
                     let mut pushed_clip = false;
-                    if let Some(clip) = clip_rect
+                    if let Some(clip) = clip_rect.as_deref()
                         && let Some(kclip) = KrillaRect::from_xywh(
                             clip.x.raw(),
                             clip.y.raw(),
@@ -1323,42 +1363,42 @@ pub fn emit_pdf_with_metadata(
 
                     match source {
                         ImageSource::Png(bytes) => {
-                            let key =
-                                ImageCacheKey::new(ImageCacheKind::Png, bytes, interpolate_images);
+                            let key = resolve_image_cache_key(
+                                ImageCacheKind::Png,
+                                bytes,
+                                interpolate_images,
+                                &mut image_ptr_keys,
+                            );
                             let cached = image_cache.entry(key).or_insert_with(|| {
-                                KrillaImage::from_png(
-                                    Data::from(Arc::clone(bytes)),
-                                    interpolate_images,
-                                )
-                                .ok()
+                                decode_raster_image(ImageCacheKind::Png, bytes, interpolate_images)
                             });
                             if let Some(image) = cached {
                                 surface.draw_image(image.clone(), size);
                             }
                         }
                         ImageSource::Jpeg(bytes) => {
-                            let key =
-                                ImageCacheKey::new(ImageCacheKind::Jpeg, bytes, interpolate_images);
+                            let key = resolve_image_cache_key(
+                                ImageCacheKind::Jpeg,
+                                bytes,
+                                interpolate_images,
+                                &mut image_ptr_keys,
+                            );
                             let cached = image_cache.entry(key).or_insert_with(|| {
-                                KrillaImage::from_jpeg(
-                                    Data::from(Arc::clone(bytes)),
-                                    interpolate_images,
-                                )
-                                .ok()
+                                decode_raster_image(ImageCacheKind::Jpeg, bytes, interpolate_images)
                             });
                             if let Some(image) = cached {
                                 surface.draw_image(image.clone(), size);
                             }
                         }
                         ImageSource::Webp(bytes) => {
-                            let key =
-                                ImageCacheKey::new(ImageCacheKind::Webp, bytes, interpolate_images);
+                            let key = resolve_image_cache_key(
+                                ImageCacheKind::Webp,
+                                bytes,
+                                interpolate_images,
+                                &mut image_ptr_keys,
+                            );
                             let cached = image_cache.entry(key).or_insert_with(|| {
-                                KrillaImage::from_webp(
-                                    Data::from(Arc::clone(bytes)),
-                                    interpolate_images,
-                                )
-                                .ok()
+                                decode_raster_image(ImageCacheKind::Webp, bytes, interpolate_images)
                             });
                             if let Some(image) = cached {
                                 surface.draw_image(image.clone(), size);
@@ -1366,20 +1406,11 @@ pub fn emit_pdf_with_metadata(
                         }
                         ImageSource::Svg(bytes) => {
                             let resolved = resolve_svg_fontdb(metadata, &mut custom_svg_fontdb);
-                            let key = SvgCacheKey::new(bytes, resolved.identity);
-                            let cached = svg_cache.entry(key).or_insert_with(|| {
-                                let opts = usvg::Options {
-                                    fontdb: Arc::clone(&resolved.db),
-                                    ..usvg::Options::default()
-                                };
-                                let rewritten = if resolved.aliases.is_empty() {
-                                    None
-                                } else {
-                                    rewrite_svg_font_family_aliases(bytes, &resolved.aliases)
-                                };
-                                let parse_bytes = rewritten.as_deref().unwrap_or(bytes);
-                                usvg::Tree::from_data(parse_bytes, &opts).ok().map(Arc::new)
-                            });
+                            let key =
+                                resolve_svg_cache_key(bytes, resolved.identity, &mut svg_ptr_keys);
+                            let cached = svg_cache
+                                .entry(key)
+                                .or_insert_with(|| decode_svg_tree(bytes, resolved));
                             if let Some(tree) = cached {
                                 let _ = surface.draw_svg(tree, size, SvgSettings::default());
                             }
@@ -1429,9 +1460,6 @@ pub fn emit_pdf_with_metadata(
                     if clip_stack.pop() == Some(true) {
                         surface.pop();
                     }
-                }
-                DrawCommand::SetActiveCmyk(cmyk) => {
-                    active_cmyk = *cmyk;
                 }
                 DrawCommand::PushOpacity(o) => {
                     let clamped = o.clamp(0.0, 1.0);
@@ -1619,6 +1647,7 @@ pub fn emit_pdf_with_metadata(
             .modification_date
             .or(effective_creation_date)
             .map(PdfDateTime::to_krilla);
+        let shared_data: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(Arc::clone(&att.data));
         let embedded = EmbeddedFile {
             path: filename.to_owned(),
             mime_type,
@@ -1629,7 +1658,7 @@ pub fn emit_pdf_with_metadata(
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             association_kind: att.relationship.to_krilla(),
-            data: Data::from(att.data.clone()),
+            data: Data::from(shared_data),
             modification_date,
             compress: att.compress,
             location: None,
@@ -2268,11 +2297,7 @@ fn resolve_krilla_font(
     let key: FontCacheKey = (
         content_hash,
         font_ref.index,
-        font_ref
-            .variations
-            .iter()
-            .map(|(tag, val)| (*tag, val.to_bits()))
-            .collect(),
+        FontVariationsKey::from_slice(&font_ref.variations),
     );
 
     if let Some(existing) = cache.get(&key) {
@@ -2344,6 +2369,161 @@ impl SvgCacheKey {
     }
 }
 
+/// Resolves a content-addressed [`ImageCacheKey`] with an O(1) pointer fast path per
+/// `Arc<Vec<u8>>` buffer so tiled backgrounds and repeated logos hash each buffer once
+/// while still deduplicating identical content across distinct allocations.
+fn resolve_image_cache_key(
+    kind: ImageCacheKind,
+    bytes: &Arc<Vec<u8>>,
+    interpolate: bool,
+    ptr_keys: &mut HashMap<(ImageCacheKind, usize), ImageCacheKey>,
+) -> ImageCacheKey {
+    let ptr = Arc::as_ptr(bytes) as usize;
+    *ptr_keys
+        .entry((kind, ptr))
+        .or_insert_with(|| ImageCacheKey::new(kind, bytes, interpolate))
+}
+
+/// Resolves a content-addressed [`SvgCacheKey`] with an O(1) pointer fast path per
+/// `Arc<Vec<u8>>` buffer.
+fn resolve_svg_cache_key(
+    bytes: &Arc<Vec<u8>>,
+    db_identity: u64,
+    ptr_keys: &mut HashMap<usize, SvgCacheKey>,
+) -> SvgCacheKey {
+    let ptr = Arc::as_ptr(bytes) as usize;
+    *ptr_keys
+        .entry(ptr)
+        .or_insert_with(|| SvgCacheKey::new(bytes, db_identity))
+}
+
+fn decode_raster_image(
+    kind: ImageCacheKind,
+    bytes: &Arc<Vec<u8>>,
+    interpolate: bool,
+) -> Option<KrillaImage> {
+    let data = Data::from(Arc::clone(bytes));
+    match kind {
+        ImageCacheKind::Png => KrillaImage::from_png(data, interpolate).ok(),
+        ImageCacheKind::Jpeg => KrillaImage::from_jpeg(data, interpolate).ok(),
+        ImageCacheKind::Webp => KrillaImage::from_webp(data, interpolate).ok(),
+    }
+}
+
+fn decode_svg_tree(bytes: &[u8], resolved: &ResolvedSvgFontDb) -> Option<Arc<usvg::Tree>> {
+    let opts = usvg::Options {
+        fontdb: Arc::clone(&resolved.db),
+        ..usvg::Options::default()
+    };
+    let rewritten = if resolved.aliases.is_empty() {
+        None
+    } else {
+        rewrite_svg_font_family_aliases(bytes, &resolved.aliases)
+    };
+    let parse_bytes = rewritten.as_deref().unwrap_or(bytes);
+    usvg::Tree::from_data(parse_bytes, &opts).ok().map(Arc::new)
+}
+
+/// Collects unique raster images and inline SVGs across all pages and decodes them in
+/// parallel via Rayon before the sequential `krilla::Document` emission loop, preserving
+/// 100% deterministic PDF object ordering.
+#[cfg(feature = "parallel")]
+#[allow(clippy::too_many_arguments)]
+fn predecode_media_parallel(
+    pages: &[PageDisplayList],
+    metadata: &PdfDocumentMetadata,
+    interpolate_images: bool,
+    custom_svg_fontdb: &mut Option<ResolvedSvgFontDb>,
+    image_ptr_keys: &mut HashMap<(ImageCacheKind, usize), ImageCacheKey>,
+    image_cache: &mut HashMap<ImageCacheKey, Option<KrillaImage>>,
+    svg_ptr_keys: &mut HashMap<usize, SvgCacheKey>,
+    svg_cache: &mut HashMap<SvgCacheKey, Option<Arc<usvg::Tree>>>,
+) {
+    let mut seen_raster_keys: HashSet<ImageCacheKey> = HashSet::new();
+    let mut unique_rasters: Vec<(ImageCacheKey, ImageCacheKind, &Arc<Vec<u8>>)> = Vec::new();
+    let mut seen_svg_keys: HashSet<SvgCacheKey> = HashSet::new();
+    let mut unique_svgs: Vec<(SvgCacheKey, &Arc<Vec<u8>>)> = Vec::new();
+    let mut svg_db_identity: Option<u64> = None;
+
+    for page in pages {
+        for cmd in &page.commands {
+            let DrawCommand::DrawImage { rect, source, .. } = cmd else {
+                continue;
+            };
+            if KrillaSize::from_wh(rect.width.raw(), rect.height.raw()).is_none() {
+                continue;
+            }
+            match source {
+                ImageSource::Png(bytes) => {
+                    let key = resolve_image_cache_key(
+                        ImageCacheKind::Png,
+                        bytes,
+                        interpolate_images,
+                        image_ptr_keys,
+                    );
+                    if seen_raster_keys.insert(key) {
+                        unique_rasters.push((key, ImageCacheKind::Png, bytes));
+                    }
+                }
+                ImageSource::Jpeg(bytes) => {
+                    let key = resolve_image_cache_key(
+                        ImageCacheKind::Jpeg,
+                        bytes,
+                        interpolate_images,
+                        image_ptr_keys,
+                    );
+                    if seen_raster_keys.insert(key) {
+                        unique_rasters.push((key, ImageCacheKind::Jpeg, bytes));
+                    }
+                }
+                ImageSource::Webp(bytes) => {
+                    let key = resolve_image_cache_key(
+                        ImageCacheKind::Webp,
+                        bytes,
+                        interpolate_images,
+                        image_ptr_keys,
+                    );
+                    if seen_raster_keys.insert(key) {
+                        unique_rasters.push((key, ImageCacheKind::Webp, bytes));
+                    }
+                }
+                ImageSource::Svg(bytes) => {
+                    let identity = *svg_db_identity.get_or_insert_with(|| {
+                        resolve_svg_fontdb(metadata, custom_svg_fontdb).identity
+                    });
+                    let key = resolve_svg_cache_key(bytes, identity, svg_ptr_keys);
+                    if seen_svg_keys.insert(key) {
+                        unique_svgs.push((key, bytes));
+                    }
+                }
+            }
+        }
+    }
+
+    if unique_rasters.len() >= 2 {
+        let decoded: Vec<(ImageCacheKey, Option<KrillaImage>)> = unique_rasters
+            .into_par_iter()
+            .map(|(key, kind, bytes)| (key, decode_raster_image(kind, bytes, interpolate_images)))
+            .collect();
+        image_cache.reserve(decoded.len());
+        for (key, img) in decoded {
+            image_cache.insert(key, img);
+        }
+    }
+
+    if unique_svgs.len() >= 2 {
+        let resolved = resolve_svg_fontdb(metadata, custom_svg_fontdb);
+        let decoded: Vec<(SvgCacheKey, Option<Arc<usvg::Tree>>)> = unique_svgs
+            .into_par_iter()
+            .map(|(key, bytes)| (key, decode_svg_tree(bytes, resolved)))
+            .collect();
+        svg_cache.reserve(decoded.len());
+        for (key, tree) in decoded {
+            svg_cache.insert(key, tree);
+        }
+    }
+}
+
 /// Deterministic 128-bit FNV-1a hash (platform-independent, zero-unsafe).
 fn fnv1a_128(bytes: &[u8]) -> u128 {
     const OFFSET_BASIS: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
@@ -2356,20 +2536,75 @@ fn fnv1a_128(bytes: &[u8]) -> u128 {
     hash
 }
 
-fn fnv1a_64_blob(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-#[derive(Clone)]
 struct ResolvedSvgFontDb {
     db: Arc<usvg::fontdb::Database>,
     aliases: Vec<(String, String)>,
     identity: u64,
+}
+
+#[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+fn promote_generic_system_faces(db: usvg::fontdb::Database) -> usvg::fontdb::Database {
+    use usvg::fontdb::{Family, Source};
+
+    let serif = db.family_name(&Family::Serif).to_owned();
+    let sans = db.family_name(&Family::SansSerif).to_owned();
+    let mono = db.family_name(&Family::Monospace).to_owned();
+    let cursive = db.family_name(&Family::Cursive).to_owned();
+    let fantasy = db.family_name(&Family::Fantasy).to_owned();
+
+    let mut target_families: Vec<&str> = Vec::with_capacity(3);
+    for fam in [sans.as_str(), serif.as_str(), mono.as_str()] {
+        if !fam.is_empty()
+            && !target_families
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(fam))
+        {
+            target_families.push(fam);
+        }
+    }
+    if target_families.is_empty() {
+        return db;
+    }
+
+    let mut file_cache: HashMap<std::path::PathBuf, Arc<dyn AsRef<[u8]> + Send + Sync>> =
+        HashMap::new();
+    let mut rebuilt = usvg::fontdb::Database::new();
+    for face in db.faces() {
+        let mut info = face.clone();
+        if let Source::File(ref path) = face.source
+            && face.families.iter().any(|(name, _)| {
+                target_families
+                    .iter()
+                    .any(|target| name.eq_ignore_ascii_case(target))
+            })
+        {
+            if let Some(cached) = file_cache.get(path) {
+                info.source = Source::Binary(Arc::clone(cached));
+            } else if let Ok(bytes) = std::fs::read(path) {
+                let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes);
+                file_cache.insert(path.clone(), Arc::clone(&shared));
+                info.source = Source::Binary(shared);
+            }
+        }
+        rebuilt.push_face_info(info);
+    }
+
+    if !serif.is_empty() {
+        rebuilt.set_serif_family(serif);
+    }
+    if !sans.is_empty() {
+        rebuilt.set_sans_serif_family(sans);
+    }
+    if !mono.is_empty() {
+        rebuilt.set_monospace_family(mono);
+    }
+    if !cursive.is_empty() {
+        rebuilt.set_cursive_family(cursive);
+    }
+    if !fantasy.is_empty() {
+        rebuilt.set_fantasy_family(fantasy);
+    }
+    rebuilt
 }
 
 fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
@@ -2379,7 +2614,7 @@ fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
         let db = {
             let mut db = usvg::fontdb::Database::new();
             db.load_system_fonts();
-            db
+            promote_generic_system_faces(db)
         };
         #[cfg(not(all(feature = "system-fonts", not(target_arch = "wasm32"))))]
         let db = usvg::fontdb::Database::new();
@@ -2387,92 +2622,103 @@ fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     })
 }
 
-fn resolve_svg_fontdb(
+fn resolve_svg_fontdb<'a>(
     metadata: &PdfDocumentMetadata,
-    cache: &mut Option<ResolvedSvgFontDb>,
-) -> ResolvedSvgFontDb {
-    if metadata.svg_fonts.is_empty()
-        && metadata.svg_font_aliases.is_empty()
-        && !metadata.svg_disable_system_fonts
-    {
-        return ResolvedSvgFontDb {
-            db: Arc::clone(shared_svg_fontdb()),
-            aliases: Vec::new(),
-            identity: 0,
+    cache: &'a mut Option<ResolvedSvgFontDb>,
+) -> &'a ResolvedSvgFontDb {
+    cache.get_or_insert_with(|| {
+        if metadata.svg_fonts.is_empty()
+            && metadata.svg_font_aliases.is_empty()
+            && !metadata.svg_disable_system_fonts
+        {
+            return ResolvedSvgFontDb {
+                db: Arc::clone(shared_svg_fontdb()),
+                aliases: Vec::new(),
+                identity: 0,
+            };
+        }
+
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        let mut db = if metadata.svg_disable_system_fonts {
+            usvg::fontdb::Database::new()
+        } else {
+            (**shared_svg_fontdb()).clone()
         };
-    }
-    cache
-        .get_or_insert_with(|| {
-            let mut db = usvg::fontdb::Database::new();
-            #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
-            if !metadata.svg_disable_system_fonts {
-                db.load_system_fonts();
+        #[cfg(not(all(feature = "system-fonts", not(target_arch = "wasm32"))))]
+        let mut db = usvg::fontdb::Database::new();
+
+        let mut first_family: Option<String> = None;
+        let mut ptr_hashes: HashMap<usize, (usize, u64)> = HashMap::new();
+        let mut loaded_families: HashMap<(usize, u64), String> = HashMap::new();
+
+        let mut blob_key_for = |blob: &Arc<[u8]>| -> (usize, u64) {
+            let ptr = Arc::as_ptr(blob).cast::<u8>() as usize;
+            *ptr_hashes
+                .entry(ptr)
+                .or_insert_with(|| (blob.len(), fnv1a_64(blob)))
+        };
+
+        for blob in &metadata.svg_fonts {
+            let blob_key = blob_key_for(blob);
+            if loaded_families.contains_key(&blob_key) {
+                continue;
             }
-            let mut first_family: Option<String> = None;
-            let mut loaded_families: HashMap<(usize, u64), String> = HashMap::new();
-            for blob in &metadata.svg_fonts {
-                let blob_key = (blob.len(), fnv1a_64_blob(blob));
-                if loaded_families.contains_key(&blob_key) {
-                    continue;
-                }
-                let ids =
-                    db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(blob.to_vec())));
-                if let Some(face) = ids.first().and_then(|id| db.face(*id))
-                    && let Some((name, _)) = face.families.first()
-                {
-                    if first_family.is_none() {
-                        first_family = Some(name.clone());
-                    }
-                    loaded_families.insert(blob_key, name.clone());
-                }
-            }
-            let mut aliases: Vec<(String, String)> = Vec::new();
-            for (alias, blob) in &metadata.svg_font_aliases {
-                let trimmed = alias.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let blob_key = (blob.len(), fnv1a_64_blob(blob));
-                let real_name = if let Some(name) = loaded_families.get(&blob_key) {
-                    Some(name.clone())
-                } else {
-                    let ids =
-                        db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(blob.to_vec())));
-                    ids.first()
-                        .and_then(|id| db.face(*id))
-                        .and_then(|face| face.families.first())
-                        .map(|(name, _)| {
-                            if first_family.is_none() {
-                                first_family = Some(name.clone());
-                            }
-                            loaded_families.insert(blob_key, name.clone());
-                            name.clone()
-                        })
-                };
-                if let Some(real) = real_name
-                    && !trimmed.eq_ignore_ascii_case(&real)
-                    && !aliases
-                        .iter()
-                        .any(|(existing, _)| existing.eq_ignore_ascii_case(trimmed))
-                {
-                    aliases.push((trimmed.to_string(), real));
-                }
-            }
-            if let Some(fam) = first_family
-                && (metadata.svg_disable_system_fonts
-                    || !cfg!(all(feature = "system-fonts", not(target_arch = "wasm32"))))
+            let ids = db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(Arc::clone(blob))));
+            if let Some(face) = ids.first().and_then(|id| db.face(*id))
+                && let Some((name, _)) = face.families.first()
             {
-                db.set_sans_serif_family(fam.clone());
-                db.set_serif_family(fam.clone());
-                db.set_monospace_family(fam);
+                if first_family.is_none() {
+                    first_family = Some(name.clone());
+                }
+                loaded_families.insert(blob_key, name.clone());
             }
-            ResolvedSvgFontDb {
-                db: Arc::new(db),
-                aliases,
-                identity: 1,
+        }
+        let mut aliases: Vec<(String, String)> = Vec::new();
+        for (alias, blob) in &metadata.svg_font_aliases {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                continue;
             }
-        })
-        .clone()
+            let blob_key = blob_key_for(blob);
+            let real_name = if let Some(name) = loaded_families.get(&blob_key) {
+                Some(name.clone())
+            } else {
+                let ids =
+                    db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(Arc::clone(blob))));
+                ids.first()
+                    .and_then(|id| db.face(*id))
+                    .and_then(|face| face.families.first())
+                    .map(|(name, _)| {
+                        if first_family.is_none() {
+                            first_family = Some(name.clone());
+                        }
+                        loaded_families.insert(blob_key, name.clone());
+                        name.clone()
+                    })
+            };
+            if let Some(real) = real_name
+                && !trimmed.eq_ignore_ascii_case(&real)
+                && !aliases
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(trimmed))
+            {
+                aliases.push((trimmed.to_string(), real));
+            }
+        }
+        if let Some(fam) = first_family
+            && (metadata.svg_disable_system_fonts
+                || !cfg!(all(feature = "system-fonts", not(target_arch = "wasm32"))))
+        {
+            db.set_sans_serif_family(fam.clone());
+            db.set_serif_family(fam.clone());
+            db.set_monospace_family(fam);
+        }
+        ResolvedSvgFontDb {
+            db: Arc::new(db),
+            aliases,
+            identity: 1,
+        }
+    })
 }
 
 /// Rewrites CSS `font-family` attributes and `<style>` declarations inside an SVG
@@ -3087,6 +3333,7 @@ mod tests {
                         height: Pt(40.0),
                     },
                     color: Color::rgb(37, 99, 235),
+                    cmyk: None,
                     tag: FragmentTag::None,
                 },
                 DrawCommand::FillRoundedRect {
@@ -3098,6 +3345,7 @@ mod tests {
                     },
                     radii: CornerRadii::uniform(Pt(6.0)),
                     color: Color::rgb(241, 245, 249),
+                    cmyk: None,
                     tag: FragmentTag::None,
                 },
                 DrawCommand::StrokeRoundedRect {
@@ -3111,6 +3359,7 @@ mod tests {
                     width: Pt(1.0),
                     style: BorderStyle::Solid,
                     color: Color::rgb(148, 163, 184),
+                    cmyk: None,
                     tag: FragmentTag::None,
                 },
                 DrawCommand::DrawImage {
@@ -3134,6 +3383,7 @@ mod tests {
                     width: Pt(1.5),
                     style: BorderStyle::Dashed,
                     color: Color::BLACK,
+                    cmyk: None,
                     tag: FragmentTag::None,
                 },
             ],
@@ -3367,5 +3617,99 @@ mod tests {
             build_clip_path(box_rect, &poly_tiny).is_some(),
             "degenerate polygon must clip out element"
         );
+    }
+
+    #[test]
+    fn pointer_fast_path_preserves_content_hash_deduplication() {
+        let mut ptr_keys = HashMap::new();
+        let buf_a = Arc::new(b"identical-png-bytes".to_vec());
+        let buf_a_clone = Arc::clone(&buf_a);
+        let buf_b = Arc::new(b"identical-png-bytes".to_vec());
+        let buf_c = Arc::new(b"different-png-bytes".to_vec());
+
+        let k1 = resolve_image_cache_key(ImageCacheKind::Png, &buf_a, true, &mut ptr_keys);
+        let k2 = resolve_image_cache_key(ImageCacheKind::Png, &buf_a_clone, true, &mut ptr_keys);
+        let k3 = resolve_image_cache_key(ImageCacheKind::Png, &buf_b, true, &mut ptr_keys);
+        let k4 = resolve_image_cache_key(ImageCacheKind::Png, &buf_c, true, &mut ptr_keys);
+
+        assert_eq!(k1, k2);
+        assert_eq!(
+            k1, k3,
+            "distinct Arc buffers with identical bytes must share cache key"
+        );
+        assert_ne!(k1, k4);
+        assert_eq!(ptr_keys.len(), 3, "only unique Arc pointers inserted");
+    }
+
+    #[test]
+    fn font_variations_key_handles_inline_and_heap_axes() {
+        let empty = FontVariationsKey::from_slice(&[]);
+        let wght = FontVariationsKey::from_slice(&[(*b"wght", 700.0)]);
+        let wght_same = FontVariationsKey::from_slice(&[(*b"wght", 700.0)]);
+        let wght_other = FontVariationsKey::from_slice(&[(*b"wght", 400.0)]);
+        let four = FontVariationsKey::from_slice(&[
+            (*b"wght", 700.0),
+            (*b"wdth", 100.0),
+            (*b"ital", 1.0),
+            (*b"opsz", 14.0),
+        ]);
+        let five = FontVariationsKey::from_slice(&[
+            (*b"wght", 700.0),
+            (*b"wdth", 100.0),
+            (*b"ital", 1.0),
+            (*b"opsz", 14.0),
+            (*b"GRAD", 0.0),
+        ]);
+
+        assert!(matches!(empty, FontVariationsKey::Inline { len: 0, .. }));
+        assert!(matches!(four, FontVariationsKey::Inline { len: 4, .. }));
+        assert!(matches!(five, FontVariationsKey::Heap(_)));
+        assert_eq!(wght, wght_same);
+        assert_ne!(wght, wght_other);
+        assert_ne!(four, five);
+    }
+
+    #[test]
+    fn pdf_attachment_shares_arc_payload_zero_copy() {
+        let payload: Arc<[u8]> = Arc::from(b"<Invoice/>".as_slice());
+        let att = PdfAttachment::from_shared("invoice.xml", Arc::clone(&payload));
+        let cloned = att.clone();
+        assert!(Arc::ptr_eq(&payload, &att.data));
+        assert!(Arc::ptr_eq(&att.data, &cloned.data));
+    }
+
+    #[test]
+    fn multi_svg_emission_is_deterministic() {
+        let mut cmds = Vec::new();
+        for i in 0..6 {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" viewBox="0 0 80 40"><rect x="2" y="2" width="{}" height="36" fill="#2563eb"/></svg>"##,
+                20 + i * 8
+            );
+            cmds.push(DrawCommand::DrawImage {
+                rect: Rect {
+                    x: Pt(20.0),
+                    y: Pt(20.0 + (i as f32) * 50.0),
+                    width: Pt(80.0),
+                    height: Pt(40.0),
+                },
+                clip_rect: None,
+                source: ImageSource::Svg(Arc::new(svg.into_bytes())),
+                tag: FragmentTag::None,
+            });
+        }
+        let page = PageDisplayList {
+            page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
+            size: PageSize::A4,
+            trim_box: None,
+            bleed_box: None,
+            links: Vec::new(),
+            commands: cmds,
+        };
+        let pdf1 = emit_pdf(std::slice::from_ref(&page)).unwrap();
+        let pdf2 = emit_pdf(&[page]).unwrap();
+        assert_eq!(pdf1, pdf2);
     }
 }

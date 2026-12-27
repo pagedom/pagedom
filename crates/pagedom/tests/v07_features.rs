@@ -526,7 +526,7 @@ fn empty_cells_hide_line_clamp_and_background_origin() {
         .commands
         .iter()
         .find_map(|cmd| match cmd {
-            DrawCommand::FillLinearGradient { rect, x1, x2, .. } => Some((*rect, *x1, *x2)),
+            DrawCommand::FillLinearGradient(g) => Some((g.rect, g.x1, g.x2)),
             _ => None,
         })
         .expect("linear gradient command");
