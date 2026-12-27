@@ -225,7 +225,9 @@ pub(crate) fn resolve_deferred_toc_lines(
         };
 
         // Shape the left-hand part within the target line width.
-        let (_, _, _, last_line_w) = *entry.placements.last().unwrap();
+        let Some(&(_, _, _, last_line_w)) = entry.placements.last() else {
+            continue;
+        };
         let mut left_block_style = (*entry.block_style).clone();
         left_block_style.text_align = pagedom_css::TextAlign::Left;
         let left_lines = shape_inline_items_with_indent(
@@ -559,6 +561,7 @@ pub(crate) fn layout_footnote_entry(
         inner_width,
         font_cx,
         layout_cx,
+        None,
     );
     CommittedFootnote {
         height: h.max(0.0),

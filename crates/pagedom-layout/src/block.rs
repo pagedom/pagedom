@@ -2214,6 +2214,7 @@ pub(crate) struct Paginator<'a> {
     block_height_cache: HashMap<(usize, u32, bool), f32>,
     inline_min_height_cache: HashMap<(usize, u32), f32>,
     prefetched_inline_entries: HashMap<(usize, u32), Vec<ShapedLineEntry>>,
+    pub(crate) container_collector: Option<crate::ContainerSizeCollector>,
 }
 
 impl<'a> Paginator<'a> {
@@ -2224,6 +2225,7 @@ impl<'a> Paginator<'a> {
         worker_sync: WorkerFontSync,
         assets: AssetContext<'a>,
         profile: bool,
+        record_containers: bool,
     ) -> Result<Self, LayoutError> {
         if max_pages == 0 {
             return Err(LayoutError::PageBudgetExceeded { limit: 0 });
@@ -2280,9 +2282,11 @@ impl<'a> Paginator<'a> {
             block_height_cache: HashMap::new(),
             inline_min_height_cache: HashMap::new(),
             prefetched_inline_entries: HashMap::new(),
+            container_collector: record_containers.then(crate::ContainerSizeCollector::new),
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_for_columns(
         style_tree: &'a StyleTree,
         col_page_style: PageStyle,
@@ -2291,6 +2295,7 @@ impl<'a> Paginator<'a> {
         font_cx: &'a mut ParleyFontContext,
         worker_sync: WorkerFontSync,
         assets: AssetContext<'a>,
+        record_containers: bool,
     ) -> Self {
         Self {
             pages: vec![PageFragment {
@@ -2342,6 +2347,7 @@ impl<'a> Paginator<'a> {
             block_height_cache: HashMap::new(),
             inline_min_height_cache: HashMap::new(),
             prefetched_inline_entries: HashMap::new(),
+            container_collector: record_containers.then(crate::ContainerSizeCollector::new),
         }
     }
 
@@ -3240,7 +3246,9 @@ impl<'a> Paginator<'a> {
             }
         }
 
-        if style.container_type() != pagedom_css::ContainerType::Normal {
+        if style.container_type() != pagedom_css::ContainerType::Normal
+            && let Some(collector) = self.container_collector.as_mut()
+        {
             let border_h = if self.current_page_idx == block_start_page {
                 (self.cursor_y.raw() - block_start_y.raw()).max(0.0)
             } else {
@@ -3248,7 +3256,7 @@ impl<'a> Paginator<'a> {
                     .max(0.0)
             };
             let content_h = Pt((border_h - top_chrome - bottom_chrome).max(0.0));
-            crate::record_container_box(block.node_id, style, content_width, content_h);
+            collector.record(block.node_id, style, content_width, content_h);
         }
 
         if has_layer {
@@ -3307,6 +3315,7 @@ impl<'a> Paginator<'a> {
                         Pt(pending.static_y.raw() + offset_y),
                         self.font_cx,
                         &mut self.layout_cx,
+                        self.container_collector.as_mut(),
                     );
                     let target_page = scope.page_idx;
                     for (id, ax, ay) in outputs.anchors {
@@ -3780,6 +3789,7 @@ impl<'a> Paginator<'a> {
                                 static_y,
                                 self.font_cx,
                                 &mut self.layout_cx,
+                                self.container_collector.as_mut(),
                             );
                             let page_idx = self.current_page_idx;
                             for (id, ax, ay) in outputs.anchors {
@@ -4021,8 +4031,13 @@ impl<'a> Paginator<'a> {
         mut cur_w: Pt,
         is_root: bool,
     ) -> Result<(), LayoutError> {
-        let Some(mut laid) = layout_float_box(child, cur_w, self.font_cx, &mut self.layout_cx)
-        else {
+        let Some(mut laid) = layout_float_box(
+            child,
+            cur_w,
+            self.font_cx,
+            &mut self.layout_cx,
+            self.container_collector.as_mut(),
+        ) else {
             return Ok(());
         };
         let start_y = if self.page_has_content {
@@ -4956,6 +4971,7 @@ pub(crate) fn layout_tree(
     assets: AssetContext<'_>,
     enable_tagging: bool,
     profile: bool,
+    container_collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
     let total_start = Stopwatch::start_if(profile);
     if doc.max_depth() > max_nesting_depth {
@@ -4991,8 +5007,15 @@ pub(crate) fn layout_tree(
     let root = build_block_tree(doc, style_tree, assets, &tag_map);
     let block_tree_us = t_block_tree.elapsed_us();
 
-    let mut paginator =
-        Paginator::new(style_tree, max_pages, font_cx, worker_sync, assets, profile)?;
+    let mut paginator = Paginator::new(
+        style_tree,
+        max_pages,
+        font_cx,
+        worker_sync,
+        assets,
+        profile,
+        container_collector.is_some(),
+    )?;
     paginator.timings.block_tree_us = block_tree_us;
 
     let t_paginate = Stopwatch::start_if(profile);
@@ -5058,6 +5081,9 @@ pub(crate) fn layout_tree(
     paginator.timings.links_us = t_links.elapsed_us();
     paginator.timings.total_us = total_start.elapsed_us();
 
+    if let (Some(dst), Some(src)) = (container_collector, paginator.container_collector.take()) {
+        dst.extend_from(src);
+    }
     let timings = paginator.timings;
     Ok((
         LayoutDocument {

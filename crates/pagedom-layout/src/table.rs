@@ -790,26 +790,26 @@ fn apply_html_width_attr(doc: &Document, node_id: NodeId, style: &mut Arc<Comput
             .trim()
             .parse::<f32>()
             .ok()
-            .filter(|&pct| pct >= 0.0)
+            .filter(|&pct| pct.is_finite() && pct >= 0.0)
             .map(SizeValue::Percent)
     } else if let Some(px_str) = raw.strip_suffix("px") {
         px_str
             .trim()
             .parse::<f32>()
             .ok()
-            .filter(|&px| px >= 0.0)
+            .filter(|&px| px.is_finite() && px >= 0.0)
             .map(|px| SizeValue::Length(Pt::from_px(px)))
     } else if let Some(pt_str) = raw.strip_suffix("pt") {
         pt_str
             .trim()
             .parse::<f32>()
             .ok()
-            .filter(|&pt| pt >= 0.0)
+            .filter(|&pt| pt.is_finite() && pt >= 0.0)
             .map(|pt| SizeValue::Length(Pt(pt)))
     } else {
         raw.parse::<f32>()
             .ok()
-            .filter(|&px| px >= 0.0)
+            .filter(|&px| px.is_finite() && px >= 0.0)
             .map(|px| SizeValue::Length(Pt::from_px(px)))
     };
     if let Some(width) = parsed {
@@ -1639,12 +1639,14 @@ fn layout_section_cells(
     font_cx: &mut ParleyFontContext,
     worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> LaidOutSection {
     let cache_slice = cache.section_slice_mut(kind, section_idx);
     let compute_cell = |cell: &TableCell,
                         slot: &mut CachedCell,
                         fc: &mut ParleyFontContext,
-                        lc: &mut LayoutContext<TextBrush>|
+                        lc: &mut LayoutContext<TextBrush>,
+                        cell_collector: Option<&mut crate::ContainerSizeCollector>|
      -> (LaidOutCell, f32) {
         let (_, span_w) = geom.cell_span_bounds(cell.col, cell.colspan);
         let bw = cell.style.borders.widths();
@@ -1666,7 +1668,7 @@ fn layout_section_cells(
         let inner_w = Pt((span_w - inset_left - inset_right).max(1.0));
         // Consume `CachedCell` in-place so `parley::Layout` drops immediately on this worker thread.
         let owned_cached = std::mem::replace(slot, CachedCell::Complex);
-        let laid = layout_single_cell(cell, inner_w, owned_cached, fc, lc);
+        let laid = layout_single_cell(cell, inner_w, owned_cached, fc, lc, cell_collector);
         let total_cell_h = laid.content_height + inset_top + inset_bottom;
         (laid, total_cell_h)
     };
@@ -1679,23 +1681,32 @@ fn layout_section_cells(
     {
         let threads = rayon::current_num_threads().max(1);
         let chunk_size = (section.cells.len() / (threads * 2)).max(64);
-        let chunk_vecs: Vec<Vec<(LaidOutCell, f32)>> = section
+        let record_containers = collector.is_some();
+        let chunk_vecs: Vec<_> = section
             .cells
             .par_chunks(chunk_size)
             .zip(cache_slice.par_chunks_mut(chunk_size))
             .map(|(cell_chunk, slot_chunk)| {
                 ws.with_contexts(|fc, lc| {
-                    cell_chunk
+                    let mut local_collector =
+                        record_containers.then(crate::ContainerSizeCollector::new);
+                    let items: Vec<_> = cell_chunk
                         .iter()
                         .zip(slot_chunk.iter_mut())
-                        .map(|(cell, slot)| compute_cell(cell, slot, fc, lc))
-                        .collect()
+                        .map(|(cell, slot)| {
+                            compute_cell(cell, slot, fc, lc, local_collector.as_mut())
+                        })
+                        .collect();
+                    (items, local_collector)
                 })
             })
             .collect();
         let mut flat = Vec::with_capacity(section.cells.len());
-        for chunk in chunk_vecs {
+        for (chunk, local_collector) in chunk_vecs {
             flat.extend(chunk);
+            if let (Some(dst), Some(src)) = (collector.as_deref_mut(), local_collector) {
+                dst.extend_from(src);
+            }
         }
         flat
     } else {
@@ -1703,7 +1714,9 @@ fn layout_section_cells(
             .cells
             .iter()
             .zip(cache_slice.iter_mut())
-            .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
+            .map(|(cell, slot)| {
+                compute_cell(cell, slot, font_cx, layout_cx, collector.as_deref_mut())
+            })
             .collect()
     };
     #[cfg(not(feature = "parallel"))]
@@ -1711,7 +1724,7 @@ fn layout_section_cells(
         .cells
         .iter()
         .zip(cache_slice.iter_mut())
-        .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
+        .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx, collector.as_deref_mut()))
         .collect();
 
     let mut laid_out_cells = Vec::with_capacity(section.cells.len());
@@ -1795,6 +1808,7 @@ fn layout_single_cell(
     cached: CachedCell,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> LaidOutCell {
     if let CachedCell::SimpleInline(mut prepared) = cached {
         let lines = prepared.break_lines(inner_width);
@@ -1817,6 +1831,11 @@ fn layout_single_cell(
             });
             y += h;
         }
+        if cell.style.container_type() != pagedom_css::ContainerType::Normal
+            && let Some(c) = collector.as_deref_mut()
+        {
+            c.record(cell.content.node_id, &cell.style, inner_width, Pt(y));
+        }
         return LaidOutCell {
             content_height: y,
             fragments,
@@ -1829,7 +1848,13 @@ fn layout_single_cell(
         inner_width,
         font_cx,
         layout_cx,
+        collector.as_deref_mut(),
     );
+    if cell.style.container_type() != pagedom_css::ContainerType::Normal
+        && let Some(c) = collector
+    {
+        c.record(cell.content.node_id, &cell.style, inner_width, Pt(height));
+    }
     LaidOutCell {
         content_height: height,
         fragments,
@@ -1843,8 +1868,16 @@ pub(crate) fn layout_unpaginated_children(
     width: Pt,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
-    layout_unpaginated_children_iter(children.iter(), origin_x, width, font_cx, layout_cx)
+    layout_unpaginated_children_iter(
+        children.iter(),
+        origin_x,
+        width,
+        font_cx,
+        layout_cx,
+        collector,
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1854,6 +1887,7 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
     width: Pt,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
     let mut cursor_y = 0.0_f32;
     let mut pending_margin = Pt::ZERO;
@@ -1927,6 +1961,7 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
                         inner_w,
                         font_cx,
                         layout_cx,
+                        collector.as_deref_mut(),
                     )
                 };
                 let natural_box_h = top_chrome + inner_h + bottom_chrome;
@@ -1935,9 +1970,11 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
                     natural_box_h,
                     top_chrome + bottom_chrome,
                 );
-                if block.style.container_type() != pagedom_css::ContainerType::Normal {
+                if block.style.container_type() != pagedom_css::ContainerType::Normal
+                    && let Some(c) = collector.as_deref_mut()
+                {
                     let content_h = Pt((box_h - top_chrome - bottom_chrome).max(0.0));
-                    crate::record_container_box(block.node_id, &block.style, inner_w, content_h);
+                    c.record(block.node_id, &block.style, inner_w, content_h);
                 }
 
                 translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
@@ -1970,6 +2007,7 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
                                 Pt(box_top + top_chrome),
                                 font_cx,
                                 layout_cx,
+                                collector.as_deref_mut(),
                             );
                             let grp = crate::positioned::LayeredGroup {
                                 z_index: z,
@@ -2030,8 +2068,14 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
                     cursor_y += fg.style.margin.top.raw();
                 }
 
-                let (fg_h, mut fg_frags) =
-                    layout_unpaginated_flex_grid(fg, origin_x, width, font_cx, layout_cx);
+                let (fg_h, mut fg_frags) = layout_unpaginated_flex_grid(
+                    fg,
+                    origin_x,
+                    width,
+                    font_cx,
+                    layout_cx,
+                    collector.as_deref_mut(),
+                );
                 translate_fragments(&mut fg_frags, 0.0, cursor_y);
                 out.extend(fg_frags);
 
@@ -2047,8 +2091,14 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
                     cursor_y += nested_table.style.margin.top.raw();
                 }
 
-                let (t_h, mut t_frags) =
-                    layout_unpaginated_table(nested_table, origin_x, width, font_cx, layout_cx);
+                let (t_h, mut t_frags) = layout_unpaginated_table(
+                    nested_table,
+                    origin_x,
+                    width,
+                    font_cx,
+                    layout_cx,
+                    collector.as_deref_mut(),
+                );
                 translate_fragments(&mut t_frags, 0.0, cursor_y);
                 out.extend(t_frags);
 
@@ -2107,6 +2157,7 @@ pub(crate) fn layout_unpaginated_table(
     container_width: Pt,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
     layout_unpaginated_table_with_override(
         table,
@@ -2115,6 +2166,7 @@ pub(crate) fn layout_unpaginated_table(
         None,
         font_cx,
         layout_cx,
+        collector,
     )
 }
 
@@ -2125,6 +2177,7 @@ pub(crate) fn layout_unpaginated_table_with_override(
     override_box: Option<BoxOverride>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
     if table.num_cols == 0 {
         return (0.0, Vec::new());
@@ -2149,6 +2202,7 @@ pub(crate) fn layout_unpaginated_table_with_override(
         font_cx,
         None,
         layout_cx,
+        collector.as_deref_mut(),
     );
 
     let mut slice_rows = Vec::new();
@@ -2166,6 +2220,7 @@ pub(crate) fn layout_unpaginated_table_with_override(
             geom.table_width,
             font_cx,
             layout_cx,
+            collector.as_deref_mut(),
         );
         translate_fragments(&mut frags, 0.0, y);
         out.extend(frags);
@@ -2191,6 +2246,7 @@ pub(crate) fn layout_unpaginated_table_with_override(
             geom.table_width,
             font_cx,
             layout_cx,
+            collector.as_deref_mut(),
         );
         translate_fragments(&mut frags, 0.0, y);
         out.extend(frags);
@@ -2627,6 +2683,7 @@ fn layout_all_sections(
     font_cx: &mut ParleyFontContext,
     worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> AllLaidOutSections {
     let header = table
         .header_sections
@@ -2643,6 +2700,7 @@ fn layout_all_sections(
                 font_cx,
                 worker_sync,
                 layout_cx,
+                collector.as_deref_mut(),
             )
         })
         .collect();
@@ -2661,6 +2719,7 @@ fn layout_all_sections(
                 font_cx,
                 worker_sync,
                 layout_cx,
+                collector.as_deref_mut(),
             )
         })
         .collect();
@@ -2679,6 +2738,7 @@ fn layout_all_sections(
                 font_cx,
                 worker_sync,
                 layout_cx,
+                collector.as_deref_mut(),
             )
         })
         .collect();
@@ -3355,6 +3415,7 @@ pub(crate) fn layout_table_paginated_with_override(
         paginator.font_cx,
         Some(&worker_sync),
         &mut paginator.layout_cx,
+        paginator.container_collector.as_mut(),
     );
     drop(cache);
     paginator.timings.table_cell_layout_us += t_cells.elapsed_us();
@@ -3636,6 +3697,7 @@ pub(crate) fn measure_table_height(
         font_cx,
         None,
         layout_cx,
+        None,
     );
     let mut total = section_group_height(&laid.header, geom.spacing_v)
         + section_group_height(&laid.body, geom.spacing_v)
@@ -3679,8 +3741,14 @@ pub(crate) fn measure_table_min_start_height(
                     - bw.horizontal().raw()
                     - cell.style.padding.horizontal().raw())
                 .max(1.0));
-                let (h, _) =
-                    layout_unpaginated_children(&cell.content.children, Pt::ZERO, inner_w, fc, lc);
+                let (h, _) = layout_unpaginated_children(
+                    &cell.content.children,
+                    Pt::ZERO,
+                    inner_w,
+                    fc,
+                    lc,
+                    None,
+                );
                 max_h = max_h.max(h + bw.vertical().raw() + cell.style.padding.vertical().raw());
             }
         }

@@ -403,7 +403,11 @@ fn f32_bits(v: f32) -> u32 {
     }
 }
 
-type CachedTableLayout = (f32, Option<Vec<Fragment>>);
+type CachedTableLayout = (
+    f32,
+    Option<Vec<Fragment>>,
+    Option<crate::ContainerSizeCollector>,
+);
 
 /// Pure memoization cache scoped to a single immutable borrowed layout call.
 ///
@@ -423,11 +427,19 @@ struct TaffySession {
     block_children_height_cache: HashMap<(usize, u32), f32>,
     table_layout_cache: HashMap<(usize, u32), CachedTableLayout>,
     fg_height_cache: HashMap<(usize, u32), f32>,
+    container_collector: Option<crate::ContainerSizeCollector>,
 }
 
 impl TaffySession {
     fn new() -> Self {
         Self::default()
+    }
+
+    fn new_with_recording(record_containers: bool) -> Self {
+        Self {
+            container_collector: record_containers.then(crate::ContainerSizeCollector::new),
+            ..Self::default()
+        }
     }
 
     fn take_or_prepare_inline(
@@ -499,7 +511,7 @@ fn compute_taffy_tree<'a>(
     session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
-) -> ComputedTaffy<'a> {
+) -> Option<ComputedTaffy<'a>> {
     compute_taffy_tree_with_height(node, border_box_width, None, session, font_cx, layout_cx)
 }
 
@@ -510,7 +522,7 @@ fn compute_taffy_tree_with_height<'a>(
     session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
-) -> ComputedTaffy<'a> {
+) -> Option<ComputedTaffy<'a>> {
     let mut tree: TaffyTree<TaffyItemCtx<'a>> = TaffyTree::new();
     tree.disable_rounding();
 
@@ -520,7 +532,7 @@ fn compute_taffy_tree_with_height<'a>(
         true,
         border_box_width,
         root_height_override,
-    );
+    )?;
 
     let avail = Size {
         width: AvailableSpace::Definite(border_box_width.raw().max(1.0)),
@@ -545,11 +557,11 @@ fn compute_taffy_tree_with_height<'a>(
         },
     );
 
-    ComputedTaffy {
+    Some(ComputedTaffy {
         tree,
         root,
         direct_children,
-    }
+    })
 }
 
 fn build_taffy_subtree<'a>(
@@ -558,7 +570,7 @@ fn build_taffy_subtree<'a>(
     is_root: bool,
     root_border_box_width: Pt,
     root_height_override: Option<Pt>,
-) -> (TaffyNodeId, Vec<TaffyNodeId>) {
+) -> Option<(TaffyNodeId, Vec<TaffyNodeId>)> {
     let bw = node.style.borders.widths();
     let h_chrome = bw.horizontal().raw() + node.style.padding.horizontal().raw();
     let content_ref_width = if is_root {
@@ -584,7 +596,7 @@ fn build_taffy_subtree<'a>(
                     false,
                     content_ref_width.unwrap_or(root_border_box_width),
                     None,
-                );
+                )?;
                 if !parent_areas.areas.is_empty()
                     && nested.style.grid_area().is_some()
                     && let Ok(existing) = tree.style(nested_id).cloned()
@@ -602,7 +614,7 @@ fn build_taffy_subtree<'a>(
                     apply_grid_area_placement(&parent_areas.areas, &block.style, &mut style);
                 }
                 tree.new_leaf_with_context(style, TaffyItemCtx::Block(block))
-                    .expect("taffy leaf allocation cannot fail")
+                    .ok()?
             }
             FlexGridItem::Table(table) => {
                 let mut style = to_taffy_style(&table.style, false, true, false, content_ref_width);
@@ -610,7 +622,7 @@ fn build_taffy_subtree<'a>(
                     apply_grid_area_placement(&parent_areas.areas, &table.style, &mut style);
                 }
                 tree.new_leaf_with_context(style, TaffyItemCtx::Table(table))
-                    .expect("taffy leaf allocation cannot fail")
+                    .ok()?
             }
             FlexGridItem::Replaced(replaced) => {
                 let mut style = to_taffy_replaced_style(replaced, content_ref_width);
@@ -618,7 +630,7 @@ fn build_taffy_subtree<'a>(
                     apply_grid_area_placement(&parent_areas.areas, &replaced.style, &mut style);
                 }
                 tree.new_leaf_with_context(style, TaffyItemCtx::Replaced(replaced))
-                    .expect("taffy leaf allocation cannot fail")
+                    .ok()?
             }
         };
         child_ids.push(id);
@@ -654,11 +666,9 @@ fn build_taffy_subtree<'a>(
         container_style.max_size.width = Dimension::AUTO;
     }
 
-    let root_id = tree
-        .new_with_children(container_style, &child_ids)
-        .expect("taffy container allocation cannot fail");
+    let root_id = tree.new_with_children(container_style, &child_ids).ok()?;
     let _ = tree.set_node_context(root_id, Some(TaffyItemCtx::Container(node)));
-    (root_id, child_ids)
+    Some((root_id, child_ids))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -781,14 +791,24 @@ fn measure_taffy_leaf(
             };
             let clamped_w = content_w.max(1.0);
             let h_key = (table_ptr, f32_bits(clamped_w));
-            let h = if let Some(&(cached_h, _)) = session.table_layout_cache.get(&h_key) {
+            let h = if let Some(&(cached_h, _, _)) = session.table_layout_cache.get(&h_key) {
                 cached_h
             } else {
-                let (computed_h, frags) =
-                    layout_unpaginated_table(table, Pt::ZERO, Pt(clamped_w), font_cx, layout_cx);
+                let mut local_collector = session
+                    .container_collector
+                    .is_some()
+                    .then(crate::ContainerSizeCollector::new);
+                let (computed_h, frags) = layout_unpaginated_table(
+                    table,
+                    Pt::ZERO,
+                    Pt(clamped_w),
+                    font_cx,
+                    layout_cx,
+                    local_collector.as_mut(),
+                );
                 session
                     .table_layout_cache
-                    .insert(h_key, (computed_h, Some(frags)));
+                    .insert(h_key, (computed_h, Some(frags), local_collector));
                 computed_h
             };
             Size {
@@ -1126,14 +1146,24 @@ fn measure_block_children_height_cached(
 
                 let t_ptr = std::ptr::from_ref(nested_table) as usize;
                 let h_key = (t_ptr, f32_bits(width.raw()));
-                let t_h = if let Some(&(cached_h, _)) = session.table_layout_cache.get(&h_key) {
+                let t_h = if let Some(&(cached_h, _, _)) = session.table_layout_cache.get(&h_key) {
                     cached_h
                 } else {
-                    let (computed_h, frags) =
-                        layout_unpaginated_table(nested_table, Pt::ZERO, width, font_cx, layout_cx);
+                    let mut local_collector = session
+                        .container_collector
+                        .is_some()
+                        .then(crate::ContainerSizeCollector::new);
+                    let (computed_h, frags) = layout_unpaginated_table(
+                        nested_table,
+                        Pt::ZERO,
+                        width,
+                        font_cx,
+                        layout_cx,
+                        local_collector.as_mut(),
+                    );
                     session
                         .table_layout_cache
-                        .insert(h_key, (computed_h, Some(frags)));
+                        .insert(h_key, (computed_h, Some(frags), local_collector));
                     computed_h
                 };
                 cursor_y += t_h;
@@ -1175,10 +1205,8 @@ fn measure_flex_grid_height_with_session(
         return cached;
     }
 
-    let computed = compute_taffy_tree(node, border_box_w, session, font_cx, layout_cx);
-    let h = computed
-        .tree
-        .layout(computed.root)
+    let h = compute_taffy_tree(node, border_box_w, session, font_cx, layout_cx)
+        .and_then(|computed| computed.tree.layout(computed.root).ok().copied())
         .map_or(0.0, |l| l.size.height.max(0.0));
     session.fg_height_cache.insert(key, h);
     h
@@ -1311,6 +1339,7 @@ fn layout_children_cached(
                                 Pt(box_top + top_chrome),
                                 font_cx,
                                 layout_cx,
+                                session.container_collector.as_mut(),
                             );
                             let grp = crate::positioned::LayeredGroup {
                                 z_index: z,
@@ -1343,9 +1372,11 @@ fn layout_children_cached(
                     width: bw_box,
                     height: Pt(box_h),
                 };
-                if block.style.container_type() != pagedom_css::ContainerType::Normal {
+                if block.style.container_type() != pagedom_css::ContainerType::Normal
+                    && let Some(c) = session.container_collector.as_mut()
+                {
                     let content_h = Pt((box_h - top_chrome - bottom_chrome).max(0.0));
-                    crate::record_container_box(block.node_id, &block.style, inner_w, content_h);
+                    c.record(block.node_id, &block.style, inner_w, content_h);
                 }
                 let mut box_frags = Vec::new();
                 wrap_unpaginated_box(
@@ -1395,17 +1426,30 @@ fn layout_children_cached(
 
                 let t_ptr = std::ptr::from_ref(nested_table) as usize;
                 let h_key = (t_ptr, f32_bits(width.raw()));
-                let (t_h, t_frags) = if let Some((cached_h, frags_slot)) =
+                let (t_h, t_frags) = if let Some((cached_h, frags_slot, collected_slot)) =
                     session.table_layout_cache.get_mut(&h_key)
                     && let Some(mut frags) = frags_slot.take()
                 {
+                    let h_val = *cached_h;
+                    let collected = collected_slot.take();
+                    if let (Some(dst), Some(src)) =
+                        (session.container_collector.as_mut(), collected)
+                    {
+                        dst.extend_from(src);
+                    }
                     if origin_x.raw() != 0.0 || cursor_y != 0.0 {
                         translate_fragments(&mut frags, origin_x.raw(), cursor_y);
                     }
-                    (*cached_h, frags)
+                    (h_val, frags)
                 } else {
-                    let (h, mut frags) =
-                        layout_unpaginated_table(nested_table, origin_x, width, font_cx, layout_cx);
+                    let (h, mut frags) = layout_unpaginated_table(
+                        nested_table,
+                        origin_x,
+                        width,
+                        font_cx,
+                        layout_cx,
+                        session.container_collector.as_mut(),
+                    );
                     if cursor_y != 0.0 {
                         translate_fragments(&mut frags, 0.0, cursor_y);
                     }
@@ -1458,7 +1502,10 @@ pub(crate) fn measure_flex_grid_min_start_height(
 ) -> f32 {
     let (border_box_w, _) = resolve_outer_flex_grid_box(&node.style, Pt::ZERO, container_width);
     let mut session = TaffySession::new();
-    let computed = compute_taffy_tree(node, border_box_w, &mut session, font_cx, layout_cx);
+    let Some(computed) = compute_taffy_tree(node, border_box_w, &mut session, font_cx, layout_cx)
+    else {
+        return 0.0;
+    };
     let root_h = computed
         .tree
         .layout(computed.root)
@@ -1478,6 +1525,7 @@ pub(crate) fn layout_unpaginated_flex_grid(
     container_width: Pt,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
     layout_unpaginated_flex_grid_with_override(
         node,
@@ -1486,6 +1534,7 @@ pub(crate) fn layout_unpaginated_flex_grid(
         None,
         font_cx,
         layout_cx,
+        collector,
     )
 }
 
@@ -1496,9 +1545,10 @@ pub(crate) fn layout_unpaginated_flex_grid_with_override(
     override_box: Option<BoxOverride>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
-    let mut session = TaffySession::new();
-    layout_unpaginated_flex_grid_with_session(
+    let mut session = TaffySession::new_with_recording(collector.is_some());
+    let res = layout_unpaginated_flex_grid_with_session(
         node,
         container_x,
         container_width,
@@ -1506,7 +1556,11 @@ pub(crate) fn layout_unpaginated_flex_grid_with_override(
         &mut session,
         font_cx,
         layout_cx,
-    )
+    );
+    if let (Some(dst), Some(src)) = (collector, session.container_collector.take()) {
+        dst.extend_from(src);
+    }
+    res
 }
 
 fn layout_unpaginated_flex_grid_with_session(
@@ -1524,27 +1578,31 @@ fn layout_unpaginated_flex_grid_with_session(
         container_width,
         override_box,
     );
-    let computed = compute_taffy_tree_with_height(
+    let Some(computed) = compute_taffy_tree_with_height(
         node,
         border_box_w,
         override_box.and_then(|o| o.height),
         session,
         font_cx,
         layout_cx,
-    );
+    ) else {
+        return (0.0, Vec::new());
+    };
     let total_h = computed
         .tree
         .layout(computed.root)
         .map_or(0.0, |l| l.size.height.max(0.0));
 
-    if node.style.container_type() != pagedom_css::ContainerType::Normal {
+    if node.style.container_type() != pagedom_css::ContainerType::Normal
+        && let Some(c) = session.container_collector.as_mut()
+    {
         let bw = node.style.borders.widths();
         let cw = Pt((border_box_w.raw()
             - bw.horizontal().raw()
             - node.style.padding.horizontal().raw())
         .max(0.0));
         let ch = Pt((total_h - bw.vertical().raw() - node.style.padding.vertical().raw()).max(0.0));
-        crate::record_container_box(node.node_id, &node.style, cw, ch);
+        c.record(node.node_id, &node.style, cw, ch);
     }
 
     let mut out = Vec::new();
@@ -1618,7 +1676,7 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         override_box,
     );
 
-    let mut session = TaffySession::new();
+    let mut session = TaffySession::new_with_recording(paginator.container_collector.is_some());
 
     // Per CSS Flexbox §3 / Grid §3: `inline-flex` / `inline-grid` with `width: auto`
     // shrink-to-fit their content clamped to the available width.
@@ -1665,27 +1723,31 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         }
     }
 
-    let computed = compute_taffy_tree_with_height(
+    let Some(computed) = compute_taffy_tree_with_height(
         node,
         border_box_w,
         override_box.and_then(|o| o.height),
         &mut session,
         paginator.font_cx,
         &mut paginator.layout_cx,
-    );
+    ) else {
+        return Ok(());
+    };
     let total_h = computed
         .tree
         .layout(computed.root)
         .map_or(0.0, |l| l.size.height.max(0.0));
 
-    if node.style.container_type() != pagedom_css::ContainerType::Normal {
+    if node.style.container_type() != pagedom_css::ContainerType::Normal
+        && let Some(c) = paginator.container_collector.as_mut()
+    {
         let bw = node.style.borders.widths();
         let cw = Pt((border_box_w.raw()
             - bw.horizontal().raw()
             - node.style.padding.horizontal().raw())
         .max(0.0));
         let ch = Pt((total_h - bw.vertical().raw() - node.style.padding.vertical().raw()).max(0.0));
-        crate::record_container_box(node.node_id, &node.style, cw, ch);
+        c.record(node.node_id, &node.style, cw, ch);
     }
 
     // Check `break-inside: avoid` before committing top margin.
@@ -1718,6 +1780,12 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
             &mut paginator.layout_cx,
             &mut frags,
         );
+        if let (Some(dst), Some(src)) = (
+            paginator.container_collector.as_mut(),
+            session.container_collector.take(),
+        ) {
+            dst.extend_from(src);
+        }
         record_taffy_bookmarks_and_anchors(
             &computed.tree,
             computed.root,
@@ -1859,7 +1927,9 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
             let mut max_end_y = start_cursor_y;
 
             for &child_taffy_id in &band.items {
-                let child_layout = *computed.tree.layout(child_taffy_id).expect("valid layout");
+                let Ok(&child_layout) = computed.tree.layout(child_taffy_id) else {
+                    continue;
+                };
                 let child_x = Pt(border_box_x.raw() + child_layout.location.x);
                 let child_w = Pt(child_layout.size.width.max(1.0));
                 let item_y_offset = (child_layout.location.y - band.top).max(0.0);
@@ -1893,6 +1963,13 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         }
 
         prev_band_bottom = band.bottom;
+    }
+
+    if let (Some(dst), Some(src)) = (
+        paginator.container_collector.as_mut(),
+        session.container_collector.take(),
+    ) {
+        dst.extend_from(src);
     }
 
     if bottom_chrome > 0.0 {
@@ -2172,12 +2249,14 @@ fn emit_taffy_node_unsplit_at(
 
     match ctx {
         TaffyItemCtx::Container(fg) => {
-            if fg.style.container_type() != pagedom_css::ContainerType::Normal {
+            if fg.style.container_type() != pagedom_css::ContainerType::Normal
+                && let Some(c) = session.container_collector.as_mut()
+            {
                 let bw = fg.style.borders.widths();
                 let cw =
                     Pt((w - bw.horizontal().raw() - fg.style.padding.horizontal().raw()).max(0.0));
                 let ch = Pt((h - bw.vertical().raw() - fg.style.padding.vertical().raw()).max(0.0));
-                crate::record_container_box(fg.node_id, &fg.style, cw, ch);
+                c.record(fg.node_id, &fg.style, cw, ch);
             }
             let mut inner = Vec::new();
             if let Ok(children) = tree.children(node_id) {
@@ -2205,14 +2284,16 @@ fn emit_taffy_node_unsplit_at(
             wrap_unpaginated_box(box_rect, &fg.style, &fg.background_layers, inner, out);
         }
         TaffyItemCtx::Block(block) => {
-            if block.style.container_type() != pagedom_css::ContainerType::Normal {
+            if block.style.container_type() != pagedom_css::ContainerType::Normal
+                && let Some(c) = session.container_collector.as_mut()
+            {
                 let bw = block.style.borders.widths();
                 let cw = Pt(
                     (w - bw.horizontal().raw() - block.style.padding.horizontal().raw()).max(0.0),
                 );
                 let ch =
                     Pt((h - bw.vertical().raw() - block.style.padding.vertical().raw()).max(0.0));
-                crate::record_container_box(block.node_id, &block.style, cw, ch);
+                c.record(block.node_id, &block.style, cw, ch);
             }
             let mut inner = Vec::new();
             if !block.is_hr {
@@ -2246,16 +2327,27 @@ fn emit_taffy_node_unsplit_at(
             let table_ptr = std::ptr::from_ref(*table) as usize;
             let clamped_w = w.max(1.0);
             let h_key = (table_ptr, f32_bits(clamped_w));
-            let t_frags = if let Some((_, frags_slot)) = session.table_layout_cache.get_mut(&h_key)
+            let t_frags = if let Some((_, frags_slot, collected_slot)) =
+                session.table_layout_cache.get_mut(&h_key)
                 && let Some(mut frags) = frags_slot.take()
             {
+                let collected = collected_slot.take();
+                if let (Some(dst), Some(src)) = (session.container_collector.as_mut(), collected) {
+                    dst.extend_from(src);
+                }
                 if abs_x != 0.0 || abs_y != 0.0 {
                     translate_fragments(&mut frags, abs_x, abs_y);
                 }
                 frags
             } else {
-                let (_, mut frags) =
-                    layout_unpaginated_table(table, Pt(abs_x), Pt(clamped_w), font_cx, layout_cx);
+                let (_, mut frags) = layout_unpaginated_table(
+                    table,
+                    Pt(abs_x),
+                    Pt(clamped_w),
+                    font_cx,
+                    layout_cx,
+                    session.container_collector.as_mut(),
+                );
                 if abs_y != 0.0 {
                     translate_fragments(&mut frags, 0.0, abs_y);
                 }
@@ -2881,7 +2973,8 @@ mod tests {
             &mut session,
             font_cx.as_parley_mut(),
             &mut layout_cx,
-        );
+        )
+        .expect("compute taffy tree");
 
         let left_layout = *computed.tree.layout(computed.direct_children[0]).unwrap();
         let right_layout = *computed.tree.layout(computed.direct_children[1]).unwrap();
@@ -2903,6 +2996,7 @@ mod tests {
             Pt(500.0),
             font_cx.as_parley_mut(),
             &mut layout_cx,
+            None,
         );
         let (h2, f2) = layout_unpaginated_flex_grid(
             &node,
@@ -2910,6 +3004,7 @@ mod tests {
             Pt(500.0),
             font_cx.as_parley_mut(),
             &mut layout_cx,
+            None,
         );
 
         assert_eq!(h1.to_bits(), h2.to_bits());

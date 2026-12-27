@@ -11,7 +11,7 @@ use std::f32::consts::PI;
 
 use cssparser::{Parser, Token, color};
 
-use crate::values::{ColorValue, parse_color};
+use crate::values::ColorValue;
 use crate::{Color, ColorScheme, CssParseError};
 
 /// Maximum recursion depth for relative-color channel math expressions.
@@ -274,13 +274,20 @@ pub(crate) fn parse_lch_args(input: &mut Parser<'_, '_>) -> Result<Color, CssPar
     Ok(srgb_f32_to_color(r, g, b, alpha))
 }
 
+/// Maximum recursion depth for nested color expressions (`color-mix`, `light-dark`, relative colors).
+pub(crate) const MAX_COLOR_DEPTH: usize = 32;
+
 /// Parses `light-dark(<color>, <color>)` arguments.
 pub(crate) fn parse_light_dark_args(
     input: &mut Parser<'_, '_>,
+    depth: usize,
 ) -> Result<ColorValue, CssParseError> {
-    let light = parse_color(input)?;
+    if depth >= MAX_COLOR_DEPTH {
+        return Err(CssParseError);
+    }
+    let light = crate::values::parse_color_with_depth(input, depth)?;
     input.expect_comma().map_err(|_| CssParseError)?;
-    let dark = parse_color(input)?;
+    let dark = crate::values::parse_color_with_depth(input, depth)?;
     if !input.is_exhausted() {
         return Err(CssParseError);
     }
@@ -291,11 +298,15 @@ pub(crate) fn parse_light_dark_args(
 pub(crate) fn parse_relative_color_args(
     space: RelativeColorSpace,
     input: &mut Parser<'_, '_>,
+    depth: usize,
 ) -> Result<ColorValue, CssParseError> {
+    if depth >= MAX_COLOR_DEPTH {
+        return Err(CssParseError);
+    }
     input
         .expect_ident_matching("from")
         .map_err(|_| CssParseError)?;
-    let origin = parse_color(input)?;
+    let origin = crate::values::parse_color_with_depth(input, depth)?;
     let names = space.channel_names();
     let scales = space.pct_scales();
     let hue_idx = space.hue_channel();
@@ -473,13 +484,9 @@ fn parse_channel_expr(
             .parse_nested_block(|args| {
                 let items = parse_channel_list(args, names, pct_scale, is_hue, depth + 1)
                     .map_err(|_| args.new_custom_error(()))?;
-                if items.len() != 3 {
+                let Ok([min, val, max]): Result<[ChannelExpr; 3], _> = items.try_into() else {
                     return Err(args.new_custom_error(()));
-                }
-                let mut iter = items.into_iter();
-                let min = iter.next().unwrap();
-                let val = iter.next().unwrap();
-                let max = iter.next().unwrap();
+                };
                 Ok(ChannelExpr::Clamp {
                     min: Box::new(min),
                     val: Box::new(val),
@@ -598,6 +605,9 @@ fn parse_channel_unary(
     is_hue: bool,
     depth: usize,
 ) -> Result<ChannelExpr, CssParseError> {
+    if depth > MAX_CHANNEL_EXPR_DEPTH {
+        return Err(CssParseError);
+    }
     input.skip_whitespace();
     let state = input.state();
     if matches!(input.next(), Ok(Token::Delim('-'))) {
@@ -613,14 +623,22 @@ fn parse_channel_unary(
 }
 
 fn angle_to_deg(value: f32, unit: &str) -> Result<f32, CssParseError> {
-    if unit.eq_ignore_ascii_case("deg") {
-        Ok(value)
+    if !value.is_finite() {
+        return Err(CssParseError);
+    }
+    let deg = if unit.eq_ignore_ascii_case("deg") {
+        value
     } else if unit.eq_ignore_ascii_case("rad") {
-        Ok(value * (180.0 / PI))
+        value * (180.0 / PI)
     } else if unit.eq_ignore_ascii_case("grad") {
-        Ok(value * 0.9)
+        value * 0.9
     } else if unit.eq_ignore_ascii_case("turn") {
-        Ok(value * 360.0)
+        value * 360.0
+    } else {
+        return Err(CssParseError);
+    };
+    if deg.is_finite() {
+        Ok(deg)
     } else {
         Err(CssParseError)
     }
@@ -631,7 +649,11 @@ fn angle_to_deg(value: f32, unit: &str) -> Result<f32, CssParseError> {
 /// [`ColorValue::Mix`] when either operand depends on `currentColor` / `light-dark()`.
 pub(crate) fn parse_color_mix_args_value(
     input: &mut Parser<'_, '_>,
+    depth: usize,
 ) -> Result<ColorValue, CssParseError> {
+    if depth >= MAX_COLOR_DEPTH {
+        return Err(CssParseError);
+    }
     input
         .expect_ident_matching("in")
         .map_err(|_| CssParseError)?;
@@ -665,9 +687,9 @@ pub(crate) fn parse_color_mix_args_value(
     };
 
     input.expect_comma().map_err(|_| CssParseError)?;
-    let (c1, p1) = parse_mix_operand_value(input)?;
+    let (c1, p1) = parse_mix_operand_value(input, depth)?;
     input.expect_comma().map_err(|_| CssParseError)?;
-    let (c2, p2) = parse_mix_operand_value(input)?;
+    let (c2, p2) = parse_mix_operand_value(input, depth)?;
     if !input.is_exhausted() {
         return Err(CssParseError);
     }
@@ -718,12 +740,13 @@ pub(crate) fn parse_color_mix_args_value(
 
 fn parse_mix_operand_value(
     input: &mut Parser<'_, '_>,
+    depth: usize,
 ) -> Result<(ColorValue, Option<f32>), CssParseError> {
     if let Ok(pct) = input.try_parse(parse_mix_percentage) {
-        let col = parse_color(input)?;
+        let col = crate::values::parse_color_with_depth(input, depth)?;
         return Ok((col, Some(pct)));
     }
-    let col = parse_color(input)?;
+    let col = crate::values::parse_color_with_depth(input, depth)?;
     let pct = input.try_parse(parse_mix_percentage).ok();
     Ok((col, pct))
 }
@@ -1233,6 +1256,7 @@ mod tests {
     use cssparser::ParserInput;
 
     use super::*;
+    use crate::values::parse_color;
 
     fn eval_color(src: &str) -> Color {
         let mut input = ParserInput::new(src);

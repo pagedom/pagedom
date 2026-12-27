@@ -212,6 +212,7 @@ pub(crate) fn layout_float_box(
     container_w: Pt,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> Option<LaidOutFloat> {
     let style = child_style(child)?;
     let side = match style.float_mode {
@@ -293,10 +294,17 @@ pub(crate) fn layout_float_box(
                     content_w,
                     font_cx,
                     layout_cx,
+                    collector.as_deref_mut(),
                 )
             };
             let natural_h = v_chrome + inner_h;
             let box_h = resolve_block_target_height(style, natural_h, v_chrome);
+            if style.container_type() != pagedom_css::ContainerType::Normal
+                && let Some(c) = collector
+            {
+                let ch = Pt((box_h - v_chrome).max(0.0));
+                c.record(block.node_id, style, content_w, ch);
+            }
             translate_fragments(&mut inner_frags, 0.0, top_chrome);
             let box_rect = Rect {
                 x: Pt::ZERO,
@@ -364,6 +372,7 @@ pub(crate) fn layout_float_box(
                 Some(ov),
                 font_cx,
                 layout_cx,
+                collector,
             )
         }
         BlockChild::FlexGrid(fg) => {
@@ -382,6 +391,7 @@ pub(crate) fn layout_float_box(
                 Some(ov),
                 font_cx,
                 layout_cx,
+                collector,
             )
         }
         BlockChild::RunningElement { .. } | BlockChild::Inline { .. } => return None,

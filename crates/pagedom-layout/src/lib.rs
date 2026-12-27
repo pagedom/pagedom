@@ -23,6 +23,7 @@ mod resources;
 mod table;
 mod taffy_layout;
 
+#[cfg(feature = "parallel")]
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
@@ -191,28 +192,29 @@ impl WorkerFontSync {
 
         WORKER.with(|cell| {
             let mut slot = cell.borrow_mut();
-            let needs_init = match slot.as_ref() {
-                None => true,
-                Some(w) => {
-                    w.synced_epoch != self.epoch || w.use_system_fonts != self.use_system_fonts
+            let worker = match slot.as_mut() {
+                Some(w)
+                    if w.synced_epoch == self.epoch
+                        && w.use_system_fonts == self.use_system_fonts =>
+                {
+                    w
+                }
+                _ => {
+                    let font_cx = if let Some(tpl) = &self.template {
+                        tpl.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clone()
+                    } else {
+                        make_parley_font_context(self.use_system_fonts)
+                    };
+                    slot.insert(LocalWorker {
+                        font_cx,
+                        layout_cx: parley::LayoutContext::new(),
+                        synced_epoch: self.epoch,
+                        use_system_fonts: self.use_system_fonts,
+                    })
                 }
             };
-            if needs_init {
-                let font_cx = if let Some(tpl) = &self.template {
-                    tpl.lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .clone()
-                } else {
-                    make_parley_font_context(self.use_system_fonts)
-                };
-                *slot = Some(LocalWorker {
-                    font_cx,
-                    layout_cx: parley::LayoutContext::new(),
-                    synced_epoch: self.epoch,
-                    use_system_fonts: self.use_system_fonts,
-                });
-            }
-            let worker = slot.as_mut().expect("worker initialized");
             let _probe_guard = inline::GlyphProbeCacheGuard::start();
             f(&mut worker.font_cx, &mut worker.layout_cx)
         })
@@ -1017,6 +1019,7 @@ fn layout_document_inner(
         assets,
         enable_tagging,
         profile,
+        None,
     )?;
     if let Some(diag) = collector {
         accessibility::collect_accessibility_diagnostics(
@@ -1032,60 +1035,57 @@ fn layout_document_inner(
     Ok((layout, timings))
 }
 
-thread_local! {
-    static CONTAINER_SIZE_RECORDER: RefCell<Option<std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)>>> =
-        const { RefCell::new(None) };
+/// Explicit, deterministic collector for CSS `@container` box sizes measured during
+/// container-query layout passes.
+///
+/// Storing recorded `(NodeId, (width, height))` entries in document encounter order
+/// and threading/merging explicitly across Rayon table workers guarantees identical
+/// results on `x86_64` (parallel) and `wasm32` (single-threaded).
+#[derive(Debug, Default)]
+pub(crate) struct ContainerSizeCollector {
+    entries: Vec<(pagedom_dom::NodeId, (Pt, Pt))>,
 }
 
-struct ContainerRecorderGuard;
-
-impl ContainerRecorderGuard {
-    fn start() -> Self {
-        CONTAINER_SIZE_RECORDER.with(|cell| {
-            *cell.borrow_mut() = Some(std::collections::HashMap::new());
-        });
-        Self
+impl ContainerSizeCollector {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    fn take(self) -> std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)> {
-        let map = CONTAINER_SIZE_RECORDER
-            .with(|cell| cell.borrow_mut().take())
-            .unwrap_or_default();
-        std::mem::forget(self);
+    pub(crate) fn record(
+        &mut self,
+        node_id: Option<pagedom_dom::NodeId>,
+        style: &pagedom_css::ComputedStyle,
+        content_width: Pt,
+        content_height: Pt,
+    ) {
+        if style.container_type() == pagedom_css::ContainerType::Normal {
+            return;
+        }
+        let Some(id) = node_id else {
+            return;
+        };
+        let h = match style.container_type() {
+            pagedom_css::ContainerType::InlineSize => Pt::ZERO,
+            pagedom_css::ContainerType::Size => Pt(content_height.raw().max(0.0)),
+            pagedom_css::ContainerType::Normal => return,
+        };
+        let w = Pt(content_width.raw().max(0.0));
+        if w.raw().is_finite() && h.raw().is_finite() {
+            self.entries.push((id, (w, h)));
+        }
+    }
+
+    pub(crate) fn extend_from(&mut self, other: Self) {
+        self.entries.extend(other.entries);
+    }
+
+    pub(crate) fn into_map(self) -> std::collections::HashMap<pagedom_dom::NodeId, (Pt, Pt)> {
+        let mut map = std::collections::HashMap::with_capacity(self.entries.len());
+        for (id, size) in self.entries {
+            map.insert(id, size);
+        }
         map
     }
-}
-
-impl Drop for ContainerRecorderGuard {
-    fn drop(&mut self) {
-        CONTAINER_SIZE_RECORDER.with(|cell| {
-            *cell.borrow_mut() = None;
-        });
-    }
-}
-
-pub(crate) fn record_container_box(
-    node_id: Option<pagedom_dom::NodeId>,
-    style: &pagedom_css::ComputedStyle,
-    content_width: Pt,
-    content_height: Pt,
-) {
-    if style.container_type() == pagedom_css::ContainerType::Normal {
-        return;
-    }
-    let Some(id) = node_id else {
-        return;
-    };
-    let h = match style.container_type() {
-        pagedom_css::ContainerType::InlineSize => Pt::ZERO,
-        pagedom_css::ContainerType::Size => Pt(content_height.raw().max(0.0)),
-        pagedom_css::ContainerType::Normal => return,
-    };
-    CONTAINER_SIZE_RECORDER.with(|cell| {
-        if let Some(map) = cell.borrow_mut().as_mut() {
-            map.insert(id, (Pt(content_width.raw().max(0.0)), h));
-        }
-    });
 }
 
 fn has_nested_query_containers(doc: &Document, style_tree: &StyleTree) -> bool {
@@ -1129,7 +1129,7 @@ fn resolve_container_queries_in_layout(
 
     for pass in 0..MAX_CONTAINER_PASSES {
         let tree_ref = current_tree.as_ref().unwrap_or(base_style_tree);
-        let guard = ContainerRecorderGuard::start();
+        let mut collector = ContainerSizeCollector::new();
         let _ = block::layout_tree(
             doc,
             tree_ref,
@@ -1140,8 +1140,9 @@ fn resolve_container_queries_in_layout(
             measure_assets,
             false,
             false,
+            Some(&mut collector),
         )?;
-        let sizes = guard.take();
+        let sizes = collector.into_map();
         if sizes.is_empty() {
             return Ok(current_tree.unwrap_or_else(|| base_style_tree.clone()));
         }

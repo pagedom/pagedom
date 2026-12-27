@@ -462,13 +462,18 @@ impl CalcExpr {
             // Sum of two non-linear math functions: fall back to evaluating if absolute.
             (a, b) => {
                 if let (Some(ap), Some(bp)) = (a.resolve_absolute(), b.resolve_absolute()) {
-                    Ok(Self::Linear {
-                        pt: ap.raw() + bp.raw(),
-                        em: 0.0,
-                        rem: 0.0,
-                        percent: 0.0,
-                        extra: ExtraUnits::default(),
-                    })
+                    let pt = ap.raw() + bp.raw();
+                    if pt.is_finite() {
+                        Ok(Self::Linear {
+                            pt,
+                            em: 0.0,
+                            rem: 0.0,
+                            percent: 0.0,
+                            extra: ExtraUnits::default(),
+                        })
+                    } else {
+                        Err(CssParseError)
+                    }
                 } else {
                     Err(CssParseError)
                 }
@@ -910,17 +915,22 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
             } else {
                 return Err(CssParseError);
             };
-            Ok(MathValue::Length(expr))
+            if expr.all_finite() {
+                Ok(MathValue::Length(expr))
+            } else {
+                Err(CssParseError)
+            }
         }
         Token::Percentage { unit_value, .. } => {
-            if !unit_value.is_finite() {
+            let percent = unit_value * 100.0;
+            if !percent.is_finite() {
                 return Err(CssParseError);
             }
             Ok(MathValue::Length(CalcExpr::Linear {
                 pt: 0.0,
                 em: 0.0,
                 rem: 0.0,
-                percent: unit_value * 100.0,
+                percent,
                 extra: ExtraUnits::default(),
             }))
         }

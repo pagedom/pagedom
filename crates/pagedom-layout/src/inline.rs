@@ -2258,18 +2258,24 @@ fn extract_run_groups(
                 if entry.glyphs.is_empty() {
                     continue;
                 }
-                let local_start = entry
-                    .text_range
-                    .start
-                    .saturating_sub(slice_start)
-                    .min(run_text_len);
-                let local_end = entry
-                    .text_range
-                    .end
-                    .saturating_sub(slice_start)
-                    .clamp(local_start, run_text_len);
+                let local_start = floor_char_boundary(
+                    &run_text,
+                    entry
+                        .text_range
+                        .start
+                        .saturating_sub(slice_start)
+                        .min(run_text_len),
+                );
+                let local_end = ceil_char_boundary(
+                    &run_text,
+                    entry
+                        .text_range
+                        .end
+                        .saturating_sub(slice_start)
+                        .clamp(local_start, run_text_len),
+                );
                 let local_range = local_start..local_end;
-                let cluster_text = &run_text[local_start..local_end];
+                let cluster_text = run_text.get(local_start..local_end).unwrap_or("");
                 let only_bidi_controls =
                     !cluster_text.is_empty() && cluster_text.chars().all(is_bidi_format_char);
 
@@ -3011,7 +3017,11 @@ fn find_word_abs_start(full_text: &str, cursor: usize, needle: &str) -> Option<u
     if needle.is_empty() || cursor > full_text.len() {
         return None;
     }
-    full_text[cursor..].find(needle).map(|rel| cursor + rel)
+    let start = ceil_char_boundary(full_text, cursor);
+    full_text
+        .get(start..)
+        .and_then(|tail| tail.find(needle))
+        .map(|rel| start + rel)
 }
 
 fn trim_leading_whitespace_from_line(line: &mut ShapedLine) {

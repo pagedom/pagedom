@@ -164,6 +164,7 @@ struct VirtualColumnResult {
     bookmarks: Vec<crate::BookmarkItem>,
     explicit_links: Vec<(usize, Rect, String, Option<crate::StructNodeId>)>,
     page_layers: Vec<Vec<crate::positioned::LayeredGroup>>,
+    container_collector: Option<crate::ContainerSizeCollector>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,6 +178,7 @@ fn run_virtual_columns(
     layout_cx: &mut LayoutContext<TextBrush>,
     worker_sync: WorkerFontSync,
     assets: crate::resources::AssetContext<'_>,
+    record_containers: bool,
 ) -> Result<VirtualColumnResult, LayoutError> {
     let initial_h = schedule.height_for(0);
     let page_style = PageStyle {
@@ -195,6 +197,7 @@ fn run_virtual_columns(
         font_cx,
         worker_sync,
         assets,
+        record_containers,
     );
     std::mem::swap(&mut col_pag.layout_cx, layout_cx);
     let res = col_pag.layout_children_pub(segment, Pt::ZERO, Pt(col_width.max(1.0)), false);
@@ -217,6 +220,7 @@ fn run_virtual_columns(
         bookmarks: col_pag.bookmarks,
         explicit_links: col_pag.explicit_links,
         page_layers: col_pag.page_layers,
+        container_collector: col_pag.container_collector,
     })
 }
 
@@ -351,6 +355,7 @@ pub(crate) fn layout_multicol_children(
 
                 let worker_sync = paginator.worker_sync.clone();
                 let assets = paginator.assets;
+                let record_containers = paginator.container_collector.is_some();
                 let mut layout_cx = std::mem::take(&mut paginator.layout_cx);
                 let style_tree = paginator.style_tree_ref();
 
@@ -364,6 +369,7 @@ pub(crate) fn layout_multicol_children(
                     &mut layout_cx,
                     worker_sync.clone(),
                     assets,
+                    record_containers,
                 );
 
                 let Ok(mut result) = initial else {
@@ -416,6 +422,7 @@ pub(crate) fn layout_multicol_children(
                                 &mut layout_cx,
                                 worker_sync.clone(),
                                 assets,
+                                record_containers,
                             ) && trial.pages.len() <= max_target_cols
                             {
                                 result = trial;
@@ -428,6 +435,12 @@ pub(crate) fn layout_multicol_children(
                 }
 
                 paginator.layout_cx = layout_cx;
+                if let (Some(dst), Some(src)) = (
+                    paginator.container_collector.as_mut(),
+                    result.container_collector.take(),
+                ) {
+                    dst.extend_from(src);
+                }
 
                 // Place virtual columns onto physical pages in bands of `geom.count`.
                 // Pre-bucket per-virtual-column links, anchors, and bookmarks once (O(cols + items)).

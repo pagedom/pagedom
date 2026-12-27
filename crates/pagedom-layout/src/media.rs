@@ -666,10 +666,26 @@ fn classify_and_measure_image(bytes: Vec<u8>, hint_svg: bool) -> Option<(ImageSo
     }
 
     // SVG text detection
-    let trimmed = std::str::from_utf8(&bytes).ok()?.trim_start();
-    if hint_svg
-        || trimmed.starts_with("<svg")
-        || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
+    let trimmed = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}')
+        .trim_start();
+    let has_svg_tag = find_svg_open_tag(trimmed).is_some();
+    if has_svg_tag
+        && (hint_svg
+            || trimmed
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"<svg"))
+            || trimmed
+                .as_bytes()
+                .get(..5)
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"<?xml"))
+            || trimmed.starts_with("<!--")
+            || trimmed
+                .as_bytes()
+                .get(..9)
+                .is_some_and(|h| h.eq_ignore_ascii_case(b"<!doctype")))
     {
         let (w, h) = extract_svg_root_dimensions(trimmed);
         return Some((ImageSource::Svg(Arc::new(bytes)), w, h));
@@ -678,12 +694,46 @@ fn classify_and_measure_image(bytes: Vec<u8>, hint_svg: bool) -> Option<(ImageSo
     None
 }
 
+/// Finds the byte offset of the first `<svg` opening tag (case-insensitive,
+/// followed by ASCII whitespace, `>`, or `/`) without slicing across UTF-8 boundaries.
+fn find_svg_open_tag(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"<svg")
+            && bytes
+                .get(i + 4)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the byte offset of the closing `>` of an XML opening tag, respecting quotes.
+fn find_open_tag_end(tag_tail: &str) -> Option<usize> {
+    let bytes = tag_tail.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            Some(_) | None => {}
+        }
+    }
+    None
+}
+
 fn extract_svg_root_dimensions(svg_text: &str) -> (Pt, Pt) {
-    let Some(svg_start) = svg_text.find("<svg") else {
+    let Some(svg_start) = find_svg_open_tag(svg_text) else {
         return (DEFAULT_REPLACED_WIDTH, DEFAULT_REPLACED_HEIGHT);
     };
     let tail = &svg_text[svg_start..];
-    let Some(tag_end) = tail.find('>') else {
+    let Some(tag_end) = find_open_tag_end(tail) else {
         return (DEFAULT_REPLACED_WIDTH, DEFAULT_REPLACED_HEIGHT);
     };
     let open_tag = &tail[..tag_end];
@@ -695,10 +745,26 @@ fn extract_svg_root_dimensions(svg_text: &str) -> (Pt, Pt) {
     match (attr_w, attr_h, viewbox) {
         (Some(w), Some(h), _) => (w, h),
         (Some(w), None, Some((vw, vh))) if vw.raw() > 0.0 => {
-            (w, Pt(w.raw() * (vh.raw() / vw.raw())))
+            let h = w.raw() * (vh.raw() / vw.raw());
+            (
+                w,
+                if h.is_finite() && h > 0.0 {
+                    Pt(h)
+                } else {
+                    DEFAULT_REPLACED_HEIGHT
+                },
+            )
         }
         (None, Some(h), Some((vw, vh))) if vh.raw() > 0.0 => {
-            (Pt(h.raw() * (vw.raw() / vh.raw())), h)
+            let w = h.raw() * (vw.raw() / vh.raw());
+            (
+                if w.is_finite() && w > 0.0 {
+                    Pt(w)
+                } else {
+                    DEFAULT_REPLACED_WIDTH
+                },
+                h,
+            )
         }
         (None, None, Some((vw, vh))) => (vw, vh),
         (Some(w), None, _) => (w, DEFAULT_REPLACED_HEIGHT),
@@ -710,24 +776,52 @@ fn extract_svg_root_dimensions(svg_text: &str) -> (Pt, Pt) {
 fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
     let bytes = tag.as_bytes();
     let mut i = 0;
+
+    // Skip optional leading `<tagname` cleanly before scanning attributes.
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'<') {
+        i += 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+    }
+
     while i < bytes.len() {
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
+        if i >= bytes.len() || bytes[i] == b'/' || bytes[i] == b'>' {
+            break;
+        }
+
         let key_start = i;
         while i < bytes.len()
             && !bytes[i].is_ascii_whitespace()
             && bytes[i] != b'='
             && bytes[i] != b'/'
+            && bytes[i] != b'>'
         {
             i += 1;
         }
+        if i == key_start {
+            // Unexpected punctuation (e.g. stray `=`): advance by one full UTF-8 char.
+            let step = tag[i..].chars().next().map_or(1, char::len_utf8);
+            i += step;
+            continue;
+        }
         let key = &tag[key_start..i];
+
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() || bytes[i] != b'=' {
-            i += 1;
+            // Valueless attribute: do NOT consume the next attribute's first character.
             continue;
         }
         i += 1; // skip '='
@@ -737,19 +831,31 @@ fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
         if i >= bytes.len() {
             break;
         }
+
         let quote = bytes[i];
-        if quote != b'"' && quote != b'\'' {
-            continue;
-        }
-        i += 1;
-        let val_start = i;
-        while i < bytes.len() && bytes[i] != quote {
+        let val = if quote == b'"' || quote == b'\'' {
             i += 1;
-        }
-        let val = &tag[val_start..i];
-        if i < bytes.len() {
-            i += 1;
-        }
+            let val_start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1;
+            }
+            let v = &tag[val_start..i];
+            if i < bytes.len() {
+                i += 1;
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'>'
+                && !(bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'>'))
+            {
+                i += 1;
+            }
+            &tag[val_start..i]
+        };
+
         if key.eq_ignore_ascii_case(name) {
             return Some(val);
         }
@@ -797,11 +903,14 @@ fn parse_viewbox_pt(raw: &str) -> Option<(Pt, Pt)> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse::<f32>().ok())
         .collect();
-    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
-        Some((Pt::from_px(nums[2]), Pt::from_px(nums[3])))
-    } else {
-        None
+    if nums.len() == 4 && nums.iter().all(|v| v.is_finite()) && nums[2] > 0.0 && nums[3] > 0.0 {
+        let w = Pt::from_px(nums[2]);
+        let h = Pt::from_px(nums[3]);
+        if w.raw().is_finite() && h.raw().is_finite() && w.raw() > 0.0 && h.raw() > 0.0 {
+            return Some((w, h));
+        }
     }
+    None
 }
 
 /// Resolves the final content-box `(width, height)` of a replaced element within `container_width`,
@@ -1042,5 +1151,48 @@ pub(crate) fn compute_object_fit(
             };
             (draw, clip)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_svg_root_dimensions_parses_first_attr_quoted_gt_and_non_ascii() {
+        // Previously, `extract_xml_attr` ate the `'w'` of `width` right after `<svg `.
+        let (w, h) = extract_svg_root_dimensions(r#"<svg width="200" height="100"></svg>"#);
+        assert!((w.raw() - Pt::from_px(200.0).raw()).abs() < 0.01);
+        assert!((h.raw() - Pt::from_px(100.0).raw()).abs() < 0.01);
+
+        // Quoted `>` inside an earlier attribute must not truncate `<svg ...>`.
+        let (w2, h2) = extract_svg_root_dimensions(
+            r#"<svg data-expr="a>b" width="160px" height="80px"><rect/></svg>"#,
+        );
+        assert!((w2.raw() - Pt::from_px(160.0).raw()).abs() < 0.01);
+        assert!((h2.raw() - Pt::from_px(80.0).raw()).abs() < 0.01);
+
+        // Non-ASCII valueless attribute / stray punctuation must never panic on UTF-8 boundaries.
+        let (w3, h3) =
+            extract_svg_root_dimensions(r#"<svg 日本語 =🚀 width="120" height="60"></svg>"#);
+        assert!((w3.raw() - Pt::from_px(120.0).raw()).abs() < 0.01);
+        assert!((h3.raw() - Pt::from_px(60.0).raw()).abs() < 0.01);
+
+        // Non-finite `viewBox` must be rejected cleanly.
+        assert!(parse_viewbox_pt("0 0 inf inf").is_none());
+        assert!(parse_viewbox_pt("0 0 NaN 100").is_none());
+        assert!(parse_viewbox_pt("0 0 1e39 100").is_none());
+    }
+
+    #[test]
+    fn classify_svg_with_hint_requires_svg_open_tag() {
+        assert!(classify_and_measure_image(b"not an svg at all".to_vec(), true).is_none());
+        let ok = classify_and_measure_image(
+            b"\xef\xbb\xbf<!-- comment --><svg width=\"200\" height=\"50\"></svg>".to_vec(),
+            true,
+        )
+        .expect("valid svg with BOM and comment");
+        assert!((ok.1.raw() - Pt::from_px(200.0).raw()).abs() < 0.01);
+        assert!((ok.2.raw() - Pt::from_px(50.0).raw()).abs() < 0.01);
     }
 }

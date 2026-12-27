@@ -19,7 +19,7 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
 
 ### Wave 1 — Security, Stability & Correctness
 - [x] **Step 1:** Consolidate & harden asset, `data:` URI, and WOFF loading (`base_dir` traversal/UNC SSRF)
-- [ ] **Step 2:** Crash, hang, DoS, finiteness & `x86_64`/`wasm32` determinism hardening
+- [x] **Step 2:** Crash, hang, DoS, finiteness & `x86_64`/`wasm32` determinism hardening
 - [ ] **Step 3:** CSS parser, selector & cascade spec fixes (+ unit tests for `values`/`visual`/`property`)
 - [ ] **Step 4:** Layout, paint, PDF/UA, `Document`, CLI, Python & WASM correctness fixes
 
@@ -74,22 +74,22 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
   - `crates/pagedom-css/src/counter_style.rs` (L472–491, L1070–1080), `parser.rs` (L1117–1228), `color4.rs` (L278–336, L480–482, L594–717), `selector.rs` (L621–684, L1026–1086), `values.rs`, `visual.rs`, `calc.rs`, `container.rs`, `modern.rs`
   - `crates/pagedom-dom/src/lib.rs` (L20–22, L298–341, L568–625), `parser.rs` (L100)
 - **Tasks:**
-  - [ ] Fix UTF-8 slicing panics:
+  - [x] Fix UTF-8 slicing panics:
     - `rewrite_svg_font_family_aliases`: compare via `.as_bytes().get(..N)` + fix tag/attr context boundaries and outer-quote handling.
     - `media.rs::extract_xml_attr`: skip the tag name cleanly (fixing the bug that ate `'w'` in `<svg width="200">`), advance by UTF-8 char boundary, handle `>` inside quotes, and verify `<svg` presence when `hint_svg` is true.
     - `inline.rs::find_word_abs_start` and `extract_run_groups`: clamp/validate UTF-8 char boundaries before slicing.
-  - [ ] Fix `f32` infinite loops:
+  - [x] Fix `f32` infinite loops:
     - `pagedom-paint::emit_background_image`: check `.is_finite()` and compute `start_x`/`start_y` via `rem_euclid` (eliminating `while x > ...` hang and off-screen tile exhaustion).
     - `pagedom-pdf-backend::build_wavy_line_path`: check `.is_finite()`, guard `half_wave` against precision stall, and cap total wave segments.
-  - [ ] Close CSS/DOM DoS vectors:
+  - [x] Close CSS/DOM DoS vectors:
     - Cap `CounterPad::min_length` (e.g. `<= 128`) and output bytes in `apply_pad`.
     - Enforce a 16 KiB expanded byte limit in CSS Nesting (`substitute_nesting_selector` / `resolve_nested_selector_list`).
     - Thread `MAX_COLOR_DEPTH = 32` through `parse_color`/`color-mix`/`light-dark`/relative colors, and check `depth > MAX_CHANNEL_EXPR_DEPTH` at top of `parse_channel_unary`.
     - Make `Document::write_xml_node` iterative with an explicit stack; guard `Document::append_child(x, x)` self-cycles and clamp `max_nodes` below `u32::MAX`.
     - Add `(node_idx, rest_idx)` memoization to `Selector::matches_prefix` and enforce `MAX_COMBINATORS = 64`.
-  - [ ] Fix `x86_64` vs `wasm32` determinism bug: replace `CONTAINER_SIZE_RECORDER` `thread_local!` with an explicit collector threaded through layout and merged deterministically from Rayon table workers.
-  - [ ] Add `.is_finite()` checks across CSS lengths/angles/ratios/`calc`/`CmykColor::with_alpha`/`ColorMatrix`, HTML `<td width="inf">`, SVG `viewBox`, and PDF backend path/stroke/gradient/glyph/singular-transform handlers.
-  - [ ] Replace all 11 remaining production `.unwrap()`/`.expect()` calls with safe pattern matching (`try_into`, `if let Some`).
+  - [x] Fix `x86_64` vs `wasm32` determinism bug: replace `CONTAINER_SIZE_RECORDER` `thread_local!` with an explicit collector threaded through layout and merged deterministically from Rayon table workers.
+  - [x] Add `.is_finite()` checks across CSS lengths/angles/ratios/`calc`/`CmykColor::with_alpha`/`ColorMatrix`, HTML `<td width="inf">`, SVG `viewBox`, and PDF backend path/stroke/gradient/glyph/singular-transform handlers.
+  - [x] Replace all 11 remaining production `.unwrap()`/`.expect()` calls with safe pattern matching (`try_into`, `if let Some`).
 - **Acceptance Criteria:**
   - Dedicated stress/fuzz regression tests cover non-ASCII SVGs with font aliases, `<svg width="200">`, `pad: 2147483647 "0"`, 28-deep `& &` nesting, 100-deep `color-mix()`, 20-combinator selectors, `background-position: 1e8pt 0`, `<td width="inf">`, and `@container` inside a 64-cell table (verified identical with and without `parallel`).
   - `grep` confirms 0 `.unwrap()`/`.expect()` in production code across all workspace crates.

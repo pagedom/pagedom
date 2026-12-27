@@ -147,6 +147,9 @@ pub struct Document {
 impl Document {
     /// Default defensive limit on DOM nodes per document.
     pub const DEFAULT_MAX_NODES: usize = 500_000;
+    /// Hard upper bound on DOM nodes so `NodeId(u32)` never overflows and parser
+    /// overflow sentinel IDs stay strictly disjoint from allocated arena indices.
+    pub const MAX_SAFE_NODES: usize = (u32::MAX as usize) - 65_536;
 
     /// Creates an empty document containing only the root [`NodeData::Document`] node.
     #[must_use]
@@ -167,7 +170,7 @@ impl Document {
         };
         Self {
             nodes: vec![root],
-            max_nodes: max_nodes.max(1),
+            max_nodes: max_nodes.clamp(1, Self::MAX_SAFE_NODES),
         }
     }
 
@@ -295,7 +298,21 @@ impl Document {
     }
 
     /// Appends `child` as the last child of `parent`, detaching it from any old parent first.
+    ///
+    /// Self-parenting and ancestor cycles are ignored as no-ops to preserve tree acyclicity.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if parent == child {
+            return;
+        }
+        if self.nodes[child.index()].first_child.is_some() {
+            let mut cursor = self.nodes[parent.index()].parent;
+            while let Some(anc) = cursor {
+                if anc == child {
+                    return;
+                }
+                cursor = self.nodes[anc.index()].parent;
+            }
+        }
         if self.nodes[child.index()].parent.is_some() {
             self.remove_from_parent(child);
         }
@@ -315,7 +332,7 @@ impl Document {
 
     /// Inserts `new_node` immediately before `sibling` under `sibling`'s parent.
     ///
-    /// If `sibling` has no parent, this is a no-op.
+    /// If `sibling` has no parent, or if inserting would create a cycle, this is a no-op.
     pub fn insert_before(&mut self, sibling: NodeId, new_node: NodeId) {
         if sibling == new_node {
             return;
@@ -323,6 +340,18 @@ impl Document {
         let Some(parent) = self.nodes[sibling.index()].parent else {
             return;
         };
+        if parent == new_node {
+            return;
+        }
+        if self.nodes[new_node.index()].first_child.is_some() {
+            let mut cursor = self.nodes[parent.index()].parent;
+            while let Some(anc) = cursor {
+                if anc == new_node {
+                    return;
+                }
+                cursor = self.nodes[anc.index()].parent;
+            }
+        }
         if self.nodes[new_node.index()].parent.is_some() {
             self.remove_from_parent(new_node);
         }
@@ -567,60 +596,82 @@ impl Document {
 
     fn write_xml_node(
         &self,
-        node_id: NodeId,
-        is_svg_root: bool,
+        root_id: NodeId,
+        root_is_svg: bool,
         default_font_family: Option<&str>,
         out: &mut String,
     ) {
-        match &self.get(node_id).data {
-            NodeData::Element(el) => {
-                out.push('<');
-                out.push_str(&el.tag);
+        enum XmlFrame<'a> {
+            Enter { id: NodeId, is_svg_root: bool },
+            Close(&'a str),
+        }
 
-                let mut has_xmlns = false;
-                let mut has_font_family = false;
-                for attr in &el.attrs {
-                    if attr.name.eq_ignore_ascii_case("xmlns") {
-                        has_xmlns = true;
-                    }
-                    if attr.name.eq_ignore_ascii_case("font-family") {
-                        has_font_family = true;
-                    }
-                    out.push(' ');
-                    out.push_str(&attr.name);
-                    out.push_str("=\"");
-                    push_xml_attr_escaped(&attr.value, out);
-                    out.push('"');
-                }
-                if is_svg_root && !has_xmlns {
-                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
-                }
-                if is_svg_root
-                    && !has_font_family
-                    && let Some(family) = default_font_family
-                    && !family.is_empty()
-                {
-                    out.push_str(" font-family=\"");
-                    push_xml_attr_escaped(family, out);
-                    out.push('"');
-                }
-
-                if self.get(node_id).first_child.is_none() {
-                    out.push_str("/>");
-                } else {
-                    out.push('>');
-                    for child_id in self.children(node_id) {
-                        self.write_xml_node(child_id, false, None, out);
-                    }
+        let mut stack = vec![XmlFrame::Enter {
+            id: root_id,
+            is_svg_root: root_is_svg,
+        }];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                XmlFrame::Close(tag) => {
                     out.push_str("</");
-                    out.push_str(&el.tag);
+                    out.push_str(tag);
                     out.push('>');
                 }
+                XmlFrame::Enter { id, is_svg_root } => match &self.get(id).data {
+                    NodeData::Element(el) => {
+                        out.push('<');
+                        out.push_str(&el.tag);
+
+                        let mut has_xmlns = false;
+                        let mut has_font_family = false;
+                        for attr in &el.attrs {
+                            if attr.name.eq_ignore_ascii_case("xmlns") {
+                                has_xmlns = true;
+                            }
+                            if attr.name.eq_ignore_ascii_case("font-family") {
+                                has_font_family = true;
+                            }
+                            out.push(' ');
+                            out.push_str(&attr.name);
+                            out.push_str("=\"");
+                            push_xml_attr_escaped(&attr.value, out);
+                            out.push('"');
+                        }
+                        if is_svg_root && !has_xmlns {
+                            out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                        }
+                        if is_svg_root
+                            && !has_font_family
+                            && let Some(family) = default_font_family
+                            && !family.is_empty()
+                        {
+                            out.push_str(" font-family=\"");
+                            push_xml_attr_escaped(family, out);
+                            out.push('"');
+                        }
+
+                        if self.get(id).first_child.is_none() {
+                            out.push_str("/>");
+                        } else {
+                            out.push('>');
+                            stack.push(XmlFrame::Close(&el.tag));
+                            // Push children in reverse order so LIFO pops them in document order.
+                            let mut cursor = self.get(id).last_child;
+                            while let Some(child_id) = cursor {
+                                stack.push(XmlFrame::Enter {
+                                    id: child_id,
+                                    is_svg_root: false,
+                                });
+                                cursor = self.get(child_id).prev_sibling;
+                            }
+                        }
+                    }
+                    NodeData::Text(text) => {
+                        push_xml_text_escaped(text, out);
+                    }
+                    _ => {}
+                },
             }
-            NodeData::Text(text) => {
-                push_xml_text_escaped(text, out);
-            }
-            _ => {}
         }
     }
 }
@@ -821,5 +872,61 @@ mod tests {
             let err = Document::parse_html_with_max_nodes(complex, limit).unwrap_err();
             assert_eq!(err, DomError::NodeBudgetExceeded { limit });
         }
+    }
+
+    #[test]
+    fn append_child_rejects_self_and_ancestor_cycles_and_clamps_max_nodes() {
+        let mut doc = Document::with_max_nodes(usize::MAX);
+        assert!(doc.max_nodes() < u32::MAX as usize);
+
+        let a = doc
+            .alloc(NodeData::Element(ElementData {
+                tag: "div".to_string(),
+                attrs: Vec::new(),
+            }))
+            .unwrap();
+        let b = doc
+            .alloc(NodeData::Element(ElementData {
+                tag: "span".to_string(),
+                attrs: Vec::new(),
+            }))
+            .unwrap();
+        doc.append_child(doc.root(), a);
+        doc.append_child(a, b);
+
+        // Self-cycle and ancestor-cycle mutations must be ignored as no-ops.
+        doc.append_child(a, a);
+        doc.append_child(b, a);
+        doc.insert_before(b, a);
+
+        assert_eq!(doc.get(a).parent, Some(doc.root()));
+        assert_eq!(doc.get(b).parent, Some(a));
+        assert_eq!(doc.max_depth(), 2);
+    }
+
+    #[test]
+    fn serialize_svg_is_iterative_on_deeply_nested_trees() {
+        let mut doc = Document::with_max_nodes(10_000);
+        let svg = doc
+            .alloc(NodeData::Element(ElementData {
+                tag: "svg".to_string(),
+                attrs: Vec::new(),
+            }))
+            .unwrap();
+        doc.append_child(doc.root(), svg);
+        let mut parent = svg;
+        for _ in 0..4_000 {
+            let g = doc
+                .alloc(NodeData::Element(ElementData {
+                    tag: "g".to_string(),
+                    attrs: Vec::new(),
+                }))
+                .unwrap();
+            doc.append_child(parent, g);
+            parent = g;
+        }
+        let xml = doc.serialize_svg(svg, None);
+        assert!(xml.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg"><g>"#));
+        assert!(xml.ends_with("</g></svg>"));
     }
 }

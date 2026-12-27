@@ -1114,17 +1114,28 @@ fn split_top_level_selectors(raw: &str) -> Vec<&str> {
     items
 }
 
+/// Maximum byte size of an expanded nested CSS selector to prevent exponential `& &` blowup.
+const MAX_NESTED_SELECTOR_BYTES: usize = 16 * 1024;
+
+fn push_selector_part(out: &mut String, part: &str) -> bool {
+    if out.len().saturating_add(part.len()) > MAX_NESTED_SELECTOR_BYTES {
+        return false;
+    }
+    out.push_str(part);
+    true
+}
+
 fn substitute_nesting_selector(
     raw: &str,
     parent_ref: &str,
     depth: usize,
 ) -> Option<(String, bool)> {
-    if depth >= MAX_NESTING_DEPTH {
+    if depth >= MAX_NESTING_DEPTH || raw.len() > MAX_NESTED_SELECTOR_BYTES {
         return None;
     }
     let mut input = ParserInput::new(raw);
     let mut parser = Parser::new(&mut input);
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_NESTED_SELECTOR_BYTES));
     let mut had_ampersand = false;
     let mut copied_until = parser.position();
 
@@ -1135,8 +1146,11 @@ fn substitute_nesting_selector(
         };
         match token {
             Token::Delim('&') => {
-                out.push_str(parser.slice(copied_until..before));
-                out.push_str(parent_ref);
+                if !push_selector_part(&mut out, parser.slice(copied_until..before))
+                    || !push_selector_part(&mut out, parent_ref)
+                {
+                    return None;
+                }
                 copied_until = parser.position();
                 had_ampersand = true;
             }
@@ -1153,10 +1167,13 @@ fn substitute_nesting_selector(
                 let (sub, nested_had) =
                     substitute_nesting_selector(&inner_raw, parent_ref, depth + 1)?;
                 if nested_had {
-                    out.push_str(parser.slice(copied_until..before));
-                    out.push_str(&open_str);
-                    out.push_str(&sub);
-                    out.push(')');
+                    if !push_selector_part(&mut out, parser.slice(copied_until..before))
+                        || !push_selector_part(&mut out, &open_str)
+                        || !push_selector_part(&mut out, &sub)
+                        || !push_selector_part(&mut out, ")")
+                    {
+                        return None;
+                    }
                     copied_until = parser.position();
                     had_ampersand = true;
                 }
@@ -1177,10 +1194,13 @@ fn substitute_nesting_selector(
                 let (sub, nested_had) =
                     substitute_nesting_selector(&inner_raw, parent_ref, depth + 1)?;
                 if nested_had {
-                    out.push_str(parser.slice(copied_until..before));
-                    out.push_str(open_ch);
-                    out.push_str(&sub);
-                    out.push_str(close_ch);
+                    if !push_selector_part(&mut out, parser.slice(copied_until..before))
+                        || !push_selector_part(&mut out, open_ch)
+                        || !push_selector_part(&mut out, &sub)
+                        || !push_selector_part(&mut out, close_ch)
+                    {
+                        return None;
+                    }
                     copied_until = parser.position();
                     had_ampersand = true;
                 }
@@ -1188,7 +1208,9 @@ fn substitute_nesting_selector(
             _ => {}
         }
     }
-    out.push_str(parser.slice_from(copied_until));
+    if !push_selector_part(&mut out, parser.slice_from(copied_until)) {
+        return None;
+    }
     Some((out, had_ampersand))
 }
 
@@ -1197,20 +1219,40 @@ fn resolve_nested_selector_list(
     parent_selectors: &[Selector],
     parent_raw: &str,
 ) -> Option<(Vec<Selector>, String)> {
+    if raw_child_list.len() > MAX_NESTED_SELECTOR_BYTES {
+        return None;
+    }
     let parent_ref = build_parent_ref(parent_selectors, parent_raw);
+    if parent_ref.len() > MAX_NESTED_SELECTOR_BYTES {
+        return None;
+    }
     let parts = split_top_level_selectors(raw_child_list);
     if parts.is_empty() {
         return None;
     }
     let mut resolved_parts = Vec::with_capacity(parts.len());
     let mut selectors = Vec::with_capacity(parts.len());
+    let mut total_bytes = 0_usize;
     for part in parts {
         let (substituted, had_amp) = substitute_nesting_selector(part, &parent_ref, 0)?;
         let full = if had_amp {
             substituted
         } else {
+            if parent_ref
+                .len()
+                .saturating_add(1)
+                .saturating_add(part.len())
+                > MAX_NESTED_SELECTOR_BYTES
+            {
+                return None;
+            }
             format!("{parent_ref} {part}")
         };
+        let sep = if resolved_parts.is_empty() { 0 } else { 2 };
+        total_bytes = total_bytes.saturating_add(sep).saturating_add(full.len());
+        if total_bytes > MAX_NESTED_SELECTOR_BYTES {
+            return None;
+        }
         let parsed = {
             let mut p_in = ParserInput::new(&full);
             let mut p = Parser::new(&mut p_in);

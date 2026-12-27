@@ -619,6 +619,11 @@ fn generate_representation(rule: &ResolvedRuleRef<'_>, value: i32) -> Option<Str
     }
 }
 
+/// Maximum `pad` minimum-length honored by `@counter-style` to prevent memory exhaustion.
+const MAX_PAD_LENGTH: usize = 128;
+/// Maximum byte length of a padded counter representation.
+const MAX_PAD_OUTPUT_BYTES: usize = 1024;
+
 fn apply_pad(
     repr: String,
     min_length: usize,
@@ -626,12 +631,21 @@ fn apply_pad(
     is_negative: bool,
     neg: Option<&CounterNegative>,
 ) -> String {
+    let capped_min = min_length.min(MAX_PAD_LENGTH);
     let char_len = repr.chars().count();
-    if char_len >= min_length || symbol.is_empty() {
+    if char_len >= capped_min || symbol.is_empty() {
         return repr;
     }
-    let needed = min_length - char_len;
-    let padding = symbol.repeat(needed);
+    let needed = capped_min - char_len;
+    let max_repeats = MAX_PAD_OUTPUT_BYTES
+        .saturating_sub(repr.len())
+        .checked_div(symbol.len())
+        .unwrap_or(0);
+    let repeats = needed.min(max_repeats);
+    if repeats == 0 {
+        return repr;
+    }
+    let padding = symbol.repeat(repeats);
     if is_negative {
         let pre = neg.map_or("-", |n| n.prefix.as_str());
         if let Some(rest) = repr.strip_prefix(pre) {
@@ -1196,7 +1210,7 @@ impl<'i> cssparser::DeclarationParser<'i> for CounterStyleDescriptorParser<'_> {
                     && let Some(sym) = parse_symbol(input)
                 {
                     self.rule.pad = Some(CounterPad {
-                        min_length: len as usize,
+                        min_length: (len as usize).min(MAX_PAD_LENGTH),
                         symbol: sym,
                     });
                 }

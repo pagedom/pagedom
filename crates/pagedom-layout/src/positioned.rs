@@ -147,6 +147,7 @@ pub(crate) fn layout_out_of_flow_box(
     static_y: Pt,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
+    collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (i32, Vec<Fragment>, PositionedOutputs) {
     let Some(style) = child_style(child) else {
         return (0, Vec::new(), PositionedOutputs::default());
@@ -256,6 +257,7 @@ pub(crate) fn layout_out_of_flow_box(
             font_cx,
             layout_cx,
             &mut outputs,
+            collector,
         ),
         BlockChild::Table(table) => {
             let ov = BoxOverride {
@@ -273,6 +275,7 @@ pub(crate) fn layout_out_of_flow_box(
                 Some(ov),
                 font_cx,
                 layout_cx,
+                collector,
             )
         }
         BlockChild::FlexGrid(fg) => {
@@ -301,6 +304,7 @@ pub(crate) fn layout_out_of_flow_box(
                 Some(ov),
                 font_cx,
                 layout_cx,
+                collector,
             )
         }
         BlockChild::Replaced(rep) => {
@@ -407,6 +411,7 @@ fn layout_positioned_block(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
     outputs: &mut PositionedOutputs,
+    mut collector: Option<&mut crate::ContainerSizeCollector>,
 ) -> (f32, Vec<Fragment>) {
     let style = &block.style;
     let bw = style.borders.widths();
@@ -447,7 +452,14 @@ fn layout_positioned_block(
     let (inner_h, mut inner_frags) = if block.is_hr {
         (1.0, Vec::new())
     } else if !has_out_of_flow {
-        layout_unpaginated_children(&block.children, content_x, content_w, font_cx, layout_cx)
+        layout_unpaginated_children(
+            &block.children,
+            content_x,
+            content_w,
+            font_cx,
+            layout_cx,
+            collector.as_deref_mut(),
+        )
     } else {
         layout_unpaginated_children_iter(
             block.children.iter().filter(|ch| {
@@ -458,6 +470,7 @@ fn layout_positioned_block(
             content_w,
             font_cx,
             layout_cx,
+            collector.as_deref_mut(),
         )
     };
 
@@ -500,6 +513,7 @@ fn layout_positioned_block(
                 Pt(top_chrome),
                 font_cx,
                 layout_cx,
+                collector.as_deref_mut(),
             );
             outputs.anchors.extend(abs_out.anchors);
             outputs.explicit_links.extend(abs_out.explicit_links);
@@ -602,38 +616,39 @@ pub(crate) fn emit_fixed_elements(
                 cb_key_base.2,
                 cb_key_base.3,
             );
-            let (z_index, frags) =
-                if rendered_first && let Some((z, cached_frags, cached_links)) = cache.get(&key) {
-                    for (rect, href, sn) in cached_links {
+            let (z_index, frags) = if rendered_first
+                && let Some((z, cached_frags, cached_links)) = cache.get(&key)
+            {
+                for (rect, href, sn) in cached_links {
+                    explicit_links.push((page_idx, *rect, href.clone(), *sn));
+                }
+                (*z, cached_frags.clone())
+            } else {
+                let (z_index, mut frags, outputs) =
+                    layout_out_of_flow_box(&fixed.child, cb, cb.x, cb.y, font_cx, layout_cx, None);
+                // On repeated pages after the first, tag fixed fragments as pagination artifacts for PDF/UA.
+                if rendered_first {
+                    mark_fragments_as_artifact(&mut frags, ArtifactKind::PaginationOther);
+                }
+                if cache_enabled {
+                    let mut artifact_frags = frags.clone();
+                    if !rendered_first {
+                        mark_fragments_as_artifact(
+                            &mut artifact_frags,
+                            ArtifactKind::PaginationOther,
+                        );
+                    }
+                    for (rect, href, sn) in &outputs.explicit_links {
                         explicit_links.push((page_idx, *rect, href.clone(), *sn));
                     }
-                    (*z, cached_frags.clone())
+                    cache.insert(key, (z_index, artifact_frags, outputs.explicit_links));
                 } else {
-                    let (z_index, mut frags, outputs) =
-                        layout_out_of_flow_box(&fixed.child, cb, cb.x, cb.y, font_cx, layout_cx);
-                    // On repeated pages after the first, tag fixed fragments as pagination artifacts for PDF/UA.
-                    if rendered_first {
-                        mark_fragments_as_artifact(&mut frags, ArtifactKind::PaginationOther);
+                    for (rect, href, sn) in outputs.explicit_links {
+                        explicit_links.push((page_idx, rect, href, sn));
                     }
-                    if cache_enabled {
-                        let mut artifact_frags = frags.clone();
-                        if !rendered_first {
-                            mark_fragments_as_artifact(
-                                &mut artifact_frags,
-                                ArtifactKind::PaginationOther,
-                            );
-                        }
-                        for (rect, href, sn) in &outputs.explicit_links {
-                            explicit_links.push((page_idx, *rect, href.clone(), *sn));
-                        }
-                        cache.insert(key, (z_index, artifact_frags, outputs.explicit_links));
-                    } else {
-                        for (rect, href, sn) in outputs.explicit_links {
-                            explicit_links.push((page_idx, rect, href, sn));
-                        }
-                    }
-                    (z_index, frags)
-                };
+                }
+                (z_index, frags)
+            };
             if let Some(slot) = page_layers.get_mut(page_idx) {
                 slot.push(LayeredGroup {
                     z_index,

@@ -678,8 +678,8 @@ fn resolve_styles_inner(
     cached: Option<&ContainerCache>,
 ) -> StyleTree {
     let ua = ua_stylesheet();
-    let owned_author_index: Option<RuleIndex>;
-    let owned_layer_ranks: Option<HashMap<String, usize>>;
+    let mut owned_author_index: Option<RuleIndex> = None;
+    let mut owned_layer_ranks: Option<HashMap<String, usize>> = None;
     let owned_dom_index: Option<DomIndex>;
 
     let (author_index, layer_ranks, dom_index): (
@@ -687,8 +687,6 @@ fn resolve_styles_inner(
         &HashMap<String, usize>,
         Option<&DomIndex>,
     ) = if let Some(cache) = cached {
-        owned_author_index = None;
-        owned_layer_ranks = None;
         let needs_dom = ua.index.needs_dom_index || cache.author_index.needs_dom_index;
         let cached_dom = cache.dom_index.as_ref().filter(|d| d.len() == doc.len());
         if needs_dom && cached_dom.is_none() {
@@ -702,19 +700,15 @@ fn resolve_styles_inner(
             owned_dom_index.as_ref().or(cached_dom),
         )
     } else {
-        owned_author_index = Some(RuleIndex::build(author_sheet));
-        owned_layer_ranks = Some(compute_layer_ranks(&author_sheet.layers));
-        let idx_ref = owned_author_index.as_ref().unwrap();
+        let idx_ref: &RuleIndex = owned_author_index.insert(RuleIndex::build(author_sheet));
+        let ranks_ref: &HashMap<String, usize> =
+            owned_layer_ranks.insert(compute_layer_ranks(&author_sheet.layers));
         owned_dom_index = if ua.index.needs_dom_index || idx_ref.needs_dom_index {
             Some(DomIndex::build(doc))
         } else {
             None
         };
-        (
-            idx_ref,
-            owned_layer_ranks.as_ref().unwrap(),
-            owned_dom_index.as_ref(),
-        )
+        (idx_ref, ranks_ref, owned_dom_index.as_ref())
     };
 
     let match_node = |idx: usize| -> Option<Vec<OrderedDecl<'_>>> {

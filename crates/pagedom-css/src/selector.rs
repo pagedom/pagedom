@@ -698,7 +698,14 @@ impl Selector {
         if !last_ok {
             return false;
         }
-        self.matches_prefix(doc, node_id, last_idx, dom_index)
+        let needs_memo = self.rest.len() >= 2
+            && self
+                .rest
+                .iter()
+                .any(|(c, _)| matches!(c, Combinator::Descendant | Combinator::SubsequentSibling));
+        let mut failed: Option<std::collections::HashSet<(usize, usize)>> =
+            needs_memo.then(std::collections::HashSet::new);
+        self.matches_prefix(doc, node_id, last_idx, dom_index, &mut failed)
     }
 
     fn matches_prefix(
@@ -707,7 +714,14 @@ impl Selector {
         node_id: NodeId,
         rest_idx: usize,
         dom_index: Option<&DomIndex>,
+        failed: &mut Option<std::collections::HashSet<(usize, usize)>>,
     ) -> bool {
+        if let Some(seen) = failed.as_ref()
+            && seen.contains(&(node_id.index(), rest_idx))
+        {
+            return false;
+        }
+
         let (combinator, _) = &self.rest[rest_idx];
         let target_compound = if rest_idx == 0 {
             &self.first
@@ -715,7 +729,7 @@ impl Selector {
             &self.rest[rest_idx - 1].1
         };
 
-        let check_candidate = |candidate: NodeId| -> bool {
+        let mut check_candidate = |candidate: NodeId| -> bool {
             let Some(el) = doc.element(candidate) else {
                 return false;
             };
@@ -729,7 +743,7 @@ impl Selector {
             if rest_idx == 0 {
                 true
             } else {
-                self.matches_prefix(doc, candidate, rest_idx - 1, dom_index)
+                self.matches_prefix(doc, candidate, rest_idx - 1, dom_index, failed)
             }
         };
 
@@ -740,30 +754,39 @@ impl Selector {
             )
         };
 
-        match combinator {
-            Combinator::Child => doc.get(node_id).parent.is_some_and(check_candidate),
+        let matched = match combinator {
+            Combinator::Child => doc.get(node_id).parent.is_some_and(&mut check_candidate),
             Combinator::Descendant => {
                 let mut cursor = doc.get(node_id).parent;
+                let mut found = false;
                 while let Some(ancestor) = cursor {
                     if check_candidate(ancestor) {
-                        return true;
+                        found = true;
+                        break;
                     }
                     cursor = doc.get(ancestor).parent;
                 }
-                false
+                found
             }
-            Combinator::NextSibling => prev_sib(node_id).is_some_and(check_candidate),
+            Combinator::NextSibling => prev_sib(node_id).is_some_and(&mut check_candidate),
             Combinator::SubsequentSibling => {
                 let mut cursor = prev_sib(node_id);
+                let mut found = false;
                 while let Some(sib) = cursor {
                     if check_candidate(sib) {
-                        return true;
+                        found = true;
+                        break;
                     }
                     cursor = prev_sib(sib);
                 }
-                false
+                found
             }
+        };
+
+        if !matched && let Some(seen) = failed.as_mut() {
+            seen.insert((node_id.index(), rest_idx));
         }
+        matched
     }
 }
 
@@ -1106,6 +1129,9 @@ fn parse_forgiving_selector_list(
     Ok(valid)
 }
 
+/// Hard cap on combinators per complex selector to bound matching complexity.
+const MAX_COMBINATORS: usize = 64;
+
 fn parse_complex_selector(
     input: &mut Parser<'_, '_>,
     depth: usize,
@@ -1159,6 +1185,10 @@ fn parse_complex_selector(
 
         // A pseudo-element is only valid at the very end of a complex selector.
         if trailing_pseudo.is_some() {
+            return Err(CssParseError);
+        }
+
+        if rest.len() >= MAX_COMBINATORS {
             return Err(CssParseError);
         }
 

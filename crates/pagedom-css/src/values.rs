@@ -273,6 +273,9 @@ pub fn parse_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError>
     let token = input.next().map_err(|_| CssParseError)?;
     match token {
         Token::Dimension { value, unit, .. } => {
+            if !value.is_finite() {
+                return Err(CssParseError);
+            }
             if unit.eq_ignore_ascii_case("pt") {
                 Ok(Length::Pt(*value))
             } else if unit.eq_ignore_ascii_case("px") {
@@ -311,7 +314,14 @@ pub fn parse_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError>
                 Err(CssParseError)
             }
         }
-        Token::Percentage { unit_value, .. } => Ok(Length::Percent(*unit_value * 100.0)),
+        Token::Percentage { unit_value, .. } => {
+            let pct = *unit_value * 100.0;
+            if pct.is_finite() {
+                Ok(Length::Percent(pct))
+            } else {
+                Err(CssParseError)
+            }
+        }
         Token::Number { value, .. } if *value == 0.0 => Ok(Length::Zero),
         _ => Err(CssParseError),
     }
@@ -449,8 +459,18 @@ pub fn parse_box_shorthand(
 ///
 /// # Errors
 /// Returns [`CssParseError`] if the input does not represent a supported CSS color.
-#[allow(clippy::too_many_lines)]
 pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseError> {
+    parse_color_with_depth(input, 0)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn parse_color_with_depth(
+    input: &mut Parser<'_, '_>,
+    depth: usize,
+) -> Result<ColorValue, CssParseError> {
+    if depth >= crate::color4::MAX_COLOR_DEPTH {
+        return Err(CssParseError);
+    }
     let token = input.next().map_err(|_| CssParseError)?.clone();
     match token {
         Token::Hash(hex) | Token::IDHash(hex) => {
@@ -482,6 +502,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                         crate::color4::parse_relative_color_args(
                             crate::color4::RelativeColorSpace::Rgb,
                             args,
+                            depth + 1,
                         )
                         .map_err(|_| args.new_custom_error(()))
                     } else {
@@ -501,6 +522,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                         crate::color4::parse_relative_color_args(
                             crate::color4::RelativeColorSpace::Hsl,
                             args,
+                            depth + 1,
                         )
                         .map_err(|_| args.new_custom_error(()))
                     } else {
@@ -517,6 +539,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                     crate::color4::parse_relative_color_args(
                         crate::color4::RelativeColorSpace::Hwb,
                         args,
+                        depth + 1,
                     )
                     .map_err(|_| args.new_custom_error(()))
                 } else {
@@ -532,6 +555,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                     crate::color4::parse_relative_color_args(
                         crate::color4::RelativeColorSpace::Oklab,
                         args,
+                        depth + 1,
                     )
                     .map_err(|_| args.new_custom_error(()))
                 } else {
@@ -547,6 +571,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                     crate::color4::parse_relative_color_args(
                         crate::color4::RelativeColorSpace::Oklch,
                         args,
+                        depth + 1,
                     )
                     .map_err(|_| args.new_custom_error(()))
                 } else {
@@ -562,6 +587,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                     crate::color4::parse_relative_color_args(
                         crate::color4::RelativeColorSpace::Lab,
                         args,
+                        depth + 1,
                     )
                     .map_err(|_| args.new_custom_error(()))
                 } else {
@@ -577,6 +603,7 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                     crate::color4::parse_relative_color_args(
                         crate::color4::RelativeColorSpace::Lch,
                         args,
+                        depth + 1,
                     )
                     .map_err(|_| args.new_custom_error(()))
                 } else {
@@ -588,12 +615,13 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
             .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("light-dark") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_light_dark_args(args).map_err(|_| args.new_custom_error(()))
+                crate::color4::parse_light_dark_args(args, depth + 1)
+                    .map_err(|_| args.new_custom_error(()))
             })
             .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
         Token::Function(name) if name.eq_ignore_ascii_case("color-mix") => input
             .parse_nested_block(|args| {
-                crate::color4::parse_color_mix_args_value(args)
+                crate::color4::parse_color_mix_args_value(args, depth + 1)
                     .map_err(|_| args.new_custom_error(()))
             })
             .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
@@ -1270,7 +1298,12 @@ pub fn parse_aspect_ratio(input: &mut Parser<'_, '_>) -> Result<Option<f32>, Css
         if den <= 0.0 || !den.is_finite() {
             return Err(CssParseError);
         }
-        Ok(Some(num / den))
+        let ratio = num / den;
+        if ratio.is_finite() && ratio > 0.0 {
+            Ok(Some(ratio))
+        } else {
+            Err(CssParseError)
+        }
     } else {
         Ok(Some(num))
     }

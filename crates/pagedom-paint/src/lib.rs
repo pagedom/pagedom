@@ -1602,9 +1602,33 @@ fn emit_background_image(
     let oh = origin_rect.height.raw();
     let pw = paint_rect.width.raw();
     let ph = paint_rect.height.raw();
-    let nw = natural_w.raw().max(1.0);
-    let nh = natural_h.raw().max(1.0);
+    if !ow.is_finite()
+        || !oh.is_finite()
+        || !pw.is_finite()
+        || !ph.is_finite()
+        || !origin_rect.x.raw().is_finite()
+        || !origin_rect.y.raw().is_finite()
+        || !paint_rect.x.raw().is_finite()
+        || !paint_rect.y.raw().is_finite()
+        || pw <= 0.0
+        || ph <= 0.0
+    {
+        return;
+    }
+    let nw = if natural_w.raw().is_finite() {
+        natural_w.raw().max(1.0)
+    } else {
+        return;
+    };
+    let nh = if natural_h.raw().is_finite() {
+        natural_h.raw().max(1.0)
+    } else {
+        return;
+    };
     let ratio = nw / nh;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return;
+    }
 
     let (tile_w, tile_h) = match size {
         BackgroundSize::Auto => (nw, nh),
@@ -1633,7 +1657,7 @@ fn emit_background_image(
         },
     };
 
-    if tile_w <= 0.0 || tile_h <= 0.0 {
+    if !tile_w.is_finite() || !tile_h.is_finite() || tile_w <= 0.0 || tile_h <= 0.0 {
         return;
     }
 
@@ -1648,31 +1672,39 @@ fn emit_background_image(
             pagedom_css::LengthOrPercent::Percent(p) => (oh - tile_h) * (p / 100.0),
             pagedom_css::LengthOrPercent::Length(pt) => pt.raw(),
         };
+    if !anchor_x.is_finite() || !anchor_y.is_finite() {
+        return;
+    }
 
     let repeat_x = matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
     let repeat_y = matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
 
     let start_x = if repeat_x {
-        let mut x = anchor_x;
-        while x > paint_rect.x.raw() {
-            x -= tile_w;
+        let offset = (anchor_x - paint_rect.x.raw()).rem_euclid(tile_w);
+        if offset == 0.0 || offset >= tile_w {
+            paint_rect.x.raw()
+        } else {
+            paint_rect.x.raw() + offset - tile_w
         }
-        x
     } else {
         anchor_x
     };
     let start_y = if repeat_y {
-        let mut y = anchor_y;
-        while y > paint_rect.y.raw() {
-            y -= tile_h;
+        let offset = (anchor_y - paint_rect.y.raw()).rem_euclid(tile_h);
+        if offset == 0.0 || offset >= tile_h {
+            paint_rect.y.raw()
+        } else {
+            paint_rect.y.raw() + offset - tile_h
         }
-        y
     } else {
         anchor_y
     };
 
     let end_x = paint_rect.x.raw() + pw;
     let end_y = paint_rect.y.raw() + ph;
+    if !start_x.is_finite() || !start_y.is_finite() || !end_x.is_finite() || !end_y.is_finite() {
+        return;
+    }
 
     out.push(DrawCommand::PushClip {
         rect: paint_rect,
@@ -1700,19 +1732,21 @@ fn emit_background_image(
             if !repeat_x {
                 break;
             }
-            x += tile_w;
-            if x >= end_x {
+            let next_x = x + tile_w;
+            if !next_x.is_finite() || next_x <= x || next_x >= end_x {
                 break;
             }
+            x = next_x;
         }
         rows += 1;
         if !repeat_y {
             break;
         }
-        y += tile_h;
-        if y >= end_y {
+        let next_y = y + tile_h;
+        if !next_y.is_finite() || next_y <= y || next_y >= end_y {
             break;
         }
+        y = next_y;
     }
 
     out.push(DrawCommand::PopClip);

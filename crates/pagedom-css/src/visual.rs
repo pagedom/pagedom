@@ -750,14 +750,22 @@ pub fn is_identity_affine(m: [f32; 6]) -> bool {
 pub fn parse_angle_deg(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError> {
     match input.next().map_err(|_| CssParseError)? {
         Token::Dimension { value, unit, .. } => {
-            if unit.eq_ignore_ascii_case("deg") {
-                Ok(*value)
+            if !value.is_finite() {
+                return Err(CssParseError);
+            }
+            let deg = if unit.eq_ignore_ascii_case("deg") {
+                *value
             } else if unit.eq_ignore_ascii_case("rad") {
-                Ok(value.to_degrees())
+                value.to_degrees()
             } else if unit.eq_ignore_ascii_case("grad") {
-                Ok(*value * 0.9)
+                *value * 0.9
             } else if unit.eq_ignore_ascii_case("turn") {
-                Ok(*value * 360.0)
+                *value * 360.0
+            } else {
+                return Err(CssParseError);
+            };
+            if deg.is_finite() {
+                Ok(deg)
             } else {
                 Err(CssParseError)
             }
@@ -772,7 +780,12 @@ pub fn parse_angle_deg(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError>
 /// # Errors
 /// Returns [`CssParseError`] if not a valid angle token.
 pub fn parse_angle_rad(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError> {
-    parse_angle_deg(input).map(f32::to_radians)
+    let rad = parse_angle_deg(input)?.to_radians();
+    if rad.is_finite() {
+        Ok(rad)
+    } else {
+        Err(CssParseError)
+    }
 }
 
 /// Parses a CSS `url(...)` token (either unquoted or quoted).

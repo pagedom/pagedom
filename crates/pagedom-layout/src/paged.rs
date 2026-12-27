@@ -1123,6 +1123,7 @@ fn measure_margin_box_height(
                 Pt(content_w),
                 font_cx,
                 layout_cx,
+                None,
             );
             h + v_chrome
         }
@@ -1247,6 +1248,7 @@ fn render_margin_box_into(
                 content_w,
                 font_cx,
                 layout_cx,
+                None,
             );
             let offset_y = vertical_align_offset(style.vertical_align, content_h, inner_h);
             translate_fragments(&mut frags, 0.0, content_y + offset_y);

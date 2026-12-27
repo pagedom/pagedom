@@ -125,8 +125,14 @@ impl ContainerFeature {
                     ContainerAxis::InlineSize => width.raw(),
                     ContainerAxis::BlockSize => height.raw(),
                 };
+                if !actual.is_finite() {
+                    return false;
+                }
                 if let Some((min_len, inclusive)) = min {
                     let bound = min_len.resolve_with_context(units, units.em).raw();
+                    if !bound.is_finite() {
+                        return false;
+                    }
                     let ok = if *inclusive {
                         actual + EPS >= bound
                     } else {
@@ -138,6 +144,9 @@ impl ContainerFeature {
                 }
                 if let Some((max_len, inclusive)) = max {
                     let bound = max_len.resolve_with_context(units, units.em).raw();
+                    if !bound.is_finite() {
+                        return false;
+                    }
                     let ok = if *inclusive {
                         actual <= bound + EPS
                     } else {
@@ -150,11 +159,17 @@ impl ContainerFeature {
                 true
             }
             Self::AspectRatioRange { min, max } => {
-                if height.raw() <= 0.0 {
+                if !width.raw().is_finite() || !height.raw().is_finite() || height.raw() <= 0.0 {
                     return false;
                 }
                 let actual = width.raw() / height.raw();
+                if !actual.is_finite() {
+                    return false;
+                }
                 if let Some((bound, inclusive)) = min {
+                    if !bound.is_finite() {
+                        return false;
+                    }
                     let ok = if *inclusive {
                         actual + EPS >= *bound
                     } else {
@@ -165,6 +180,9 @@ impl ContainerFeature {
                     }
                 }
                 if let Some((bound, inclusive)) = max {
+                    if !bound.is_finite() {
+                        return false;
+                    }
                     let ok = if *inclusive {
                         actual <= *bound + EPS
                     } else {
@@ -406,17 +424,22 @@ fn parse_axis_name(name: &str) -> Option<ContainerAxis> {
 fn parse_ratio_value(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError> {
     input.skip_whitespace();
     let num = match input.next().map_err(|_| CssParseError)? {
-        Token::Number { value, .. } if *value > 0.0 => *value,
+        Token::Number { value, .. } if value.is_finite() && *value > 0.0 => *value,
         _ => return Err(CssParseError),
     };
     input.skip_whitespace();
     if input.try_parse(|p| p.expect_delim('/')).is_ok() {
         input.skip_whitespace();
         let den = match input.next().map_err(|_| CssParseError)? {
-            Token::Number { value, .. } if *value > 0.0 => *value,
+            Token::Number { value, .. } if value.is_finite() && *value > 0.0 => *value,
             _ => return Err(CssParseError),
         };
-        Ok(num / den)
+        let ratio = num / den;
+        if ratio.is_finite() && ratio > 0.0 {
+            Ok(ratio)
+        } else {
+            Err(CssParseError)
+        }
     } else {
         Ok(num)
     }

@@ -974,7 +974,12 @@ pub fn emit_pdf_with_metadata(
                     }
                 }
                 DrawCommand::FillLinearGradient(g) => {
-                    if g.stops.len() < 2 {
+                    if g.stops.len() < 2
+                        || !g.x1.raw().is_finite()
+                        || !g.y1.raw().is_finite()
+                        || !g.x2.raw().is_finite()
+                        || !g.y2.raw().is_finite()
+                    {
                         continue;
                     }
                     if let Some(path) = build_box_path(g.rect, g.radii) {
@@ -1014,7 +1019,14 @@ pub fn emit_pdf_with_metadata(
                     }
                 }
                 DrawCommand::FillRadialGradient(g) => {
-                    if g.stops.len() < 2 || g.rx.raw() <= 0.0 || g.ry.raw() <= 0.0 {
+                    if g.stops.len() < 2
+                        || !g.cx.raw().is_finite()
+                        || !g.cy.raw().is_finite()
+                        || !g.rx.raw().is_finite()
+                        || !g.ry.raw().is_finite()
+                        || g.rx.raw() <= 0.0
+                        || g.ry.raw() <= 0.0
+                    {
                         continue;
                     }
                     if let Some(path) = build_box_path(g.rect, g.radii) {
@@ -1063,7 +1075,11 @@ pub fn emit_pdf_with_metadata(
                     }
                 }
                 DrawCommand::FillConicGradient(g) => {
-                    if g.stops.len() < 2 {
+                    if g.stops.len() < 2
+                        || !g.cx.raw().is_finite()
+                        || !g.cy.raw().is_finite()
+                        || !g.start_angle_deg.is_finite()
+                    {
                         continue;
                     }
                     if let Some(path) = build_box_path(g.rect, g.radii) {
@@ -1143,6 +1159,7 @@ pub fn emit_pdf_with_metadata(
                     tag,
                 } => {
                     if color.a == 0
+                        || !width.raw().is_finite()
                         || width.raw() <= 0.0
                         || matches!(*style, BorderStyle::None | BorderStyle::Hidden)
                     {
@@ -1184,7 +1201,12 @@ pub fn emit_pdf_with_metadata(
                     tag,
                 } => {
                     if color.a == 0
+                        || !width.raw().is_finite()
                         || width.raw() <= 0.0
+                        || !x1.raw().is_finite()
+                        || !y1.raw().is_finite()
+                        || !x2.raw().is_finite()
+                        || !y2.raw().is_finite()
                         || matches!(*style, BorderStyle::None | BorderStyle::Hidden)
                     {
                         continue;
@@ -1218,7 +1240,14 @@ pub fn emit_pdf_with_metadata(
                     color,
                     tag,
                 } => {
-                    if color.a == 0 || width.raw() <= 0.0 || x2.raw() <= x1.raw() {
+                    if color.a == 0
+                        || !width.raw().is_finite()
+                        || width.raw() <= 0.0
+                        || !x1.raw().is_finite()
+                        || !y1.raw().is_finite()
+                        || !x2.raw().is_finite()
+                        || x2.raw() <= x1.raw()
+                    {
                         continue;
                     }
                     if let Some(path) =
@@ -1246,10 +1275,36 @@ pub fn emit_pdf_with_metadata(
                 }
                 DrawCommand::DrawGlyphRun { x, y, run, tag } => {
                     let run_data = run.data.as_ref();
+                    let font_size = run_data.font_size.raw();
                     if run.color.a == 0
                         || run_data.glyphs.is_empty()
-                        || run_data.font_size.raw() <= 0.0
+                        || !x.raw().is_finite()
+                        || !y.raw().is_finite()
+                        || !font_size.is_finite()
+                        || font_size <= 0.0
                     {
+                        continue;
+                    }
+                    let inv_font_size = 1.0 / font_size;
+                    if !inv_font_size.is_finite() {
+                        continue;
+                    }
+                    glyph_buf.clear();
+                    glyph_buf.extend(
+                        run_data
+                            .glyphs
+                            .iter()
+                            .filter(|g| {
+                                g.x_advance.is_finite()
+                                    && g.x_offset.is_finite()
+                                    && g.y_offset.is_finite()
+                            })
+                            .map(|g| PdfGlyph {
+                                glyph: g,
+                                inv_font_size,
+                            }),
+                    );
+                    if glyph_buf.is_empty() {
                         continue;
                     }
                     let font = resolve_krilla_font(
@@ -1258,13 +1313,6 @@ pub fn emit_pdf_with_metadata(
                         &mut static_font_cache,
                         &mut font_cache,
                     )?;
-                    let font_size = run_data.font_size.raw();
-                    let inv_font_size = 1.0 / font_size;
-                    glyph_buf.clear();
-                    glyph_buf.extend(run_data.glyphs.iter().map(|g| PdfGlyph {
-                        glyph: g,
-                        inv_font_size,
-                    }));
 
                     if tagging_enabled {
                         match *tag {
@@ -1311,6 +1359,9 @@ pub fn emit_pdf_with_metadata(
                     source,
                     tag,
                 } => {
+                    if !rect.x.raw().is_finite() || !rect.y.raw().is_finite() {
+                        continue;
+                    }
                     let Some(size) = KrillaSize::from_wh(rect.width.raw(), rect.height.raw())
                     else {
                         continue;
@@ -1462,7 +1513,11 @@ pub fn emit_pdf_with_metadata(
                     }
                 }
                 DrawCommand::PushOpacity(o) => {
-                    let clamped = o.clamp(0.0, 1.0);
+                    let clamped = if o.is_finite() {
+                        o.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                     if clamped < 1.0 {
                         let norm = NormalizedF32::new(clamped).unwrap_or(NormalizedF32::ONE);
                         surface.push_opacity(norm);
@@ -1490,10 +1545,23 @@ pub fn emit_pdf_with_metadata(
                     }
                 }
                 DrawCommand::PushTransform(m) => {
-                    if m.iter().all(|v| v.is_finite()) {
-                        let tf = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
-                        surface.push_transform(&tf);
-                        transform_stack.push(true);
+                    let det = m[0] * m[3] - m[1] * m[2];
+                    if m.iter().all(|v| v.is_finite()) && det.is_finite() {
+                        if det.abs() <= 1e-12 {
+                            // Singular transform (e.g. `scale(0)`): avoid emitting a singular PDF
+                            // `cm` matrix; clip out the collapsed subtree instead so `PopTransform`
+                            // unwinds cleanly via `surface.pop()`.
+                            if let Some((path, rule)) = empty_clip_path() {
+                                surface.push_clip_path(&path, &rule);
+                                transform_stack.push(true);
+                            } else {
+                                transform_stack.push(false);
+                            }
+                        } else {
+                            let tf = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
+                            surface.push_transform(&tf);
+                            transform_stack.push(true);
+                        }
                     } else {
                         transform_stack.push(false);
                     }
@@ -2235,15 +2303,16 @@ fn build_pdf_outline(bookmarks: &[BookmarkItem], pages: &[PageDisplayList]) -> O
         let node = OutlineNode::new(bm.title.clone(), dest).with_open(bm.open);
 
         while let Some(&(top_level, _)) = stack.last() {
-            if top_level >= bm.level {
-                let (_, finished) = stack.pop().expect("non-empty stack");
-                if let Some((_, parent)) = stack.last_mut() {
-                    parent.push_child(finished);
-                } else {
-                    outline.push_child(finished);
-                }
-            } else {
+            if top_level < bm.level {
                 break;
+            }
+            let Some((_, finished)) = stack.pop() else {
+                break;
+            };
+            if let Some((_, parent)) = stack.last_mut() {
+                parent.push_child(finished);
+            } else {
+                outline.push_child(finished);
             }
         }
 
@@ -2721,6 +2790,17 @@ fn resolve_svg_fontdb<'a>(
     })
 }
 
+/// ASCII case-insensitive prefix check that never panics on multi-byte UTF-8 boundaries.
+fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn is_css_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
 /// Rewrites CSS `font-family` attributes and `<style>` declarations inside an SVG
 /// document so author `@font-face` / `register_font_with_family` aliases resolve to
 /// the real SFNT family names inside `usvg::fontdb`. Returns `None` if nothing changed.
@@ -2737,6 +2817,8 @@ fn rewrite_svg_font_family_aliases(
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let bytes = text.as_bytes();
+    let mut in_tag = false;
+    let mut in_tag_quote: Option<char> = None;
     let mut in_style_element = false;
     let mut in_style_open_tag = false;
     let mut in_style_attr: Option<char> = None;
@@ -2744,28 +2826,102 @@ fn rewrite_svg_font_family_aliases(
     while pos < bytes.len() {
         let rest = &text[pos..];
 
-        // Track entering/exiting `<style>...</style>` elements.
-        if in_style_element {
-            if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("</style") {
-                in_style_element = false;
+        // Skip XML comments outside tags and `<style>` blocks verbatim.
+        if !in_tag && !in_style_element && rest.starts_with("<!--") {
+            let skip = rest.find("-->").map_or(rest.len(), |idx| idx + 3);
+            out.push_str(&rest[..skip]);
+            pos += skip;
+            continue;
+        }
+
+        // Inside a non-`style` quoted XML attribute value: copy verbatim until matching quote.
+        if let Some(q) = in_tag_quote {
+            if rest.starts_with(q) {
+                in_tag_quote = None;
+                out.push(q);
+                pos += 1;
+                continue;
             }
-        } else if in_style_attr.is_none() {
-            if rest.len() >= 6
-                && rest[..6].eq_ignore_ascii_case("<style")
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            pos += ch.len_utf8();
+            continue;
+        }
+
+        // Track entering/exiting `<style>...</style>` elements and XML tags.
+        if in_style_element {
+            if starts_with_ascii_ci(rest, b"</style")
+                && rest
+                    .as_bytes()
+                    .get(7)
+                    .is_none_or(|b| b.is_ascii_whitespace() || *b == b'>')
+            {
+                in_style_element = false;
+                in_tag = true;
+                out.push_str(&rest[..7]);
+                pos += 7;
+                continue;
+            }
+        } else if let Some(q) = in_style_attr {
+            if rest.starts_with(q) {
+                in_style_attr = None;
+                out.push(q);
+                pos += 1;
+                continue;
+            }
+        } else if !in_tag {
+            if starts_with_ascii_ci(rest, b"<style")
                 && rest
                     .as_bytes()
                     .get(6)
                     .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
             {
+                in_tag = true;
                 in_style_open_tag = true;
-            } else if in_style_open_tag && rest.starts_with('>') {
+                out.push_str(&rest[..6]);
+                pos += 6;
+                continue;
+            }
+            if rest.starts_with('<')
+                && rest
+                    .as_bytes()
+                    .get(1)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_' || *b == b':')
+            {
+                in_tag = true;
+                out.push('<');
+                pos += 1;
+                continue;
+            }
+        } else {
+            // Inside an XML tag, outside any attribute quote.
+            if rest.starts_with("/>") {
+                in_tag = false;
                 in_style_open_tag = false;
-                in_style_element = true;
-            } else if in_style_open_tag && rest.starts_with("/>") {
-                in_style_open_tag = false;
-            } else if rest.len() >= 5
-                && rest[..5].eq_ignore_ascii_case("style")
-                && (pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric())
+                out.push_str("/>");
+                pos += 2;
+                continue;
+            }
+            if rest.starts_with('>') {
+                in_tag = false;
+                if in_style_open_tag {
+                    in_style_open_tag = false;
+                    in_style_element = true;
+                }
+                out.push('>');
+                pos += 1;
+                continue;
+            }
+            if rest.starts_with('"') || rest.starts_with('\'') {
+                let q = rest.chars().next()?;
+                in_tag_quote = Some(q);
+                out.push(q);
+                pos += 1;
+                continue;
+            }
+            if starts_with_ascii_ci(rest, b"style")
+                && pos > 0
+                && bytes[pos - 1].is_ascii_whitespace()
             {
                 let after = &rest[5..];
                 let ws_len = after.bytes().take_while(u8::is_ascii_whitespace).count();
@@ -2783,89 +2939,112 @@ fn rewrite_svg_font_family_aliases(
                     }
                 }
             }
-        } else if let Some(q) = in_style_attr
-            && rest.starts_with(q)
-        {
-            in_style_attr = None;
-            out.push(q);
-            pos += 1;
-            continue;
         }
 
-        if rest.len() >= 11 && rest[..11].eq_ignore_ascii_case("font-family") {
-            let after_name = &rest[11..];
-            let ws_len = after_name
-                .bytes()
-                .take_while(u8::is_ascii_whitespace)
-                .count();
-            let after_ws = &after_name[ws_len..];
+        if starts_with_ascii_ci(rest, b"font-family") {
+            let valid_boundary = if in_style_attr.is_some() || in_style_element {
+                pos == 0 || !is_css_ident_byte(bytes[pos - 1])
+            } else {
+                in_tag && pos > 0 && bytes[pos - 1].is_ascii_whitespace()
+            };
+            if valid_boundary {
+                let after_name = &rest[11..];
+                let ws_len = after_name
+                    .bytes()
+                    .take_while(u8::is_ascii_whitespace)
+                    .count();
+                let after_ws = &after_name[ws_len..];
 
-            if in_style_attr.is_none()
-                && !in_style_element
-                && let Some(after_eq) = after_ws.strip_prefix('=')
-            {
-                // XML attribute: font-family="value" or font-family='value'
-                let eq_ws = after_eq.bytes().take_while(u8::is_ascii_whitespace).count();
-                let val_start = &after_eq[eq_ws..];
-                if let Some(quote) = val_start.chars().next()
-                    && (quote == '"' || quote == '\'')
-                    && let Some(end_idx) = val_start[1..].find(quote)
+                if in_tag
+                    && in_style_attr.is_none()
+                    && !in_style_element
+                    && let Some(after_eq) = after_ws.strip_prefix('=')
                 {
-                    let inner = &val_start[1..=end_idx];
-                    if let Some(replaced) = rewrite_font_family_list(inner, aliases, Some(quote)) {
-                        out.push_str(&rest[..11 + ws_len + 1 + eq_ws]);
-                        out.push(quote);
-                        out.push_str(&replaced);
-                        out.push(quote);
-                        pos += 11 + ws_len + 1 + eq_ws + 1 + end_idx + 1;
-                        changed = true;
-                        continue;
-                    }
-                }
-            } else if let Some(after_colon) = after_ws.strip_prefix(':') {
-                if let Some(attr_q) = in_style_attr {
-                    // Inside XML `style="..."` or `style='...'`: stop at `;`, closing `attr_q`, `<`, or `>`.
-                    let end_idx = after_colon
-                        .find([';', attr_q, '<', '>'])
-                        .unwrap_or(after_colon.len());
-                    let raw_val = &after_colon[..end_idx];
-                    if let Some(replaced) = rewrite_font_family_list(raw_val, aliases, Some(attr_q))
+                    // XML attribute: font-family="value" or font-family='value'
+                    let eq_ws = after_eq.bytes().take_while(u8::is_ascii_whitespace).count();
+                    let val_start = &after_eq[eq_ws..];
+                    if let Some(quote) = val_start.chars().next()
+                        && (quote == '"' || quote == '\'')
+                        && let Some(end_idx) = val_start[1..].find(quote)
                     {
-                        out.push_str(&rest[..=(11 + ws_len)]);
-                        out.push_str(&replaced);
-                        pos += 11 + ws_len + 1 + end_idx;
-                        changed = true;
-                        continue;
-                    }
-                } else if in_style_element {
-                    // Inside `<style>...</style>`: quote-aware scan stopping on `;`, `}`, or `</style`.
-                    let mut end_idx = after_colon.len();
-                    let mut in_q: Option<char> = None;
-                    for (i, ch) in after_colon.char_indices() {
-                        match in_q {
-                            Some(q) if ch == q => in_q = None,
-                            None if ch == '\'' || ch == '"' => in_q = Some(ch),
-                            None if ch == ';' || ch == '}' => {
-                                end_idx = i;
-                                break;
-                            }
-                            None if ch == '<'
-                                && after_colon[i..].len() >= 7
-                                && after_colon[i..i + 7].eq_ignore_ascii_case("</style") =>
-                            {
-                                end_idx = i;
-                                break;
-                            }
-                            Some(_) | None => {}
+                        let inner = &val_start[1..=end_idx];
+                        if let Some(replaced) =
+                            rewrite_font_family_list(inner, aliases, Some(quote))
+                        {
+                            out.push_str(&rest[..11 + ws_len + 1 + eq_ws]);
+                            out.push(quote);
+                            out.push_str(&replaced);
+                            out.push(quote);
+                            pos += 11 + ws_len + 1 + eq_ws + 1 + end_idx + 1;
+                            changed = true;
+                            continue;
                         }
-                    }
-                    let raw_val = &after_colon[..end_idx];
-                    if let Some(replaced) = rewrite_font_family_list(raw_val, aliases, None) {
-                        out.push_str(&rest[..=(11 + ws_len)]);
-                        out.push_str(&replaced);
-                        pos += 11 + ws_len + 1 + end_idx;
-                        changed = true;
+                        // Unchanged attribute value: copy whole attribute to stay in sync with tag quotes.
+                        let attr_len = 11 + ws_len + 1 + eq_ws + 1 + end_idx + 1;
+                        out.push_str(&rest[..attr_len]);
+                        pos += attr_len;
                         continue;
+                    }
+                } else if let Some(after_colon) = after_ws.strip_prefix(':') {
+                    if let Some(attr_q) = in_style_attr {
+                        // Inside XML `style="..."` or `style='...'`: quote-aware scan stopping
+                        // on closing `attr_q` (unconditionally), or unquoted `;`, `<`, `>`.
+                        let mut end_idx = after_colon.len();
+                        let mut inner_q: Option<char> = None;
+                        for (i, ch) in after_colon.char_indices() {
+                            if ch == attr_q {
+                                end_idx = i;
+                                break;
+                            }
+                            match inner_q {
+                                Some(q) if ch == q => inner_q = None,
+                                None if ch == '\'' || ch == '"' => inner_q = Some(ch),
+                                None if ch == ';' || ch == '<' || ch == '>' => {
+                                    end_idx = i;
+                                    break;
+                                }
+                                Some(_) | None => {}
+                            }
+                        }
+                        let raw_val = &after_colon[..end_idx];
+                        if let Some(replaced) =
+                            rewrite_font_family_list(raw_val, aliases, Some(attr_q))
+                        {
+                            out.push_str(&rest[..=(11 + ws_len)]);
+                            out.push_str(&replaced);
+                            pos += 11 + ws_len + 1 + end_idx;
+                            changed = true;
+                            continue;
+                        }
+                    } else if in_style_element {
+                        // Inside `<style>...</style>`: quote-aware scan stopping on `;`, `}`, or `</style`.
+                        let mut end_idx = after_colon.len();
+                        let mut in_q: Option<char> = None;
+                        for (i, ch) in after_colon.char_indices() {
+                            match in_q {
+                                Some(q) if ch == q => in_q = None,
+                                None if ch == '\'' || ch == '"' => in_q = Some(ch),
+                                None if ch == ';' || ch == '}' => {
+                                    end_idx = i;
+                                    break;
+                                }
+                                None if ch == '<'
+                                    && starts_with_ascii_ci(&after_colon[i..], b"</style") =>
+                                {
+                                    end_idx = i;
+                                    break;
+                                }
+                                Some(_) | None => {}
+                            }
+                        }
+                        let raw_val = &after_colon[..end_idx];
+                        if let Some(replaced) = rewrite_font_family_list(raw_val, aliases, None) {
+                            out.push_str(&rest[..=(11 + ws_len)]);
+                            out.push_str(&replaced);
+                            pos += 11 + ws_len + 1 + end_idx;
+                            changed = true;
+                            continue;
+                        }
                     }
                 }
             }
@@ -2880,6 +3059,21 @@ fn rewrite_svg_font_family_aliases(
     } else {
         None
     }
+}
+
+fn xml_escape_for_attr(s: &str, outer_quote: char) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if outer_quote == '"' => out.push_str("&quot;"),
+            '\'' if outer_quote == '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn rewrite_font_family_list(
@@ -2926,13 +3120,44 @@ fn rewrite_font_family_list(
             let lead = &part[..leading_ws];
             let trail = &part[part.len() - trailing_ws..];
             let needs_quotes = real.contains(' ') || real.contains(',');
-            let formatted = if needs_quotes {
-                match outer_attr_quote {
-                    Some('\'') => real.clone(),
-                    _ => format!("'{real}'"),
+            let formatted = match outer_attr_quote {
+                Some('\'') => {
+                    let safe = xml_escape_for_attr(real, '\'');
+                    if real.contains(',') {
+                        // Inside single-quoted XML attr, use double quotes to protect commas.
+                        let inner = safe.replace('"', "&quot;");
+                        format!("\"{inner}\"")
+                    } else {
+                        safe
+                    }
                 }
-            } else {
-                real.clone()
+                Some('"') => {
+                    let safe = xml_escape_for_attr(real, '"');
+                    if needs_quotes {
+                        if safe.contains('\'') {
+                            format!("&quot;{safe}&quot;")
+                        } else {
+                            format!("'{safe}'")
+                        }
+                    } else {
+                        safe
+                    }
+                }
+                Some(_) | None => {
+                    let safe = real.replace('<', "\\3c ");
+                    if needs_quotes {
+                        if !safe.contains('\'') {
+                            format!("'{safe}'")
+                        } else if !safe.contains('"') {
+                            format!("\"{safe}\"")
+                        } else {
+                            let escaped = safe.replace('\\', "\\\\").replace('\'', "\\'");
+                            format!("'{escaped}'")
+                        }
+                    } else {
+                        safe
+                    }
+                }
             };
             *part = format!("{lead}{formatted}{trail}");
             changed = true;
@@ -2945,10 +3170,18 @@ fn rewrite_font_family_list(
 fn make_gradient_stops(stops: &[(f32, Color)]) -> Vec<Stop> {
     stops
         .iter()
-        .map(|&(offset, color)| Stop {
-            offset: NormalizedF32::new(offset.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ZERO),
-            color: rgb::Color::new(color.r, color.g, color.b).into(),
-            opacity: NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE),
+        .map(|&(offset, color)| {
+            let clamped = if offset.is_finite() {
+                offset.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Stop {
+                offset: NormalizedF32::new(clamped).unwrap_or(NormalizedF32::ZERO),
+                color: rgb::Color::new(color.r, color.g, color.b).into(),
+                opacity: NormalizedF32::new(f32::from(color.a) / 255.0)
+                    .unwrap_or(NormalizedF32::ONE),
+            }
         })
         .collect()
 }
@@ -2984,23 +3217,42 @@ fn build_ring_path(
 }
 
 fn build_wavy_line_path(x1: f32, y: f32, x2: f32, width: f32) -> Option<Path> {
-    let span = x2 - x1;
-    if span <= 0.0 || width <= 0.0 {
+    const MAX_WAVE_SEGMENTS: usize = 4096;
+    if !x1.is_finite() || !y.is_finite() || !x2.is_finite() || !width.is_finite() {
         return None;
     }
-    let half_wave = (width * 2.2).max(2.0);
+    let span = x2 - x1;
+    if !span.is_finite() || span <= 0.0 || width <= 0.0 {
+        return None;
+    }
+    let min_step_for_cap = span / (MAX_WAVE_SEGMENTS as f32);
+    let half_wave = (width * 2.2).max(2.0).max(min_step_for_cap);
     let amp = (width * 1.1).max(0.8);
+    if !half_wave.is_finite() || half_wave <= 0.0 || !amp.is_finite() {
+        return None;
+    }
     let mut pb = PathBuilder::new();
     pb.move_to(x1, y);
     let mut x = x1;
     let mut dir = -1.0_f32;
-    while x < x2 {
+    let mut segs = 0_usize;
+    while x < x2 && segs < MAX_WAVE_SEGMENTS {
         let next_x = (x + half_wave).min(x2);
+        if next_x <= x || !next_x.is_finite() {
+            // Precision stall at very large coordinates: finish with a straight segment.
+            pb.line_to(x2, y);
+            break;
+        }
         let mid_x = f32::midpoint(x, next_x);
         let frac = (next_x - x) / half_wave;
-        pb.quad_to(mid_x, y + dir * amp * frac, next_x, y);
+        let ctrl_y = y + dir * amp * frac;
+        if !mid_x.is_finite() || !ctrl_y.is_finite() {
+            break;
+        }
+        pb.quad_to(mid_x, ctrl_y, next_x, y);
         x = next_x;
         dir = -dir;
+        segs += 1;
     }
     pb.finish()
 }
@@ -3012,7 +3264,8 @@ fn push_rounded_rect(pb: &mut PathBuilder, rect: Rect, radii: CornerRadii) -> bo
     let y = rect.y.raw();
     let w = rect.width.raw();
     let h = rect.height.raw();
-    if w <= 0.0 || h <= 0.0 {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
         return false;
     }
 
@@ -3024,10 +3277,14 @@ fn push_rounded_rect(pb: &mut PathBuilder, rect: Rect, radii: CornerRadii) -> bo
         return false;
     }
 
-    let mut tl = radii.top_left.raw().max(0.0);
-    let mut tr = radii.top_right.raw().max(0.0);
-    let mut br = radii.bottom_right.raw().max(0.0);
-    let mut bl = radii.bottom_left.raw().max(0.0);
+    let sanitize_radius = |rad: Pt| {
+        let val = rad.raw();
+        if val.is_finite() { val.max(0.0) } else { 0.0 }
+    };
+    let mut tl = sanitize_radius(radii.top_left);
+    let mut tr = sanitize_radius(radii.top_right);
+    let mut br = sanitize_radius(radii.bottom_right);
+    let mut bl = sanitize_radius(radii.bottom_left);
 
     // Scale down proportionally if adjacent corner radii exceed box dimensions.
     let mut scale = 1.0_f32;
@@ -3133,7 +3390,8 @@ fn build_clip_path(rect: Rect, shape: &ClipPath) -> Option<(Path, FillRule)> {
     let y = rect.y.raw();
     let w = rect.width.raw();
     let h = rect.height.raw();
-    if w <= 0.0 || h <= 0.0 {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0
+    {
         return empty_clip_path();
     }
 
@@ -3150,9 +3408,16 @@ fn build_clip_path(rect: Rect, shape: &ClipPath) -> Option<(Path, FillRule)> {
             let pad_right = right.resolve(Pt(w)).raw();
             let pad_bottom = bottom.resolve(Pt(h)).raw();
             let pad_left = left.resolve(Pt(w)).raw();
+            if !pad_top.is_finite()
+                || !pad_right.is_finite()
+                || !pad_bottom.is_finite()
+                || !pad_left.is_finite()
+            {
+                return empty_clip_path();
+            }
             let iw = (w - pad_left - pad_right).max(0.0);
             let ih = (h - pad_top - pad_bottom).max(0.0);
-            if iw <= 0.0 || ih <= 0.0 {
+            if !iw.is_finite() || !ih.is_finite() || iw <= 0.0 || ih <= 0.0 {
                 return empty_clip_path();
             }
             let inset_rect = Rect {
@@ -3183,7 +3448,7 @@ fn build_clip_path(rect: Rect, shape: &ClipPath) -> Option<(Path, FillRule)> {
             let farthest = dx_l.max(dx_r).max(dy_t).max(dy_b);
             let ref_diag = (w * w + h * h).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
             let radius_pt = resolve_clip_radius(*radius, closest, farthest, ref_diag);
-            if radius_pt <= 0.0 {
+            if !cx.is_finite() || !cy.is_finite() || !radius_pt.is_finite() || radius_pt <= 0.0 {
                 return empty_clip_path();
             }
             let mut pb = PathBuilder::new();
@@ -3201,7 +3466,13 @@ fn build_clip_path(rect: Rect, shape: &ClipPath) -> Option<(Path, FillRule)> {
             let dy_b = (y + h - cy).abs();
             let rad_h = resolve_clip_radius(*rx, dx_l.min(dx_r), dx_l.max(dx_r), w);
             let rad_v = resolve_clip_radius(*ry, dy_t.min(dy_b), dy_t.max(dy_b), h);
-            if rad_h <= 0.0 || rad_v <= 0.0 {
+            if !cx.is_finite()
+                || !cy.is_finite()
+                || !rad_h.is_finite()
+                || !rad_v.is_finite()
+                || rad_h <= 0.0
+                || rad_v <= 0.0
+            {
                 return empty_clip_path();
             }
             let mut pb = PathBuilder::new();
@@ -3218,6 +3489,9 @@ fn build_clip_path(rect: Rect, shape: &ClipPath) -> Option<(Path, FillRule)> {
             for (i, (px, py)) in points.iter().enumerate() {
                 let abs_x = x + px.resolve(Pt(w)).raw();
                 let abs_y = y + py.resolve(Pt(h)).raw();
+                if !abs_x.is_finite() || !abs_y.is_finite() {
+                    return empty_clip_path();
+                }
                 if i == 0 {
                     pb.move_to(abs_x, abs_y);
                 } else {
@@ -3710,6 +3984,95 @@ mod tests {
         };
         let pdf1 = emit_pdf(std::slice::from_ref(&page)).unwrap();
         let pdf2 = emit_pdf(&[page]).unwrap();
+        assert_eq!(pdf1, pdf2);
+    }
+
+    #[test]
+    fn svg_font_alias_handles_non_ascii_utf8_and_tag_boundaries() {
+        // Multi-byte UTF-8 characters (`é`, `日本語`, `🚀`) straddling byte offsets 5/6/7/11
+        // must never panic, text content must not be rewritten, and outer quotes must stay valid.
+        let svg = concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg">"#,
+            r#"<!-- style="font-family: CustomAlias" -->"#,
+            r#"<style>.a { font-family: "CustomAlias"; } /* 日本語🚀 */</style>"#,
+            r#"<text title="a>b style='font-family: CustomAlias'" font-family="CustomAlias">日本語🚀 style="font-family: CustomAlias" font-family="CustomAlias"</text>"#,
+            r#"<text style="font-family: CustomAlias">ééé</text>"#,
+            r#"</svg>"#,
+        );
+        let aliases = vec![(String::from("CustomAlias"), String::from("O'Brien, Sans"))];
+        let rewritten =
+            rewrite_svg_font_family_aliases(svg.as_bytes(), &aliases).expect("should rewrite");
+        let out = std::str::from_utf8(&rewritten).expect("valid utf8");
+        // Comment and text body remain untouched.
+        assert!(out.contains(r#"<!-- style="font-family: CustomAlias" -->"#));
+        assert!(out.contains(r#"title="a>b style='font-family: CustomAlias'""#));
+        assert!(out.contains(
+            r#">日本語🚀 style="font-family: CustomAlias" font-family="CustomAlias"</text>"#
+        ));
+        // `<style>` block quotes with double quotes when real name contains `'`.
+        assert!(out.contains(r#".a { font-family: "O'Brien, Sans"; }"#));
+        // Double-quoted attributes escape properly instead of emitting broken `'O'Brien, Sans'`.
+        assert!(out.contains(r#"font-family="&quot;O'Brien, Sans&quot;""#));
+        assert!(out.contains(r#"style="font-family: &quot;O'Brien, Sans&quot;""#));
+    }
+
+    #[test]
+    fn wavy_line_and_non_finite_or_singular_commands_never_hang_or_panic() {
+        // Precision stall / extreme span / non-finite values in build_wavy_line_path.
+        assert!(build_wavy_line_path(f32::NAN, 10.0, 100.0, 1.0).is_none());
+        assert!(build_wavy_line_path(0.0, 10.0, f32::INFINITY, 1.0).is_none());
+        assert!(build_wavy_line_path(1e8, 10.0, 1e8 + 20.0, 1.0).is_some());
+        assert!(build_wavy_line_path(0.0, 10.0, 1e7, 1.0).is_some());
+
+        // Non-finite coords/widths/opacity + singular transform matrix (`scale(0)`).
+        let page = PageDisplayList {
+            page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
+            size: PageSize::A4,
+            trim_box: None,
+            bleed_box: None,
+            links: Vec::new(),
+            commands: vec![
+                DrawCommand::PushTransform([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(50.0),
+                        height: Pt(20.0),
+                    },
+                    color: Color::rgb(255, 0, 0),
+                    cmyk: None,
+                    tag: FragmentTag::None,
+                },
+                DrawCommand::PopTransform,
+                DrawCommand::PushOpacity(f32::NAN),
+                DrawCommand::StrokeLine {
+                    x1: Pt(f32::NAN),
+                    y1: Pt(0.0),
+                    x2: Pt(100.0),
+                    y2: Pt(0.0),
+                    width: Pt(f32::INFINITY),
+                    style: BorderStyle::Solid,
+                    color: Color::BLACK,
+                    cmyk: None,
+                    tag: FragmentTag::None,
+                },
+                DrawCommand::StrokeWavyLine {
+                    x1: Pt(1e8),
+                    y1: Pt(20.0),
+                    x2: Pt(1e8 + 30.0),
+                    width: Pt(1.0),
+                    color: Color::BLACK,
+                    tag: FragmentTag::None,
+                },
+                DrawCommand::PopOpacity,
+            ],
+        };
+        let pdf1 = emit_pdf(std::slice::from_ref(&page)).expect("pdf 1");
+        let pdf2 = emit_pdf(&[page]).expect("pdf 2");
+        assert!(pdf1.starts_with(b"%PDF-"));
         assert_eq!(pdf1, pdf2);
     }
 }

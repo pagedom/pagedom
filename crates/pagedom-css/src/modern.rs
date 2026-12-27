@@ -49,15 +49,15 @@ impl CmykColor {
         }
     }
 
-    /// Creates a `DeviceCMYK` color with alpha (`0.0..=1.0`).
+    /// Creates a `DeviceCMYK` color with alpha (`0.0..=1.0`), sanitizing non-finite values.
     #[must_use]
     pub const fn with_alpha(cyan: f32, magenta: f32, yellow: f32, black: f32, alpha: f32) -> Self {
         Self {
-            c: cyan,
-            m: magenta,
-            y: yellow,
-            k: black,
-            a: alpha,
+            c: clamp01(cyan),
+            m: clamp01(magenta),
+            y: clamp01(yellow),
+            k: clamp01(black),
+            a: clamp01(alpha),
         }
     }
 
@@ -65,11 +65,11 @@ impl CmykColor {
     /// standard uncalibrated CSS Color 4 fallback formula.
     #[must_use]
     pub fn to_srgb(self) -> Color {
-        let cyan = self.c.clamp(0.0, 1.0);
-        let magenta = self.m.clamp(0.0, 1.0);
-        let yellow = self.y.clamp(0.0, 1.0);
-        let black = self.k.clamp(0.0, 1.0);
-        let alpha = self.a.clamp(0.0, 1.0);
+        let cyan = clamp01(self.c);
+        let magenta = clamp01(self.m);
+        let yellow = clamp01(self.y);
+        let black = clamp01(self.k);
+        let alpha = clamp01(self.a);
         let red = (1.0 - cyan) * (1.0 - black);
         let green = (1.0 - magenta) * (1.0 - black);
         let blue = (1.0 - yellow) * (1.0 - black);
@@ -1225,10 +1225,10 @@ impl ColorMatrix {
         let b = f32::from(color.b) / 255.0;
         let a = f32::from(color.a) / 255.0;
 
-        let nr = (mat[0] * r + mat[1] * g + mat[2] * b + mat[3] * a + mat[4]).clamp(0.0, 1.0);
-        let ng = (mat[5] * r + mat[6] * g + mat[7] * b + mat[8] * a + mat[9]).clamp(0.0, 1.0);
-        let nb = (mat[10] * r + mat[11] * g + mat[12] * b + mat[13] * a + mat[14]).clamp(0.0, 1.0);
-        let na = (mat[15] * r + mat[16] * g + mat[17] * b + mat[18] * a + mat[19]).clamp(0.0, 1.0);
+        let nr = clamp01(mat[0] * r + mat[1] * g + mat[2] * b + mat[3] * a + mat[4]);
+        let ng = clamp01(mat[5] * r + mat[6] * g + mat[7] * b + mat[8] * a + mat[9]);
+        let nb = clamp01(mat[10] * r + mat[11] * g + mat[12] * b + mat[13] * a + mat[14]);
+        let na = clamp01(mat[15] * r + mat[16] * g + mat[17] * b + mat[18] * a + mat[19]);
 
         Color::rgba(
             (nr * 255.0).round() as u8,
@@ -1241,7 +1241,7 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `grayscale(amount)` matrix.
     #[must_use]
     pub fn grayscale(amount: f32) -> Self {
-        let a = amount.clamp(0.0, 1.0);
+        let a = clamp01(amount);
         let inv = 1.0 - a;
         Self([
             0.2126 + 0.7874 * inv,
@@ -1270,7 +1270,7 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `sepia(amount)` matrix.
     #[must_use]
     pub fn sepia(amount: f32) -> Self {
-        let a = amount.clamp(0.0, 1.0);
+        let a = clamp01(amount);
         let inv = 1.0 - a;
         Self([
             0.393 + 0.607 * inv,
@@ -1299,7 +1299,11 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `brightness(amount)` matrix.
     #[must_use]
     pub fn brightness(amount: f32) -> Self {
-        let k = amount.max(0.0);
+        let k = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            1.0
+        };
         Self([
             k, 0.0, 0.0, 0.0, 0.0, // R
             0.0, k, 0.0, 0.0, 0.0, // G
@@ -1311,7 +1315,11 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `contrast(amount)` matrix.
     #[must_use]
     pub fn contrast(amount: f32) -> Self {
-        let k = amount.max(0.0);
+        let k = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            1.0
+        };
         let offset = 0.5 * (1.0 - k);
         Self([
             k, 0.0, 0.0, 0.0, offset, // R
@@ -1324,7 +1332,7 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `invert(amount)` matrix.
     #[must_use]
     pub fn invert(amount: f32) -> Self {
-        let a = amount.clamp(0.0, 1.0);
+        let a = clamp01(amount);
         let s = 1.0 - 2.0 * a;
         Self([
             s, 0.0, 0.0, 0.0, a, // R
@@ -1337,7 +1345,11 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `saturate(amount)` matrix.
     #[must_use]
     pub fn saturate(amount: f32) -> Self {
-        let s = amount.max(0.0);
+        let s = if amount.is_finite() {
+            amount.max(0.0)
+        } else {
+            1.0
+        };
         Self([
             0.213 + 0.787 * s,
             0.715 - 0.715 * s,
@@ -1365,6 +1377,9 @@ impl ColorMatrix {
     /// W3C Filter Effects Level 1 `hue-rotate(deg)` matrix.
     #[must_use]
     pub fn hue_rotate(deg: f32) -> Self {
+        if !deg.is_finite() {
+            return Self::IDENTITY;
+        }
         let (s, c) = deg.to_radians().sin_cos();
         Self([
             0.213 + c * 0.787 - s * 0.213,
