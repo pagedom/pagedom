@@ -771,8 +771,17 @@ pub fn layout_document_with_base_dir(
     max_pages: usize,
     base_dir: Option<&Path>,
 ) -> Result<LayoutDocument, LayoutError> {
-    let (layout, _) = layout_document_profiled(doc, style_tree, font_cx, max_pages, base_dir)?;
-    Ok(layout)
+    layout_document_with_diagnostics(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        DEFAULT_MAX_NESTING_DEPTH,
+        base_dir,
+        None,
+        false,
+        None,
+    )
 }
 
 /// Performs fragmentation-first layout and returns both the [`LayoutDocument`]
@@ -881,6 +890,40 @@ pub fn layout_document_profiled_with_resources(
 }
 
 /// Performs fragmentation-first layout while optionally writing diagnostics into `collector`
+/// (without draining `collector`, so callers can merge stylesheet/attachment diagnostics),
+/// skipping stage-timing syscalls when profiling is not requested.
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] or [`LayoutError::NestingDepthExceeded`]
+/// if configured budgets are exceeded.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_with_diagnostics(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    base_dir: Option<&Path>,
+    resource_loader: Option<&dyn ResourceLoader>,
+    enable_tagging: bool,
+    collector: Option<&DiagnosticCollector>,
+) -> Result<LayoutDocument, LayoutError> {
+    let (layout, _) = layout_document_inner(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        max_nesting_depth,
+        base_dir,
+        resource_loader,
+        enable_tagging,
+        collector,
+        false,
+    )?;
+    Ok(layout)
+}
+
+/// Performs fragmentation-first layout while optionally writing diagnostics into `collector`
 /// (without draining `collector`, so callers can merge stylesheet/attachment diagnostics).
 /// When `collector` is `None`, diagnostic preflight passes are skipped with zero overhead.
 ///
@@ -898,6 +941,33 @@ pub fn layout_document_profiled_with_diagnostics(
     resource_loader: Option<&dyn ResourceLoader>,
     enable_tagging: bool,
     collector: Option<&DiagnosticCollector>,
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    layout_document_inner(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        max_nesting_depth,
+        base_dir,
+        resource_loader,
+        enable_tagging,
+        collector,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_document_inner(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    base_dir: Option<&Path>,
+    resource_loader: Option<&dyn ResourceLoader>,
+    enable_tagging: bool,
+    collector: Option<&DiagnosticCollector>,
+    profile: bool,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
     let image_cache = ImageCache::default();
     let assets = AssetContext::new(base_dir, resource_loader)
@@ -942,6 +1012,7 @@ pub fn layout_document_profiled_with_diagnostics(
         max_nesting_depth,
         assets,
         enable_tagging,
+        profile,
     )?;
     if let Some(diag) = collector {
         accessibility::collect_accessibility_diagnostics(
@@ -1063,6 +1134,7 @@ fn resolve_container_queries_in_layout(
             max_pages,
             max_nesting_depth,
             measure_assets,
+            false,
             false,
         )?;
         let sizes = guard.take();

@@ -5,7 +5,7 @@
 //! core `pagedom` crate.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pagedom::{
     AttachmentRelationship, BookmarkItem, Document, MemoryResourceLoader, OverlayMode, PageInfo,
@@ -416,8 +416,21 @@ impl PyAttachment {
 }
 
 struct PyCompositeResourceLoader {
-    memory: Option<MemoryResourceLoader>,
+    per_call: Option<MemoryResourceLoader>,
+    engine: Option<Arc<MemoryResourceLoader>>,
     fetcher: Option<Py<PyAny>>,
+}
+
+fn extract_resource_bytes(url: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+    if let Ok(bytes) = obj.extract::<Vec<u8>>() {
+        Ok(bytes)
+    } else if let Ok(text) = obj.extract::<String>() {
+        Ok(text.into_bytes())
+    } else {
+        Err(PyTypeError::new_err(format!(
+            "resource value for {url:?} must be bytes or str"
+        )))
+    }
 }
 
 fn extract_py_bytes(obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
@@ -464,8 +477,13 @@ fn extract_py_bytes(obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
 
 impl ResourceLoader for PyCompositeResourceLoader {
     fn load(&self, kind: ResourceKind, url: &str) -> Option<Vec<u8>> {
-        if let Some(mem) = &self.memory
+        if let Some(mem) = &self.per_call
             && let Some(bytes) = mem.load(kind, url)
+        {
+            return Some(bytes);
+        }
+        if let Some(eng) = &self.engine
+            && let Some(bytes) = eng.load(kind, url)
         {
             return Some(bytes);
         }
@@ -479,22 +497,15 @@ impl ResourceLoader for PyCompositeResourceLoader {
 
 fn build_resource_loader(
     py: Python<'_>,
+    engine_resources: Option<Arc<MemoryResourceLoader>>,
     resources: Option<Bound<'_, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<Option<Arc<dyn ResourceLoader>>> {
-    let memory = if let Some(dict) = resources {
+    let per_call = if let Some(dict) = resources {
         let mut loader = MemoryResourceLoader::new();
         for (k, v) in dict.iter() {
             let url = k.extract::<String>()?;
-            let data = if let Ok(bytes) = v.extract::<Vec<u8>>() {
-                bytes
-            } else if let Ok(text) = v.extract::<String>() {
-                text.into_bytes()
-            } else {
-                return Err(PyTypeError::new_err(format!(
-                    "resource value for {url:?} must be bytes or str"
-                )));
-            };
+            let data = extract_resource_bytes(&url, &v)?;
             loader.insert(url, data);
         }
         if loader.is_empty() {
@@ -515,11 +526,16 @@ fn build_resource_loader(
         None
     };
 
-    match (memory, fetcher) {
-        (None, None) => Ok(None),
-        (Some(mem), None) => Ok(Some(Arc::new(mem))),
-        (memory, fetcher) => Ok(Some(Arc::new(PyCompositeResourceLoader {
-            memory,
+    match (per_call, engine_resources, fetcher) {
+        (None, None, None) => Ok(None),
+        (None, Some(eng), None) => {
+            let loader: Arc<dyn ResourceLoader> = eng;
+            Ok(Some(loader))
+        }
+        (Some(mem), None, None) => Ok(Some(Arc::new(mem))),
+        (per_call, engine, fetcher) => Ok(Some(Arc::new(PyCompositeResourceLoader {
+            per_call,
+            engine,
             fetcher,
         }))),
     }
@@ -529,6 +545,7 @@ fn build_resource_loader(
 fn build_options(
     py: Python<'_>,
     base_limits: ResourceLimits,
+    engine_resources: Option<Arc<MemoryResourceLoader>>,
     base_dir: Option<String>,
     stylesheets: Option<Vec<String>>,
     max_dom_nodes: Option<usize>,
@@ -551,7 +568,7 @@ fn build_options(
             PyValueError::new_err(format!("invalid ISO 8601 creation_date {raw:?}"))
         })?),
     };
-    let resource_loader = build_resource_loader(py, resources, url_fetcher)?;
+    let resource_loader = build_resource_loader(py, engine_resources, resources, url_fetcher)?;
     let metadata = PdfMetadata {
         title,
         language,
@@ -663,11 +680,26 @@ impl PyRenderProfile {
     }
 }
 
-/// Reusable, thread-safe Pagedom rendering engine with shared system & custom font caches.
+/// Reusable, thread-safe Pagedom rendering engine with shared system, font, and resource caches.
 #[pyclass(name = "Engine", frozen)]
 struct PyEngine {
     inner: Arc<pagedom::Engine>,
     default_limits: ResourceLimits,
+    resources: Mutex<Arc<MemoryResourceLoader>>,
+}
+
+impl PyEngine {
+    fn snapshot_resources(&self) -> Option<Arc<MemoryResourceLoader>> {
+        let guard = self
+            .resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(&guard))
+        }
+    }
 }
 
 #[pymethods]
@@ -698,6 +730,7 @@ impl PyEngine {
         Self {
             inner,
             default_limits: limits,
+            resources: Mutex::new(Arc::new(MemoryResourceLoader::new())),
         }
     }
 
@@ -708,6 +741,33 @@ impl PyEngine {
         let owned = data.to_vec();
         let engine = Arc::clone(&self.inner);
         py.detach(move || engine.register_font_with_family(owned, family_name.as_deref()));
+    }
+
+    /// Registers a virtual in-memory resource (`url -> bytes | str`) shared zero-copy across
+    /// repeated renders on this engine via `Arc<MemoryResourceLoader>`.
+    fn register_resource(&self, url: String, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let bytes = extract_resource_bytes(&url, data)?;
+        let mut guard = self
+            .resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::make_mut(&mut *guard).insert(url, bytes);
+        Ok(())
+    }
+
+    /// Removes all virtual in-memory resources registered on this engine.
+    fn clear_resources(&self) {
+        let mut guard = self
+            .resources
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.is_empty() {
+            if let Some(res) = Arc::get_mut(&mut *guard) {
+                res.clear();
+            } else {
+                *guard = Arc::new(MemoryResourceLoader::new());
+            }
+        }
     }
 
     /// Renders an HTML string into deterministic PDF bytes with the GIL released.
@@ -735,6 +795,7 @@ impl PyEngine {
         let opts = build_options(
             py,
             self.default_limits,
+            self.snapshot_resources(),
             base_dir,
             stylesheets,
             max_dom_nodes,
@@ -782,6 +843,7 @@ impl PyEngine {
         let opts = build_options(
             py,
             self.default_limits,
+            self.snapshot_resources(),
             base_dir,
             stylesheets,
             max_dom_nodes,
@@ -829,6 +891,7 @@ impl PyEngine {
         let opts = build_options(
             py,
             self.default_limits,
+            self.snapshot_resources(),
             base_dir,
             stylesheets,
             max_dom_nodes,
@@ -878,6 +941,7 @@ impl PyEngine {
         let opts = build_options(
             py,
             self.default_limits,
+            self.snapshot_resources(),
             base_dir,
             stylesheets,
             max_dom_nodes,
@@ -929,6 +993,7 @@ fn render<'py>(
     let opts = build_options(
         py,
         ResourceLimits::default(),
+        None,
         base_dir,
         stylesheets,
         max_dom_nodes,
@@ -975,6 +1040,7 @@ fn render_document(
     let opts = build_options(
         py,
         ResourceLimits::default(),
+        None,
         base_dir,
         stylesheets,
         max_dom_nodes,
@@ -1023,6 +1089,7 @@ fn render_profiled<'py>(
     let opts = build_options(
         py,
         ResourceLimits::default(),
+        None,
         base_dir,
         stylesheets,
         max_dom_nodes,
@@ -1069,6 +1136,7 @@ fn render_batch<'py>(
     let opts = build_options(
         py,
         ResourceLimits::default(),
+        None,
         base_dir,
         stylesheets,
         max_dom_nodes,

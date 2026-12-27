@@ -3333,7 +3333,7 @@ pub(crate) fn layout_table_paginated_with_override(
     let is_collapse = table.style.border_collapse == BorderCollapse::Collapse;
     let mut cache = PreparedTableCache::new_empty(table);
     let worker_sync = paginator.worker_sync.clone();
-    let t_sizing = Stopwatch::start();
+    let t_sizing = Stopwatch::start_if(paginator.profile);
     let geom = resolve_table_horizontal_geometry(
         table,
         container_x,
@@ -3346,7 +3346,7 @@ pub(crate) fn layout_table_paginated_with_override(
     );
     paginator.timings.table_sizing_us += t_sizing.elapsed_us();
 
-    let t_cells = Stopwatch::start();
+    let t_cells = Stopwatch::start_if(paginator.profile);
     let mut laid = layout_all_sections(
         table,
         &geom,
@@ -3358,7 +3358,7 @@ pub(crate) fn layout_table_paginated_with_override(
     );
     drop(cache);
     paginator.timings.table_cell_layout_us += t_cells.elapsed_us();
-    let t_emit = Stopwatch::start();
+    let t_emit = Stopwatch::start_if(paginator.profile);
 
     // Collect repeating header & footer rows.
     let mut header_rows = Vec::new();

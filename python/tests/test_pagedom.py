@@ -372,4 +372,49 @@ def test_diagnostics_and_dual_pdf_a3a_ua1() -> None:
     assert b"pdfuaid:part>1</pdfuaid:part" in pdf
 
 
+def test_engine_register_resource_reused_across_renders() -> None:
+    html = """<!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <title>Engine Shared Resources</title>
+        <link rel="stylesheet" href="https://assets.example.test/brand.css" />
+      </head>
+      <body>
+        <h1>Shared Resource</h1>
+        <img src="https://assets.example.test/badge.svg" alt="Badge" width="32" height="16" />
+      </body>
+    </html>"""
+    svg_bytes = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16" viewBox="0 0 32 16">'
+        b'<rect width="32" height="16" fill="#0f4c81"/></svg>'
+    )
+    css_blue = "h1 { color: #0f4c81; }"
+    css_red = "h1 { color: #b91c1c; }"
+
+    engine = Engine()
+    pdf_empty = engine.render(html)
+    engine.register_resource("https://assets.example.test/brand.css", css_blue)
+    engine.register_resource("https://assets.example.test/badge.svg", svg_bytes)
+
+    pdf_shared_1 = engine.render(html)
+    pdf_shared_2 = HTML(string=html).write_pdf(engine=engine)
+    pdf_batch = engine.render_batch([html, html])
+    pdf_doc = engine.render_document(html).to_pdf()
+    assert_valid_pdf(pdf_shared_1)
+    assert pdf_shared_1 != pdf_empty
+    assert pdf_shared_1 == pdf_shared_2 == pdf_doc
+    assert pdf_batch == [pdf_shared_1, pdf_shared_1]
+
+    # Per-call resources override engine-registered resources while inheriting others.
+    pdf_override = engine.render(html, resources={"https://assets.example.test/brand.css": css_red})
+    assert_valid_pdf(pdf_override)
+    assert pdf_override != pdf_shared_1
+
+    with pytest.raises(TypeError, match="bytes or str"):
+        engine.register_resource("bad.bin", 12345)  # type: ignore[arg-type]
+
+    engine.clear_resources()
+    assert engine.render(html) == pdf_empty
+
+
 

@@ -349,7 +349,7 @@ impl Document {
 
         let mut seen_anchors: HashSet<String> = HashSet::new();
         let mut seen_struct_ids: HashSet<String> = HashSet::new();
-        let mut seen_attachments: HashMap<String, (Arc<[u8]>, Option<String>)> = HashMap::new();
+        let mut seen_attachments: HashMap<String, usize> = HashMap::new();
         let mut seen_attachment_names: HashSet<String> = HashSet::new();
         let mut seen_font_keys: HashSet<(usize, u64)> = HashSet::new();
         let mut seen_alias_keys: HashSet<(String, usize, u64)> = HashSet::new();
@@ -439,17 +439,17 @@ impl Document {
             // Deduplicate identical attachments or disambiguate colliding filenames.
             for att in &doc.pdf_metadata.attachments {
                 let trimmed = att.filename.trim();
-                if let Some((existing_data, existing_mime)) = seen_attachments.get(trimmed)
-                    && existing_data == &att.data
-                    && existing_mime == &att.mime_type
-                {
-                    continue;
+                if let Some(&existing_idx) = seen_attachments.get(trimmed) {
+                    let existing = &merged_attachments[existing_idx];
+                    if (Arc::ptr_eq(&existing.data, &att.data) || existing.data == att.data)
+                        && existing.mime_type == att.mime_type
+                    {
+                        continue;
+                    }
                 }
                 let final_name = unique_filename(trimmed, &mut seen_attachment_names);
-                seen_attachments.insert(
-                    final_name.clone(),
-                    (att.data.clone(), att.mime_type.clone()),
-                );
+                let idx = merged_attachments.len();
+                seen_attachments.insert(final_name.clone(), idx);
                 let mut cloned = att.clone();
                 cloned.filename = final_name;
                 merged_attachments.push(cloned);
@@ -537,15 +537,23 @@ impl Document {
 
         let mut new_display_lists = Vec::with_capacity(self.display_lists.len());
         let ov_len = overlay.display_lists.len();
+        let unique_ov_pages = ov_len.min(self.display_lists.len());
+        let rewritten_overlays: Vec<(Vec<DrawCommand>, Option<Rect>)> = overlay.display_lists
+            [..unique_ov_pages]
+            .iter()
+            .map(|ov_dl| {
+                let mut ov_cmds = ov_dl.commands.clone();
+                rewrite_overlay_commands(&mut ov_cmds, artifact_tag);
+                (ov_cmds, ov_dl.trim_box)
+            })
+            .collect();
 
         for (idx, base_dl) in self.display_lists.iter().enumerate() {
-            let ov_dl = &overlay.display_lists[idx % ov_len];
-            let mut ov_cmds = ov_dl.commands.clone();
-            rewrite_overlay_commands(&mut ov_cmds, artifact_tag);
+            let (ov_cmds, ov_trim_box) = &rewritten_overlays[idx % ov_len];
 
             // If the base page has a prepress trim_box offset (bleed/marks) and the overlay
             // does not, translate the overlay onto the base page's trim area.
-            let needs_trim_translate = match (base_dl.trim_box, ov_dl.trim_box) {
+            let needs_trim_translate = match (base_dl.trim_box, *ov_trim_box) {
                 (Some(base_trim), None)
                     if base_trim.x.raw().abs() > 1e-3 || base_trim.y.raw().abs() > 1e-3 =>
                 {
@@ -554,58 +562,70 @@ impl Document {
                 _ => None,
             };
 
-            let mut combined = Vec::with_capacity(base_dl.commands.len() + ov_cmds.len() + 2);
+            let extra = usize::from(needs_trim_translate.is_some()) * 2;
+            let mut combined = Vec::with_capacity(base_dl.commands.len() + ov_cmds.len() + extra);
             match mode {
                 OverlayMode::Background => {
                     if let Some((tx, ty)) = needs_trim_translate {
                         combined.push(DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, tx, ty]));
                     }
-                    combined.extend(ov_cmds);
+                    combined.extend_from_slice(ov_cmds);
                     if needs_trim_translate.is_some() {
                         combined.push(DrawCommand::PopTransform);
                     }
-                    combined.extend(base_dl.commands.iter().cloned());
+                    combined.extend_from_slice(&base_dl.commands);
                 }
                 OverlayMode::Foreground => {
-                    combined.extend(base_dl.commands.iter().cloned());
+                    combined.extend_from_slice(&base_dl.commands);
                     if let Some((tx, ty)) = needs_trim_translate {
                         combined.push(DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, tx, ty]));
                     }
-                    combined.extend(ov_cmds);
+                    combined.extend_from_slice(ov_cmds);
                     if needs_trim_translate.is_some() {
                         combined.push(DrawCommand::PopTransform);
                     }
                 }
             }
 
-            let mut cloned_dl = base_dl.clone();
-            cloned_dl.commands = combined;
-            new_display_lists.push(cloned_dl);
+            new_display_lists.push(PageDisplayList {
+                page_number: base_dl.page_number,
+                display_page_number: base_dl.display_page_number,
+                page_counter_style: base_dl.page_counter_style,
+                size: base_dl.size,
+                trim_box: base_dl.trim_box,
+                bleed_box: base_dl.bleed_box,
+                commands: combined,
+                links: base_dl.links.clone(),
+            });
         }
 
         let mut new_meta = self.pdf_metadata.clone();
-        let mut seen_font_keys: HashSet<(usize, u64)> = new_meta
-            .svg_fonts
-            .iter()
-            .map(|f| (f.len(), fnv1a_64(f)))
-            .collect();
-        for font in &overlay.pdf_metadata.svg_fonts {
-            let key = (font.len(), fnv1a_64(font));
-            if seen_font_keys.insert(key) {
-                new_meta.svg_fonts.push(Arc::clone(font));
+        if !overlay.pdf_metadata.svg_fonts.is_empty() {
+            let mut seen_font_keys: HashSet<(usize, u64)> = new_meta
+                .svg_fonts
+                .iter()
+                .map(|f| (f.len(), fnv1a_64(f)))
+                .collect();
+            for font in &overlay.pdf_metadata.svg_fonts {
+                let key = (font.len(), fnv1a_64(font));
+                if seen_font_keys.insert(key) {
+                    new_meta.svg_fonts.push(Arc::clone(font));
+                }
             }
         }
-        let mut seen_alias_keys: HashSet<(String, usize, u64)> = new_meta
-            .svg_font_aliases
-            .iter()
-            .map(|(a, f)| (a.to_ascii_lowercase(), f.len(), fnv1a_64(f)))
-            .collect();
-        for (alias, font) in &overlay.pdf_metadata.svg_font_aliases {
-            let key = (alias.to_ascii_lowercase(), font.len(), fnv1a_64(font));
-            if seen_alias_keys.insert(key) {
-                new_meta
-                    .svg_font_aliases
-                    .push((alias.clone(), Arc::clone(font)));
+        if !overlay.pdf_metadata.svg_font_aliases.is_empty() {
+            let mut seen_alias_keys: HashSet<(String, usize, u64)> = new_meta
+                .svg_font_aliases
+                .iter()
+                .map(|(a, f)| (a.to_ascii_lowercase(), f.len(), fnv1a_64(f)))
+                .collect();
+            for (alias, font) in &overlay.pdf_metadata.svg_font_aliases {
+                let key = (alias.to_ascii_lowercase(), font.len(), fnv1a_64(font));
+                if seen_alias_keys.insert(key) {
+                    new_meta
+                        .svg_font_aliases
+                        .push((alias.clone(), Arc::clone(font)));
+                }
             }
         }
 

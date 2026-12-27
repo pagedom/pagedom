@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use pagedom::{
     Edges, Engine, MemoryResourceLoader, PageSize, PdfAttachment, PdfDateTime, PdfStandard,
-    RenderOptions, RenderProfile, ResourceLimits,
+    RenderOptions, RenderOutput, RenderProfile, ResourceLimits, ResourceLoader,
 };
 use pagedom_css::Pt;
 
@@ -22,7 +22,7 @@ use pagedom_css::Pt;
 pub struct CoreWasmEngine {
     engine: Engine,
     options: RenderOptions,
-    resources: MemoryResourceLoader,
+    resources: Arc<MemoryResourceLoader>,
 }
 
 impl Default for CoreWasmEngine {
@@ -38,7 +38,7 @@ impl CoreWasmEngine {
         Self {
             engine: Engine::new_without_system_fonts(),
             options: RenderOptions::default(),
-            resources: MemoryResourceLoader::new(),
+            resources: Arc::new(MemoryResourceLoader::new()),
         }
     }
 
@@ -56,19 +56,26 @@ impl CoreWasmEngine {
     /// `<link rel="stylesheet">`, `@import`, `@font-face`, CSS `background-image`,
     /// or `<link rel="attachment">`.
     pub fn register_resource(&mut self, url: impl Into<String>, data: Vec<u8>) {
-        self.resources.insert(url, data);
+        Arc::make_mut(&mut self.resources).insert(url, data);
     }
 
     /// Removes all registered virtual in-memory resources.
     pub fn clear_resources(&mut self) {
-        self.resources.clear();
+        if !self.resources.is_empty() {
+            if let Some(res) = Arc::get_mut(&mut self.resources) {
+                res.clear();
+            } else {
+                self.resources = Arc::new(MemoryResourceLoader::new());
+            }
+        }
     }
 
     fn effective_options(&self, extra_stylesheets: Vec<String>) -> RenderOptions {
         let mut opts = self.options.clone();
         opts.extra_stylesheets = extra_stylesheets;
         if !self.resources.is_empty() {
-            opts.resource_loader = Some(Arc::new(self.resources.clone()));
+            let loader: Arc<dyn ResourceLoader> = Arc::clone(&self.resources) as _;
+            opts.resource_loader = Some(loader);
         }
         opts
     }
@@ -142,6 +149,33 @@ impl CoreWasmEngine {
         if let Some(a) = author.filter(|s| !s.is_empty()) {
             self.options.metadata.authors.push(a);
         }
+    }
+
+    /// Renders HTML (plus optional extra CSS stylesheets) into deterministic PDF bytes.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if parsing, layout, or PDF serialization fails.
+    pub fn render(&self, html: &str, extra_stylesheets: Vec<String>) -> Result<Vec<u8>, String> {
+        let opts = self.effective_options(extra_stylesheets);
+        self.engine
+            .render_html_with(html, &opts)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Renders HTML (plus optional extra CSS stylesheets) into deterministic PDF bytes and
+    /// sorted, deduplicated non-fatal diagnostics without constructing an intermediate `Document`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if parsing, layout, or PDF serialization fails.
+    pub fn render_with_diagnostics(
+        &self,
+        html: &str,
+        extra_stylesheets: Vec<String>,
+    ) -> Result<RenderOutput, String> {
+        let opts = self.effective_options(extra_stylesheets);
+        self.engine
+            .render_html_with_diagnostics(html, &opts)
+            .map_err(|err| err.to_string())
     }
 
     /// Renders HTML (plus optional extra CSS stylesheets) into deterministic PDF bytes and stats.
@@ -223,10 +257,22 @@ mod js_api {
     #[wasm_bindgen]
     impl WasmRenderResult {
         /// Deterministic PDF file bytes (`Uint8Array` in JavaScript).
+        ///
+        /// Note: Clones the internal PDF buffer so repeated reads succeed. In memory-constrained
+        /// edge workers (e.g. 128 MiB isolates), prefer [`Self::take_pdf`] (`takePdf()`) to move
+        /// the buffer out without doubling peak linear memory.
         #[wasm_bindgen(getter)]
         #[must_use]
         pub fn pdf(&self) -> Vec<u8> {
             self.pdf.clone()
+        }
+
+        /// Moves the deterministic PDF bytes (`Uint8Array`) out of this result without cloning,
+        /// leaving an empty internal buffer (`pdfBytes` continues to report the rendered size).
+        #[wasm_bindgen(js_name = takePdf)]
+        #[must_use]
+        pub fn take_pdf(&mut self) -> Vec<u8> {
+            std::mem::take(&mut self.pdf)
         }
 
         /// Total number of paginated PDF pages produced.
@@ -579,13 +625,12 @@ mod js_api {
         /// Throws a JS `Error` string if rendering fails or exceeds resource limits.
         #[wasm_bindgen(js_name = renderHtml)]
         pub fn render_html(&mut self, html: &str) -> Result<Vec<u8>, JsValue> {
-            let doc = self
+            let output = self
                 .inner
-                .layout_document(html, Vec::new())
+                .render_with_diagnostics(html, Vec::new())
                 .map_err(|msg| JsValue::from_str(&msg))?;
-            self.last_diagnostics = doc.diagnostics().to_vec();
-            doc.to_pdf()
-                .map_err(|err| JsValue::from_str(&err.to_string()))
+            self.last_diagnostics = output.diagnostics;
+            Ok(output.pdf)
         }
 
         /// Renders an HTML string with additional author CSS stylesheets into PDF bytes.
@@ -598,13 +643,12 @@ mod js_api {
             html: &str,
             extra_css: Vec<String>,
         ) -> Result<Vec<u8>, JsValue> {
-            let doc = self
+            let output = self
                 .inner
-                .layout_document(html, extra_css)
+                .render_with_diagnostics(html, extra_css)
                 .map_err(|msg| JsValue::from_str(&msg))?;
-            self.last_diagnostics = doc.diagnostics().to_vec();
-            doc.to_pdf()
-                .map_err(|err| JsValue::from_str(&err.to_string()))
+            self.last_diagnostics = output.diagnostics;
+            Ok(output.pdf)
         }
 
         /// Lays out HTML (plus optional extra CSS) into an inspectable, sliceable [`WasmDocument`].
@@ -687,10 +731,9 @@ mod js_api {
     #[wasm_bindgen]
     pub fn render(html: &str) -> Result<Vec<u8>, JsValue> {
         let engine = CoreWasmEngine::new();
-        let (pdf, _) = engine
-            .render_profiled(html, Vec::new())
-            .map_err(|msg| JsValue::from_str(&msg))?;
-        Ok(pdf)
+        engine
+            .render(html, Vec::new())
+            .map_err(|msg| JsValue::from_str(&msg))
     }
 
     /// Returns the `pagedom-wasm` crate version string.
@@ -1138,5 +1181,71 @@ mod tests {
             native_pdf, wasm_pdf,
             "native x86_64 PDF bytes must match wasm32-unknown-unknown PDF bytes identically"
         );
+    }
+
+    #[test]
+    fn core_wasm_engine_shares_resources_via_arc_and_fast_diagnostics() {
+        let mut engine = CoreWasmEngine::new();
+        engine.register_resource("theme.css", b"div { background: #1d4ed8; }".to_vec());
+
+        let opts_a = engine.effective_options(Vec::new());
+        let opts_b = engine.effective_options(Vec::new());
+        assert!(
+            Arc::ptr_eq(
+                opts_a.resource_loader.as_ref().unwrap(),
+                opts_b.resource_loader.as_ref().unwrap()
+            ),
+            "repeated renders must share the same Arc<MemoryResourceLoader> without deep-cloning"
+        );
+
+        // Mutating while an old options snapshot is alive triggers copy-on-write cleanly.
+        engine.register_resource("other.css", b"p { color: #111; }".to_vec());
+        let opts_c = engine.effective_options(Vec::new());
+        assert!(
+            !Arc::ptr_eq(
+                opts_a.resource_loader.as_ref().unwrap(),
+                opts_c.resource_loader.as_ref().unwrap()
+            ),
+            "register_resource must copy-on-write via Arc::make_mut when previously shared"
+        );
+
+        let html = r#"<link rel="stylesheet" href="theme.css" /><img src="missing.png" /><div style="width:40pt;height:20pt;"></div>"#;
+        let out = engine.render_with_diagnostics(html, Vec::new()).unwrap();
+        let doc = engine.layout_document(html, Vec::new()).unwrap();
+        assert_eq!(out.pdf, doc.to_pdf().unwrap());
+        assert_eq!(out.diagnostics, doc.diagnostics());
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.code == pagedom::DiagnosticCode::MissingResource)
+        );
+
+        engine.clear_resources();
+        assert!(
+            engine
+                .effective_options(Vec::new())
+                .resource_loader
+                .is_none()
+        );
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn wasm_render_result_take_pdf_moves_buffer_once() {
+        let engine = PagedomEngine::new();
+        let mut res = engine
+            .render_html_profiled(
+                "<div style='width:60pt;height:20pt;background:#111;'></div>",
+                Vec::new(),
+            )
+            .unwrap();
+        let expected_len = res.pdf_bytes();
+        assert!(expected_len > 0);
+        let moved = res.take_pdf();
+        assert_eq!(moved.len(), expected_len);
+        assert!(moved.starts_with(b"%PDF-1."));
+        assert_eq!(res.take_pdf().len(), 0);
+        assert_eq!(res.pdf().len(), 0);
+        assert_eq!(res.pdf_bytes(), expected_len);
     }
 }

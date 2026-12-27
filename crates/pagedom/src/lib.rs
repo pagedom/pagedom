@@ -19,6 +19,7 @@ use pagedom_dom::{Document as DomDoc, DomError, StyleSource};
 use pagedom_layout::{
     DEFAULT_MAX_NESTING_DEPTH, DiagnosticCollector, DocumentMetadata, FontContext, LayoutDocument,
     LayoutError, is_remote_url, layout_document_profiled_with_diagnostics,
+    layout_document_with_diagnostics,
 };
 use pagedom_paint::paint_document;
 use pagedom_pdf_backend::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
@@ -268,7 +269,7 @@ impl Engine {
         let collector = DiagnosticCollector::new();
         let (doc, style_tree) = Self::parse_and_style_with_diagnostics(html, options, &collector)?;
         let mut font_cx = self.clone_font_context();
-        let (mut layout, _) = layout_document_profiled_with_diagnostics(
+        let mut layout = layout_document_with_diagnostics(
             &doc,
             &style_tree,
             &mut font_cx,
@@ -306,7 +307,7 @@ impl Engine {
         let (doc, style_tree) = Self::parse_and_style_with_diagnostics(html, options, &collector)?;
         let mut font_cx = self.clone_font_context();
         let svg_disable_system_fonts = !font_cx.uses_system_fonts();
-        let (layout, _) = layout_document_profiled_with_diagnostics(
+        let mut layout = layout_document_with_diagnostics(
             &doc,
             &style_tree,
             &mut font_cx,
@@ -320,7 +321,7 @@ impl Engine {
         let display_lists = paint_document(&layout);
         let pdf_metadata = build_pdf_document_metadata(
             &doc,
-            &layout,
+            &mut layout,
             options,
             svg_disable_system_fonts,
             Some(&collector),
@@ -344,9 +345,9 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<RenderOutput, PagedomError> {
-        let document = self.render_document_with(html, options)?;
-        let diagnostics = document.diagnostics().to_vec();
-        let pdf = document.to_pdf()?;
+        let collector = DiagnosticCollector::new();
+        let (pdf, _) = self.render_html_internal(html, options, Some(&collector), false)?;
+        let diagnostics = collector.finish();
         Ok(RenderOutput { pdf, diagnostics })
     }
 
@@ -368,7 +369,7 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<Vec<u8>, PagedomError> {
-        let (pdf_bytes, _) = self.render_html_profiled(html, options)?;
+        let (pdf_bytes, _) = self.render_html_internal(html, options, None, false)?;
         Ok(pdf_bytes)
     }
 
@@ -382,63 +383,103 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<(Vec<u8>, RenderProfile), PagedomError> {
-        let total_start = Stopwatch::start();
+        self.render_html_internal(html, options, None, true)
+    }
 
-        let t_dom = Stopwatch::start();
+    fn render_html_internal(
+        &self,
+        html: &str,
+        options: &RenderOptions,
+        collector: Option<&DiagnosticCollector>,
+        profile: bool,
+    ) -> Result<(Vec<u8>, RenderProfile), PagedomError> {
+        let total_start = Stopwatch::start_if(profile);
+
+        let t_dom = Stopwatch::start_if(profile);
         let doc = DomDoc::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
         let dom_parse_us = t_dom.elapsed_us();
+        let dom_nodes = doc.len();
 
-        let t_css_parse = Stopwatch::start();
+        let t_css_parse = Stopwatch::start_if(profile);
         let stylesheet = load_document_stylesheets(
             &doc,
             options.base_dir.as_deref(),
             options.resource_loader.as_deref(),
             &options.extra_stylesheets,
-            None,
+            collector,
         );
         let css_parse_us = t_css_parse.elapsed_us();
 
-        let t_cascade = Stopwatch::start();
+        let t_cascade = Stopwatch::start_if(profile);
         let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
         let css_cascade_us = t_cascade.elapsed_us();
+        drop(stylesheet);
 
         let mut font_cx = self.clone_font_context();
         let svg_disable_system_fonts = !font_cx.uses_system_fonts();
-        let (layout, layout_timings) = layout_document_profiled_with_diagnostics(
-            &doc,
-            &style_tree,
-            &mut font_cx,
-            options.limits.max_pages,
-            options.limits.max_nesting_depth,
-            options.base_dir.as_deref(),
-            options.resource_loader.as_deref(),
-            options.pdf_standard.enables_tagging(),
-            None,
-        )?;
+        let (mut layout, layout_timings) = if profile {
+            layout_document_profiled_with_diagnostics(
+                &doc,
+                &style_tree,
+                &mut font_cx,
+                options.limits.max_pages,
+                options.limits.max_nesting_depth,
+                options.base_dir.as_deref(),
+                options.resource_loader.as_deref(),
+                options.pdf_standard.enables_tagging(),
+                collector,
+            )?
+        } else {
+            let layout = layout_document_with_diagnostics(
+                &doc,
+                &style_tree,
+                &mut font_cx,
+                options.limits.max_pages,
+                options.limits.max_nesting_depth,
+                options.base_dir.as_deref(),
+                options.resource_loader.as_deref(),
+                options.pdf_standard.enables_tagging(),
+                collector,
+            )?;
+            (layout, LayoutTimings::default())
+        };
+        drop(style_tree);
+        let pages = layout.pages.len();
 
-        let t_paint = Stopwatch::start();
+        let t_paint = Stopwatch::start_if(profile);
         let display_lists = paint_document(&layout);
         let paint_us = t_paint.elapsed_us();
 
-        let t_pdf = Stopwatch::start();
-        let metadata =
-            build_pdf_document_metadata(&doc, &layout, options, svg_disable_system_fonts, None);
+        let t_pdf = Stopwatch::start_if(profile);
+        let metadata = build_pdf_document_metadata(
+            &doc,
+            &mut layout,
+            options,
+            svg_disable_system_fonts,
+            collector,
+        );
+        drop(layout);
+        drop(doc);
         let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
         let pdf_emit_us = t_pdf.elapsed_us();
 
-        let profile = RenderProfile {
-            dom_parse_us,
-            css_parse_us,
-            css_cascade_us,
-            layout: layout_timings,
-            paint_us,
-            pdf_emit_us,
-            total_us: total_start.elapsed_us(),
-            dom_nodes: doc.len(),
-            pages: layout.pages.len(),
-            pdf_bytes: pdf_bytes.len(),
+        let render_profile = if profile {
+            RenderProfile {
+                dom_parse_us,
+                css_parse_us,
+                css_cascade_us,
+                layout: layout_timings,
+                paint_us,
+                pdf_emit_us,
+                total_us: total_start.elapsed_us(),
+                dom_nodes,
+                pages,
+                pdf_bytes: pdf_bytes.len(),
+            }
+        } else {
+            RenderProfile::default()
         };
-        Ok((pdf_bytes, profile))
+        Ok((pdf_bytes, render_profile))
     }
 
     /// Renders multiple HTML documents (in parallel across Rayon workers when the `parallel`
@@ -495,12 +536,13 @@ impl Engine {
 
 fn build_pdf_document_metadata(
     doc: &DomDoc,
-    layout: &LayoutDocument,
+    layout: &mut LayoutDocument,
     options: &RenderOptions,
     svg_disable_system_fonts: bool,
     diagnostics: Option<&DiagnosticCollector>,
 ) -> PdfDocumentMetadata {
-    let merged_meta = merge_document_metadata(&layout.metadata, &options.metadata);
+    let extracted_meta = std::mem::take(&mut layout.metadata);
+    let merged_meta = merge_document_metadata(extracted_meta, &options.metadata);
     let creation_date = options
         .creation_date
         .or_else(|| extract_html_creation_date(doc));
@@ -511,24 +553,25 @@ fn build_pdf_document_metadata(
         diagnostics,
     );
     attachments.extend(options.attachments.iter().cloned());
+    let layout_title = layout.title.take();
     PdfDocumentMetadata {
-        title: merged_meta.title.clone().or_else(|| layout.title.clone()),
+        title: merged_meta.title.clone().or(layout_title),
         document_metadata: merged_meta,
         standard: options.pdf_standard,
         xmp_metadata: options.xmp_metadata,
         creation_date,
         attachments,
-        struct_tree: layout.struct_tree.clone(),
-        bookmarks: layout.bookmarks.clone(),
-        anchors: layout.anchors.clone(),
-        svg_fonts: layout.custom_fonts.clone(),
-        svg_font_aliases: layout.custom_font_aliases.clone(),
+        struct_tree: std::mem::take(&mut layout.struct_tree),
+        bookmarks: std::mem::take(&mut layout.bookmarks),
+        anchors: std::mem::take(&mut layout.anchors),
+        svg_fonts: std::mem::take(&mut layout.custom_fonts),
+        svg_font_aliases: std::mem::take(&mut layout.custom_font_aliases),
         svg_disable_system_fonts,
     }
 }
 
 fn merge_document_metadata(
-    extracted: &DocumentMetadata,
+    extracted: DocumentMetadata,
     overrides: &DocumentMetadata,
 ) -> DocumentMetadata {
     DocumentMetadata {
@@ -537,20 +580,20 @@ fn merge_document_metadata(
             .as_ref()
             .filter(|s| !s.is_empty())
             .cloned()
-            .or_else(|| extracted.title.clone()),
+            .or(extracted.title),
         description: overrides
             .description
             .as_ref()
             .filter(|s| !s.is_empty())
             .cloned()
-            .or_else(|| extracted.description.clone()),
+            .or(extracted.description),
         authors: if overrides.authors.is_empty() {
-            extracted.authors.clone()
+            extracted.authors
         } else {
             overrides.authors.clone()
         },
         keywords: if overrides.keywords.is_empty() {
-            extracted.keywords.clone()
+            extracted.keywords
         } else {
             overrides.keywords.clone()
         },
@@ -559,13 +602,13 @@ fn merge_document_metadata(
             .as_ref()
             .filter(|s| !s.is_empty())
             .cloned()
-            .or_else(|| extracted.language.clone()),
+            .or(extracted.language),
         creator: overrides
             .creator
             .as_ref()
             .filter(|s| !s.is_empty())
             .cloned()
-            .or_else(|| extracted.creator.clone()),
+            .or(extracted.creator),
         text_direction: overrides.text_direction.or(extracted.text_direction),
     }
 }
@@ -1025,20 +1068,22 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-/// Platform-portable microsecond stopwatch (no-op on `wasm32-unknown-unknown` where
-/// `std::time::Instant::now()` is unsupported).
+/// Platform-portable microsecond stopwatch (no-op when `enabled` is `false` or on
+/// `wasm32-unknown-unknown` where `std::time::Instant::now()` is unsupported).
 #[derive(Clone, Copy)]
 struct Stopwatch {
     #[cfg(not(target_arch = "wasm32"))]
-    start: std::time::Instant,
+    start: Option<std::time::Instant>,
 }
 
 impl Stopwatch {
     #[inline]
-    fn start() -> Self {
+    fn start_if(enabled: bool) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = enabled;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            start: std::time::Instant::now(),
+            start: enabled.then(std::time::Instant::now),
         }
     }
 
@@ -1046,7 +1091,9 @@ impl Stopwatch {
     fn elapsed_us(self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+            self.start.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
+            })
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -2091,5 +2138,81 @@ mod tests {
         let ua_pdf = engine.render_html_with(html, &ua_opts).unwrap();
         assert_valid_pdf(&ua_pdf, "milestone 12 PDF/UA-1");
         assert!(String::from_utf8_lossy(&ua_pdf).contains("pdfuaid:part>1</pdfuaid:part"));
+    }
+
+    #[test]
+    fn fast_paths_match_document_and_profiled_outputs_byte_for_byte() {
+        let html = r#"<!DOCTYPE html>
+            <html lang="en">
+              <head>
+                <title>Parity Check</title>
+                <style>@page { size: A4; margin: 18mm; } h1 { color: #1d4ed8; }</style>
+              </head>
+              <body>
+                <h1>Heading</h1>
+                <h3>Skipped Level</h3>
+                <img src="missing-image.png" alt="missing" />
+              </body>
+            </html>"#;
+
+        let engine = Engine::new();
+        let opts = RenderOptions {
+            pdf_standard: PdfStandard::PdfUa1,
+            ..RenderOptions::default()
+        };
+
+        let plain = engine.render_html_with(html, &opts).unwrap();
+        let (profiled, profile) = engine.render_html_profiled(html, &opts).unwrap();
+        let diag_out = engine.render_html_with_diagnostics(html, &opts).unwrap();
+        let doc = engine.render_document_with(html, &opts).unwrap();
+        let doc_pdf = doc.to_pdf().unwrap();
+
+        assert_eq!(plain, profiled);
+        assert_eq!(plain, diag_out.pdf);
+        assert_eq!(plain, doc_pdf);
+        assert_eq!(diag_out.diagnostics, doc.diagnostics());
+        assert_eq!(profile.pages, doc.page_count());
+        assert_eq!(profile.pdf_bytes, plain.len());
+        assert!(
+            diag_out
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::MissingResource)
+        );
+    }
+
+    #[test]
+    fn document_merge_dedups_shared_attachments_and_overlay_cycles_deterministically() {
+        let engine = Engine::new();
+        let shared =
+            PdfAttachment::new("invoice.xml", b"<inv/>".to_vec()).with_mime_type("text/xml");
+        let opts = RenderOptions {
+            attachments: vec![shared],
+            ..RenderOptions::default()
+        };
+        let d1 = engine
+            .render_document_with(
+                "<p>Page 1</p><p style='break-before:page'>Page 2</p>",
+                &opts,
+            )
+            .unwrap();
+        let d2 = engine.render_document_with("<p>Page 3</p>", &opts).unwrap();
+        let merged = Document::merge(&[&d1, &d2]).unwrap();
+        assert_eq!(merged.page_count(), 3);
+        assert_eq!(
+            merged.attachments().len(),
+            1,
+            "identical attachments across merged docs must deduplicate"
+        );
+
+        let wm = engine
+            .render_document_with(
+                "<div style='opacity:0.2'>WM1</div><div style='break-before:page;opacity:0.2'>WM2</div>",
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        let stamped1 = merged.overlay(&wm, OverlayMode::Foreground).unwrap();
+        let stamped2 = merged.overlay(&wm, OverlayMode::Foreground).unwrap();
+        assert_eq!(stamped1.to_pdf().unwrap(), stamped2.to_pdf().unwrap());
     }
 }

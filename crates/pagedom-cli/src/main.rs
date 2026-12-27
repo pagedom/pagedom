@@ -1,6 +1,6 @@
 //! Command-line interface for Pagedom.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,9 +16,11 @@ fn print_usage() {
     eprintln!(
         "Usage:\n  \
          pagedom <input.html> [-o <output.pdf>] [options]\n  \
+         pagedom <input1.html> <input2.html> ... [--out-dir <dir>] [options]\n  \
          pagedom watch <input.html> [-o <output.pdf>] [options]\n\n\
          Options:\n  \
-         -o, --output <path>         Output PDF path (defaults to <input>.pdf)\n  \
+         -o, --output <path>         Output PDF path (single-file mode; defaults to <input>.pdf)\n  \
+         --out-dir <dir>             Output directory for single or multi-file batch renders\n  \
          --css <file.css>            Additional author CSS stylesheet (repeatable)\n  \
          --watch                     Watch input HTML, --css, and local assets and re-render on change\n  \
          --interval-ms <ms>          Poll interval for watch mode (default: {DEFAULT_WATCH_INTERVAL_MS})\n  \
@@ -188,8 +190,9 @@ fn resolve_page_indices(ranges: &[PageRange], total_pages: usize) -> Result<Vec<
 #[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::struct_excessive_bools)]
 struct CliConfig {
-    input: PathBuf,
-    output: PathBuf,
+    inputs: Vec<PathBuf>,
+    outputs: Vec<PathBuf>,
+    out_dir: Option<PathBuf>,
     css_files: Vec<PathBuf>,
     watch: bool,
     interval_ms: u64,
@@ -210,6 +213,16 @@ struct CliConfig {
     strict_warnings: bool,
 }
 
+impl CliConfig {
+    fn primary_input(&self) -> &Path {
+        &self.inputs[0]
+    }
+
+    fn primary_output(&self) -> &Path {
+        &self.outputs[0]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum ParseOutcome {
     Version,
@@ -226,8 +239,9 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         return Ok(ParseOutcome::Help);
     }
 
-    let mut input: Option<PathBuf> = None;
+    let mut inputs: Vec<PathBuf> = Vec::new();
     let mut output: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
     let mut css_files: Vec<PathBuf> = Vec::new();
     let mut watch = false;
     let mut interval_ms = DEFAULT_WATCH_INTERVAL_MS;
@@ -261,6 +275,14 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     output = Some(PathBuf::from(&args[i]));
                 } else {
                     return Err("missing value for --output".to_owned());
+                }
+            }
+            "--out-dir" => {
+                i += 1;
+                if i < args.len() {
+                    out_dir = Some(PathBuf::from(&args[i]));
+                } else {
+                    return Err("missing value for --out-dir".to_owned());
                 }
             }
             "--css" => {
@@ -445,8 +467,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     runs = parsed;
                 }
             }
-            other if !other.starts_with('-') && input.is_none() => {
-                input = Some(PathBuf::from(other));
+            other if !other.starts_with('-') => {
+                inputs.push(PathBuf::from(other));
             }
             unknown => {
                 return Err(format!("unrecognized argument: {unknown}"));
@@ -455,14 +477,58 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         i += 1;
     }
 
-    let Some(input) = input else {
+    if inputs.is_empty() {
         return Err("missing <input.html>".to_owned());
+    }
+    if output.is_some() && out_dir.is_some() {
+        return Err("cannot specify both --output and --out-dir".to_owned());
+    }
+    if inputs.len() > 1 && output.is_some() {
+        return Err(
+            "cannot use --output with multiple input files; use --out-dir instead".to_owned(),
+        );
+    }
+    if inputs.len() > 1 && watch {
+        return Err("--watch supports only a single input file".to_owned());
+    }
+
+    let outputs: Vec<PathBuf> = if let Some(dir) = &out_dir {
+        let mut out_paths = Vec::with_capacity(inputs.len());
+        let mut seen = HashSet::with_capacity(inputs.len());
+        for inp in &inputs {
+            let stem = inp
+                .file_stem()
+                .ok_or_else(|| format!("invalid input filename: {}", inp.display()))?;
+            let mut target = dir.join(stem);
+            target.set_extension("pdf");
+            if !seen.insert(target.clone()) {
+                return Err(format!(
+                    "duplicate output path {} in --out-dir",
+                    target.display()
+                ));
+            }
+            out_paths.push(target);
+        }
+        out_paths
+    } else if let Some(out) = output {
+        vec![out]
+    } else {
+        let mut out_paths = Vec::with_capacity(inputs.len());
+        let mut seen = HashSet::with_capacity(inputs.len());
+        for inp in &inputs {
+            let target = inp.with_extension("pdf");
+            if inputs.len() > 1 && !seen.insert(target.clone()) {
+                return Err(format!("duplicate output path {}", target.display()));
+            }
+            out_paths.push(target);
+        }
+        out_paths
     };
-    let output = output.unwrap_or_else(|| input.with_extension("pdf"));
 
     Ok(ParseOutcome::Run(Box::new(CliConfig {
-        input,
-        output,
+        inputs,
+        outputs,
+        out_dir,
         css_files,
         watch,
         interval_ms,
@@ -561,12 +627,9 @@ fn load_overlay_input(path: &Path, label: &str) -> Result<LoadedOverlay, String>
     Ok(LoadedOverlay { html, options })
 }
 
-fn load_render_inputs(
+fn load_shared_options_and_overlays(
     config: &CliConfig,
-) -> Result<(String, pagedom::RenderOptions, OverlayInputs), String> {
-    let html = fs::read_to_string(&config.input)
-        .map_err(|err| format!("failed to read {}: {err}", config.input.display()))?;
-
+) -> Result<(pagedom::RenderOptions, OverlayInputs), String> {
     let mut extra_stylesheets = Vec::with_capacity(config.css_files.len());
     for css_path in &config.css_files {
         let css = fs::read_to_string(css_path)
@@ -577,7 +640,7 @@ fn load_render_inputs(
     let attachments = load_attachments(&config.attachments)?;
 
     let options = pagedom::RenderOptions {
-        base_dir: resolve_base_dir(&config.input),
+        base_dir: None,
         extra_stylesheets,
         pdf_standard: config.pdf_standard,
         xmp_metadata: config.xmp_metadata,
@@ -599,13 +662,23 @@ fn load_render_inputs(
         .transpose()?;
 
     Ok((
-        html,
         options,
         OverlayInputs {
             background,
             watermark,
         },
     ))
+}
+
+fn load_render_inputs(
+    config: &CliConfig,
+) -> Result<(String, pagedom::RenderOptions, OverlayInputs), String> {
+    let input = config.primary_input();
+    let html = fs::read_to_string(input)
+        .map_err(|err| format!("failed to read {}: {err}", input.display()))?;
+    let (mut options, overlays) = load_shared_options_and_overlays(config)?;
+    options.base_dir = resolve_base_dir(input);
+    Ok((html, options, overlays))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,18 +771,20 @@ fn scan_watch_dir(dir: &Path, exclude_output: &Path, depth: usize, snapshot: &mu
 
 fn collect_watch_snapshot(config: &CliConfig) -> WatchSnapshot {
     let mut snapshot = WatchSnapshot::new();
+    let input = config.primary_input();
+    let output = config.primary_output();
 
-    if let Some(parent) = config.input.parent() {
+    if let Some(parent) = input.parent() {
         let dir = if parent.as_os_str().is_empty() {
             Path::new(".")
         } else {
             parent
         };
-        scan_watch_dir(dir, &config.output, 0, &mut snapshot);
+        scan_watch_dir(dir, output, 0, &mut snapshot);
     }
 
     // Always include explicitly specified input, stylesheets, attachments, and overlay templates.
-    record_file_stamp(&mut snapshot, &config.input);
+    record_file_stamp(&mut snapshot, input);
     for css in &config.css_files {
         record_file_stamp(&mut snapshot, css);
     }
@@ -777,7 +852,7 @@ fn write_profile_outputs(
         let title = format!(
             "Pagedom Flamegraph — {}",
             config
-                .input
+                .primary_input()
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("document")
@@ -809,7 +884,7 @@ fn render_pdf_with_options(
     overlays: &OverlayInputs,
     collect_diagnostics: bool,
 ) -> Result<CliRenderResult, String> {
-    if pages.is_some() || !overlays.is_empty() || collect_diagnostics {
+    if pages.is_some() || !overlays.is_empty() {
         let start = Instant::now();
         let mut doc = engine
             .render_document_with(html, options)
@@ -851,6 +926,18 @@ fn render_pdf_with_options(
             elapsed_ms,
             diagnostics,
         })
+    } else if collect_diagnostics {
+        let start = Instant::now();
+        let output = engine
+            .render_html_with_diagnostics(html, options)
+            .map_err(|err| format!("render failed: {err}"))?;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        Ok(CliRenderResult {
+            bytes: output.pdf,
+            profile: None,
+            elapsed_ms,
+            diagnostics: output.diagnostics,
+        })
     } else {
         let (bytes, profile) = engine
             .render_html_profiled(html, options)
@@ -886,9 +973,225 @@ fn render_once(
     let bytes = rendered.bytes;
     let profile = rendered.profile;
     let elapsed_ms = rendered.elapsed_ms;
-    fs::write(&config.output, &bytes)
-        .map_err(|err| format!("failed to write {}: {err}", config.output.display()))?;
+    let output = config.primary_output();
+    if let Some(dir) = &config.out_dir {
+        fs::create_dir_all(dir)
+            .map_err(|err| format!("failed to create output directory {}: {err}", dir.display()))?;
+    }
+    fs::write(output, &bytes)
+        .map_err(|err| format!("failed to write {}: {err}", output.display()))?;
     Ok((bytes.len(), elapsed_ms, profile))
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_batch(engine: &pagedom::Engine, config: &CliConfig, init_ms: f64) -> ExitCode {
+    let (base_options, overlays) = match load_shared_options_and_overlays(config) {
+        Ok(loaded) => loaded,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(dir) = &config.out_dir
+        && let Err(err) = fs::create_dir_all(dir)
+    {
+        eprintln!(
+            "error: failed to create output directory {}: {err}",
+            dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let mut htmls = Vec::with_capacity(config.inputs.len());
+    for input in &config.inputs {
+        match fs::read_to_string(input) {
+            Ok(html) => htmls.push(html),
+            Err(err) => {
+                eprintln!("error: failed to read {}: {err}", input.display());
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let batch_start = Instant::now();
+    let mut rendered_pdfs: Vec<Vec<u8>> = vec![Vec::new(); config.inputs.len()];
+
+    if config.pages.is_none() && overlays.is_empty() && !config.show_diagnostics {
+        let mut groups: BTreeMap<Option<PathBuf>, Vec<usize>> = BTreeMap::new();
+        for (idx, input) in config.inputs.iter().enumerate() {
+            groups.entry(resolve_base_dir(input)).or_default().push(idx);
+        }
+
+        for (base_dir, indices) in groups {
+            let mut opts = base_options.clone();
+            opts.base_dir = base_dir;
+            let group_htmls: Vec<&str> = indices.iter().map(|&idx| htmls[idx].as_str()).collect();
+            let results = engine.render_batch(&group_htmls, &opts);
+            for (idx, result) in indices.into_iter().zip(results) {
+                match result {
+                    Ok(pdf) => rendered_pdfs[idx] = pdf,
+                    Err(err) => {
+                        eprintln!(
+                            "error: render failed for {}: {err}",
+                            config.inputs[idx].display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+    } else {
+        let bg_doc = match overlays.background.as_ref() {
+            Some(bg) => match engine.render_document_with(&bg.html, &bg.options) {
+                Ok(doc) => Some(doc),
+                Err(err) => {
+                    eprintln!("error: background overlay render failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+        let wm_doc = match overlays.watermark.as_ref() {
+            Some(wm) => match engine.render_document_with(&wm.html, &wm.options) {
+                Ok(doc) => Some(doc),
+                Err(err) => {
+                    eprintln!("error: watermark overlay render failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
+
+        let mut total_strict_diags = 0usize;
+        let mut has_warning_or_error = false;
+        for (idx, (input, html)) in config.inputs.iter().zip(htmls.iter()).enumerate() {
+            let mut opts = base_options.clone();
+            opts.base_dir = resolve_base_dir(input);
+
+            let (pdf, diagnostics) = if config.pages.is_none()
+                && bg_doc.is_none()
+                && wm_doc.is_none()
+            {
+                match engine.render_html_with_diagnostics(html, &opts) {
+                    Ok(out) => (out.pdf, out.diagnostics),
+                    Err(err) => {
+                        eprintln!("error: render failed for {}: {err}", input.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            } else {
+                let mut doc = match engine.render_document_with(html, &opts) {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        eprintln!("error: render failed for {}: {err}", input.display());
+                        return ExitCode::FAILURE;
+                    }
+                };
+                if let Some(bg) = bg_doc.as_ref() {
+                    doc = match doc.overlay(bg, pagedom::OverlayMode::Background) {
+                        Ok(stamped) => stamped,
+                        Err(err) => {
+                            eprintln!(
+                                "error: background overlay failed for {}: {err}",
+                                input.display()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                }
+                if let Some(wm) = wm_doc.as_ref() {
+                    doc = match doc.overlay(wm, pagedom::OverlayMode::Foreground) {
+                        Ok(stamped) => stamped,
+                        Err(err) => {
+                            eprintln!(
+                                "error: watermark overlay failed for {}: {err}",
+                                input.display()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                }
+                if let Some(ranges) = config.pages.as_deref() {
+                    let page_indices = match resolve_page_indices(ranges, doc.page_count()) {
+                        Ok(indices) => indices,
+                        Err(err) => {
+                            eprintln!("error: {} ({err})", input.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    doc = match doc.slice_pages(&page_indices) {
+                        Ok(sliced) => sliced,
+                        Err(err) => {
+                            eprintln!("error: page slicing failed for {}: {err}", input.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                }
+                let diagnostics = if config.show_diagnostics {
+                    doc.diagnostics().to_vec()
+                } else {
+                    Vec::new()
+                };
+                let pdf = match doc.to_pdf() {
+                    Ok(pdf) => pdf,
+                    Err(err) => {
+                        eprintln!(
+                            "error: PDF serialization failed for {}: {err}",
+                            input.display()
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                };
+                (pdf, diagnostics)
+            };
+
+            if config.show_diagnostics {
+                for diag in &diagnostics {
+                    eprintln!("{}: {diag}", input.display());
+                    if matches!(
+                        diag.severity,
+                        pagedom::DiagnosticSeverity::Warning | pagedom::DiagnosticSeverity::Error
+                    ) {
+                        has_warning_or_error = true;
+                        total_strict_diags += 1;
+                    }
+                }
+            }
+            rendered_pdfs[idx] = pdf;
+        }
+
+        if config.strict_warnings && has_warning_or_error {
+            eprintln!(
+                "error: aborting due to --strict-warnings ({total_strict_diags} warning/error diagnostic(s))"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let batch_ms = batch_start.elapsed().as_secs_f64() * 1000.0;
+    let mut total_bytes = 0usize;
+    for (output, pdf) in config.outputs.iter().zip(rendered_pdfs.iter()) {
+        if let Err(err) = fs::write(output, pdf) {
+            eprintln!("error: failed to write {}: {err}", output.display());
+            return ExitCode::FAILURE;
+        }
+        total_bytes += pdf.len();
+    }
+
+    eprintln!(
+        "pagedom: rendered {} file(s) ({total_bytes} total bytes) in {:.2} ms (engine init: {init_ms:.2} ms, batch: {batch_ms:.2} ms)",
+        config.outputs.len(),
+        init_ms + batch_ms
+    );
+
+    if config.show_profile || config.flamegraph_path.is_some() || config.folded_path.is_some() {
+        eprintln!(
+            "pagedom: warning: --profile/--flamegraph/--folded output is unavailable in multi-file batch mode"
+        );
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn run_watch(engine: &pagedom::Engine, config: &CliConfig) -> ExitCode {
@@ -897,7 +1200,7 @@ fn run_watch(engine: &pagedom::Engine, config: &CliConfig) -> ExitCode {
         Ok((len, render_ms, profile)) => {
             eprintln!(
                 "pagedom: [watch] wrote {} ({len} bytes) in {render_ms:.2} ms (watching {} files, interval {} ms)",
-                config.output.display(),
+                config.primary_output().display(),
                 snapshot.len(),
                 config.interval_ms
             );
@@ -934,7 +1237,7 @@ fn run_watch(engine: &pagedom::Engine, config: &CliConfig) -> ExitCode {
             Ok((len, render_ms, profile)) => {
                 eprintln!(
                     "pagedom: [watch] rebuilt {} ({len} bytes) in {render_ms:.2} ms (changed: {label})",
-                    config.output.display()
+                    config.primary_output().display()
                 );
                 if let Err(err) = write_profile_outputs(config, profile.as_ref()) {
                     eprintln!("pagedom: [watch] error: {err}");
@@ -975,6 +1278,10 @@ fn main() -> ExitCode {
 
     if config.watch {
         return run_watch(&engine, &config);
+    }
+
+    if config.inputs.len() > 1 {
+        return run_batch(&engine, &config, init_ms);
     }
 
     let (html, options, overlays) = match load_render_inputs(&config) {
@@ -1035,8 +1342,19 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Err(err) = fs::write(&config.output, &last_pdf) {
-        eprintln!("error: failed to write {}: {err}", config.output.display());
+    if let Some(dir) = &config.out_dir
+        && let Err(err) = fs::create_dir_all(dir)
+    {
+        eprintln!(
+            "error: failed to create output directory {}: {err}",
+            dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let output_path = config.primary_output();
+    if let Err(err) = fs::write(output_path, &last_pdf) {
+        eprintln!("error: failed to write {}: {err}", output_path.display());
         return ExitCode::FAILURE;
     }
 
@@ -1047,7 +1365,7 @@ fn main() -> ExitCode {
         let median_ms = sorted[sorted.len() / 2];
         eprintln!(
             "pagedom: wrote {} ({} bytes) | init: {:.2} ms | warm median ({} runs): {:.2} ms",
-            config.output.display(),
+            output_path.display(),
             last_pdf.len(),
             init_ms,
             config.runs,
@@ -1056,7 +1374,7 @@ fn main() -> ExitCode {
     } else {
         eprintln!(
             "pagedom: wrote {} ({} bytes) in {:.2} ms (engine init: {:.2} ms, render: {:.2} ms)",
-            config.output.display(),
+            output_path.display(),
             last_pdf.len(),
             total_cold_ms,
             init_ms,
@@ -1117,8 +1435,8 @@ mod tests {
         assert!(cfg.watch);
         assert!(cfg.once);
         assert_eq!(cfg.interval_ms, 150);
-        assert_eq!(cfg.input, PathBuf::from("doc.html"));
-        assert_eq!(cfg.output, PathBuf::from("out.pdf"));
+        assert_eq!(cfg.primary_input(), Path::new("doc.html"));
+        assert_eq!(cfg.primary_output(), Path::new("out.pdf"));
         assert_eq!(
             cfg.css_files,
             vec![PathBuf::from("a.css"), PathBuf::from("b.css")]
@@ -1135,7 +1453,7 @@ mod tests {
         assert!(cfg.watch);
         assert!(!cfg.once);
         assert_eq!(cfg.interval_ms, DEFAULT_WATCH_INTERVAL_MS);
-        assert_eq!(cfg.output, PathBuf::from("report.pdf"));
+        assert_eq!(cfg.primary_output(), Path::new("report.pdf"));
     }
 
     #[test]
@@ -1166,8 +1484,9 @@ mod tests {
         fs::write(&out, b"%PDF-1.7").expect("write out");
 
         let cfg = CliConfig {
-            input: html.clone(),
-            output: out.clone(),
+            inputs: vec![html.clone()],
+            outputs: vec![out.clone()],
+            out_dir: None,
             css_files: vec![],
             watch: true,
             interval_ms: 50,
@@ -1414,5 +1733,56 @@ mod tests {
             resolve_base_dir(Path::new("/srv/docs/invoice.html")),
             Some(PathBuf::from("/srv/docs"))
         );
+    }
+
+    #[test]
+    fn multi_file_batch_mode_parses_and_renders_to_out_dir() {
+        let dir = make_temp_dir("batch");
+        let out_dir = dir.join("pdfs");
+        let doc1 = dir.join("alpha.html");
+        let doc2 = dir.join("beta.html");
+        fs::write(&doc1, "<h1>Alpha</h1><p>First batch doc.</p>").expect("write alpha");
+        fs::write(&doc2, "<h1>Beta</h1><p>Second batch doc.</p>").expect("write beta");
+
+        let parsed = parse_args(&args(&[
+            doc1.to_str().expect("utf8"),
+            doc2.to_str().expect("utf8"),
+            "--out-dir",
+            out_dir.to_str().expect("utf8"),
+        ]))
+        .expect("parse batch args");
+        let ParseOutcome::Run(cfg) = parsed else {
+            panic!("expected Run outcome");
+        };
+        assert_eq!(cfg.inputs, vec![doc1.clone(), doc2.clone()]);
+        assert_eq!(
+            cfg.outputs,
+            vec![out_dir.join("alpha.pdf"), out_dir.join("beta.pdf")]
+        );
+
+        let engine = pagedom::Engine::new();
+        assert_eq!(run_batch(&engine, &cfg, 0.0), ExitCode::SUCCESS);
+
+        let pdf1 = fs::read(out_dir.join("alpha.pdf")).expect("read alpha.pdf");
+        let pdf2 = fs::read(out_dir.join("beta.pdf")).expect("read beta.pdf");
+        assert!(pdf1.starts_with(b"%PDF-1."));
+        assert!(pdf2.starts_with(b"%PDF-1."));
+        assert_ne!(pdf1, pdf2);
+
+        // Reject invalid flag combinations in batch mode.
+        assert!(parse_args(&args(&["a.html", "b.html", "-o", "out.pdf"])).is_err());
+        assert!(parse_args(&args(&["a.html", "b.html", "--watch"])).is_err());
+        assert!(parse_args(&args(&["a.html", "-o", "out.pdf", "--out-dir", "dir"])).is_err());
+        assert!(
+            parse_args(&args(&[
+                "dir1/dup.html",
+                "dir2/dup.html",
+                "--out-dir",
+                "out"
+            ]))
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

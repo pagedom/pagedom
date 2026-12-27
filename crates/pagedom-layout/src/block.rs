@@ -2205,6 +2205,7 @@ pub(crate) struct Paginator<'a> {
     pub(crate) page_footnote_ordinal: i32,
     pub(crate) next_dom_order: usize,
     pub(crate) timings: LayoutTimings,
+    pub(crate) profile: bool,
     pub(crate) col_schedule: Option<crate::multicol::ColumnHeightSchedule>,
     pub(crate) recorded_col_heights: Vec<f32>,
     active_pseudo_node: Option<NodeId>,
@@ -2220,6 +2221,7 @@ impl<'a> Paginator<'a> {
         max_pages: usize,
         font_cx: &'a mut ParleyFontContext,
         worker_sync: WorkerFontSync,
+        profile: bool,
     ) -> Result<Self, LayoutError> {
         if max_pages == 0 {
             return Err(LayoutError::PageBudgetExceeded { limit: 0 });
@@ -2267,6 +2269,7 @@ impl<'a> Paginator<'a> {
             page_footnote_ordinal: resolved_p1.footnote_counter_reset.unwrap_or(0),
             next_dom_order: 0,
             timings: LayoutTimings::default(),
+            profile,
             col_schedule: None,
             recorded_col_heights: Vec::new(),
             active_pseudo_node: None,
@@ -2326,6 +2329,7 @@ impl<'a> Paginator<'a> {
             page_footnote_ordinal: 0,
             next_dom_order: 0,
             timings: LayoutTimings::default(),
+            profile: false,
             col_schedule: Some(schedule),
             recorded_col_heights: Vec::new(),
             active_pseudo_node: None,
@@ -4939,8 +4943,9 @@ pub(crate) fn layout_tree(
     max_nesting_depth: usize,
     assets: AssetContext<'_>,
     enable_tagging: bool,
+    profile: bool,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
-    let total_start = Stopwatch::start();
+    let total_start = Stopwatch::start_if(profile);
     if doc.max_depth() > max_nesting_depth {
         return Err(LayoutError::NestingDepthExceeded {
             limit: max_nesting_depth,
@@ -4970,14 +4975,14 @@ pub(crate) fn layout_tree(
         assets.with_image_cache(Some(&fallback_image_cache))
     };
 
-    let t_block_tree = Stopwatch::start();
+    let t_block_tree = Stopwatch::start_if(profile);
     let root = build_block_tree(doc, style_tree, assets, &tag_map);
     let block_tree_us = t_block_tree.elapsed_us();
 
-    let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync)?;
+    let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync, profile)?;
     paginator.timings.block_tree_us = block_tree_us;
 
-    let t_paginate = Stopwatch::start();
+    let t_paginate = Stopwatch::start_if(profile);
     let (origin_x, _) = paginator.content_origin();
     let content_w = paginator.current_page().style.content_width();
     paginator.layout_block(&root, origin_x, content_w, true)?;
@@ -5018,7 +5023,7 @@ pub(crate) fn layout_tree(
 
     // Phase 2: render all 16 `@page` margin boxes with exact `counter(pages)`,
     // `string-set`, and `running()` state, then extract & resolve PDF link annotations.
-    let t_margin = Stopwatch::start();
+    let t_margin = Stopwatch::start_if(profile);
     render_all_page_margin_boxes(
         &mut paginator.pages,
         style_tree,
@@ -5029,7 +5034,7 @@ pub(crate) fn layout_tree(
     );
     paginator.timings.margin_boxes_us = t_margin.elapsed_us();
 
-    let t_links = Stopwatch::start();
+    let t_links = Stopwatch::start_if(profile);
     extract_page_links_and_resolve(
         &mut paginator.pages,
         &paginator.explicit_links,
@@ -5056,20 +5061,22 @@ pub(crate) fn layout_tree(
     ))
 }
 
-/// Platform-portable microsecond stopwatch (no-op on `wasm32-unknown-unknown` where
-/// `std::time::Instant::now()` is unsupported).
+/// Platform-portable microsecond stopwatch (no-op when `enabled` is `false` or on
+/// `wasm32-unknown-unknown` where `std::time::Instant::now()` is unsupported).
 #[derive(Clone, Copy)]
 pub(crate) struct Stopwatch {
     #[cfg(not(target_arch = "wasm32"))]
-    start: std::time::Instant,
+    start: Option<std::time::Instant>,
 }
 
 impl Stopwatch {
     #[inline]
-    pub(crate) fn start() -> Self {
+    pub(crate) fn start_if(enabled: bool) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        let _ = enabled;
         Self {
             #[cfg(not(target_arch = "wasm32"))]
-            start: std::time::Instant::now(),
+            start: enabled.then(std::time::Instant::now),
         }
     }
 
@@ -5077,7 +5084,9 @@ impl Stopwatch {
     pub(crate) fn elapsed_us(self) -> u64 {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+            self.start.map_or(0, |s| {
+                u64::try_from(s.elapsed().as_micros()).unwrap_or(u64::MAX)
+            })
         }
         #[cfg(target_arch = "wasm32")]
         {

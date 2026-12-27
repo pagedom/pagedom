@@ -25,7 +25,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 - [x] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
 - [x] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
 - [x] **Step P5:** Paint `DrawCommand` slimming (~280B → 64B) & PDF backend caching/zero-copy
-- [ ] **Step P6:** `Document`, Facade, WASM & Python zero-copy and caching wins
+- [x] **Step P6:** `Document`, Facade, WASM & Python zero-copy and caching wins
 
 ---
 
@@ -281,20 +281,42 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 ## Step P6: `Document`, Facade, WASM & Python Zero-Copy & Caching Wins
 **Goal:** Eliminate redundant full-buffer clones across `Engine`, `Document`, WASM linear memory, and Python FFI.
 
-- **Files:** `crates/pagedom/src/lib.rs`, `crates/pagedom/src/document.rs`, `crates/pagedom-wasm/src/lib.rs`, `crates/pagedom-py/src/lib.rs`, `crates/pagedom-cli/src/main.rs`
+- **Files:** `crates/pagedom/src/lib.rs`, `crates/pagedom/src/document.rs`, `crates/pagedom-layout/src/lib.rs`, `crates/pagedom-layout/src/block.rs`, `crates/pagedom-layout/src/table.rs`, `crates/pagedom-wasm/src/lib.rs`, `crates/pagedom-py/src/lib.rs`, `python/pagedom/__init__.py`, `crates/pagedom-cli/src/main.rs`
 - **Tasks:**
-  - [ ] **WASM zero-copy resources & peak-memory reduction (`pagedom-wasm/src/lib.rs:67-74, 228-230`):**
+  - [x] **WASM zero-copy resources & peak-memory reduction (`pagedom-wasm/src/lib.rs:67-74, 228-230`):**
     - Store `resources: Arc<MemoryResourceLoader>` in `CoreWasmEngine`, mutating via `Arc::make_mut` on `register_resource` and passing `Arc::clone` in `effective_options()` (O(1) instead of deep-cloning every registered image/font/CSS on every render).
     - Add consuming `WasmRenderResult::takePdf()` (moving `self.pdf` out via `std::mem::take`) so edge workers under 128 MB RAM don't double peak memory on `.pdf` access.
-  - [ ] **`Document` zero-copy fixes (`crates/pagedom/src/document.rs:451, 541-587`):**
+  - [x] **`Document` zero-copy fixes (`crates/pagedom/src/document.rs:451, 541-587`):**
     - Fix `Document::overlay` double-cloning of `base_dl.commands` (`L568` + `L584`) and pre-rewrite the `ov_len` unique overlay pages once before the page loop.
     - Store indices into `merged_attachments` in `Document::merge`'s dedup map instead of cloning up to 64 MiB `att.data`.
-  - [ ] **Facade fast paths (`crates/pagedom/src/lib.rs:342-442`):**
+  - [x] **Facade fast paths (`crates/pagedom/src/lib.rs:342-442`):**
     - Avoid building and discarding `Document`/`PageInfo`/`fragment_bounds` in `render_html_with_diagnostics` and `PagedomEngine::renderHtml`/`renderHtmlWithCss`; take ownership of `diagnostics` instead of cloning.
     - Route `Engine::render_html_with` through a unified internal pipeline that skips `Instant::now()` / `Stopwatch` syscalls when profiling is disabled.
-  - [ ] **Python & CLI throughput:**
-    - Add `Engine.register_resource(url, data)` in `pagedom-py` backed by `Arc<MemoryResourceLoader>` so repeated Python renders don't copy resource dicts across FFI on every call.
-    - Optionally add multi-file batch mode in `pagedom-cli` leveraging `Engine::render_batch` across Rayon workers.
+  - [x] **Python & CLI throughput:**
+    - Add `Engine.register_resource(url, data)` (and `clear_resources()`) in `pagedom-py` backed by `Arc<MemoryResourceLoader>` so repeated Python renders don't copy resource dicts across FFI on every call.
+    - Add multi-file batch mode (`pagedom <input1.html> <input2.html> ... [--out-dir <dir>]`) in `pagedom-cli` leveraging `Engine::render_batch` across Rayon workers.
 - **Expected Impact:** Eliminates multi-megabyte per-render copies in WASM/Python and cuts `Document::overlay` memory/CPU in half.
 - **Acceptance Criteria:**
   - Repeated-WASM and 50-page overlay benchmarks confirm expected speedup and memory reduction; full test suite & `scripts/check_release.py` pass.
+
+### Step P6 Results (Windows `x86_64`, `--release`)
+
+#### P6 Micro-Benchmarks (`perf_overlay` & `perf_wasm`)
+
+| Workload | Metric | P0 Baseline | Pre-P6 (P5) | Step P6 | Delta (vs P5 / P0) | Peak RSS (P0 → P6) | Hash Match |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | :---: |
+| `perf_overlay` (50-page watermark, 10 runs) | `overlay()` median | 0.717 ms | 0.129 ms | **0.067 ms** | **1.93× faster** (`-48.1%`) / **10.7× faster** (`-90.7%`) | 26.6 → **17.3 MiB** (`-35.0%`) | exact (`8c69f9f07778d0c6`) |
+| `perf_wasm` (50 renders, 5 MiB resources) | 50-render total / per-render median | 365.89 ms / 7.204 ms | 293.81 ms / 5.769 ms | **209.17 ms / 4.147 ms** | **1.40× faster** (`-28.8%`) / **1.75× faster** (`-42.8%`) | 21.5 → **13.7 MiB** (`-36.3%`) | exact (`5a20939b7ecdeeb5`) |
+
+#### Corpus & Stress Peak RSS + End-to-End Summary (`P0 → P6`, `--runs 10 --profile`)
+
+| Document | Warm Med (P0 → P6) | Total Speedup | Peak RSS (P0 → P5 → P6) | RSS Delta (vs P0) | SHA-256 Match |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| `01_utility_css.html` | 263.83 → 96.02 ms | **2.75× faster** (`-63.6%`) | 43.1 → 32.6 → **27.6 MiB** | **-36.0%** (`-15.5 MiB`) | exact (`89d42694d56e`) |
+| `02_large_table.html` | 206.64 → 134.83 ms | **1.53× faster** (`-34.8%`) | 150.5 → 88.0 → **86.8 MiB** | **-42.3%** (`-63.7 MiB`) | exact (`a982fa0cdaa2`) |
+| `02_financial_report.html` | 427.50 → 251.24 ms | **1.70× faster** (`-41.2%`) | 288.0 → 152.9 → **152.1 MiB** | **-47.2%** (`-135.9 MiB`) | exact (`37445fc356b0`) |
+| `03_repeated_images_tiled.html` | 245.79 → 47.88 ms | **5.13× faster** (`-80.5%`) | 30.8 → 21.1 → **19.5 MiB** | **-36.7%** (`-11.3 MiB`) | exact (`0b15d9217fbc`) |
+| `04_svg_fontface_report.html` | 882.42 → 35.55 ms | **24.8× faster** (`-96.0%`) | 27.8 → 36.8 → **35.3 MiB** | *(cached SVG fontdb)* | exact (`7785760df4e7`) |
+| `05_styled_svg_report.html` | 23.70 → 6.18 ms | **3.83× faster** (`-73.9%`) | 15.4 → 26.2 → **26.1 MiB** | *(cached SVG fontdb)* | exact (`e1c5cd420bdc`) |
+
+- All 13 corpus, stress, and template PDFs verified byte-for-byte deterministic under both Standard (exact SHA-256 match vs Steps P0–P5) and `--pdf-ua`; `cargo test --offline`, `cargo clippy --workspace --all-targets`, `cargo fmt --check`, `pagedom-wasm` (`native` + `wasm32-unknown-unknown` `js` & `raw-abi`), `pagedom-py` (clippy + live CPython PyO3 test), and `python scripts/check_release.py` all pass cleanly.

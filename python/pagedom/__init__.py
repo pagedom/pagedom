@@ -77,6 +77,14 @@ class Engine:
         """Register an in-memory `.ttf`/`.otf`/`.ttc`/`.woff`/`.woff2` font binary."""
         self._inner.register_font(data, family_name=family_name)
 
+    def register_resource(self, url: str, data: bytes | str) -> None:
+        """Register an in-memory virtual resource (`url -> bytes | str`) shared zero-copy across renders."""
+        self._inner.register_resource(url, data)
+
+    def clear_resources(self) -> None:
+        """Remove all virtual in-memory resources registered on this engine."""
+        self._inner.clear_resources()
+
     def render(
         self,
         html: str,
