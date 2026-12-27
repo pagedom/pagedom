@@ -80,7 +80,7 @@ pdfs: list[bytes] = engine.render_batch(
 | Multi-tenant resource limits | Not built-in | `max_dom_nodes`, `max_pages`, `max_nesting_depth` | Hard budgets prevent untrusted HTML DoS |
 | Parallel batch rendering | External multiprocessing | `engine.render_batch(htmls, ...)` | Lock-free Rayon parallelism with GIL released |
 | Stage timing & profiling | External profiling | `HTML(...).render_profiled(...)` / `pagedom --profile --flamegraph` | Microsecond breakdown + interactive SVG flamegraphs |
-| Custom `url_fetcher` / in-memory resources | Fetches `http://` & `https://` by default | **Offline-by-default**, with opt-in `resources={...}` and WeasyPrint-compatible `url_fetcher=` callback | SSRF-safe by default; accepts `bytes`, `str`, `dict` (`string`/`file_obj`), or file-like objects |
+| Custom `url_fetcher` / in-memory resources | Fetches `http://` & `https://` by default | **Offline-by-default**, with opt-in `Engine.register_resource(url, data)` / `clear_resources()`, per-call `resources={...}`, and WeasyPrint-compatible `url_fetcher=` callback | SSRF-safe by default; engine-registered resources are `Arc`-shared across renders with zero per-call FFI copies; `url_fetcher` accepts `bytes`, `str`, `dict` (`string`/`file_obj`), or file-like objects |
 | Intermediate `Document` object | `doc = HTML(...).render(); doc.pages` | `doc = HTML(...).render()` → `Document` (`pages`, `bookmarks`, `diagnostics`, `copy(pages=...)`, `overlay(other, background=...)`, `write_pdf()`, `Document.merge(docs)`) | Supports page slicing, reordering, multi-document merging, background/foreground stamping, and preflight diagnostics |
 
 ### Handling Remote Assets
@@ -89,7 +89,7 @@ Unlike WeasyPrint, Pagedom **never makes implicit outbound HTTP/HTTPS requests**
 
 If your WeasyPrint templates reference external images, stylesheets, `@import`, `@font-face` fonts, or `<link rel="attachment">` assets, choose one of four safe opt-in patterns:
 
-1. **In-memory `resources` map (zero GIL overhead):** Pass `resources={"theme.css": css_bytes, "logo.svg": svg_bytes}` to `HTML(...)`, `Engine.render(...)`, or `render(...)` (queried before `base_url` without touching the filesystem or network).
+1. **In-memory resources (zero GIL overhead):** Register shared assets once via `engine.register_resource("logo.svg", svg_bytes)` (zero-copy `Arc`-shared across renders) or pass per-call `resources={"theme.css": css_bytes, "logo.svg": svg_bytes}` to `HTML(...)`, `Engine.render(...)`, or `render(...)` (queried before `base_url` without touching the filesystem or network).
 2. **WeasyPrint-compatible `url_fetcher` callback:** Pass `url_fetcher=my_fetcher` to `HTML(...)` or `Engine.render(...)` with your own host allowlist or object-store lookup; return `bytes`, `str`, `{"string": ...}`, `{"file_obj": ...}`, or `None` to fall back.
 3. **Local asset directory (`base_url`):** Keep templates, images (PNG/JPEG/WebP/SVG), stylesheets, and fonts on disk and pass `base_url="/path/to/assets"`.
 4. **Inline `data:` URIs:** Embed dynamic charts/logos or fonts as `data:image/png;base64,...`, inline `<svg>`, `data:text/css;base64,...`, or `@font-face` `data:` URIs.
@@ -133,44 +133,43 @@ If your WeasyPrint templates reference external images, stylesheets, `@import`, 
 
 ## 4. Reproducible Benchmarks
 
-All measurements below were collected on the same machine using [`benchmarks/weasyprint_compare.py`](../benchmarks/weasyprint_compare.py):
+All measurements below were collected on the same machine using [`benchmarks/weasyprint_compare.py`](../benchmarks/weasyprint_compare.py) via [`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml):
 
-- **Environment:** Linux 6.18.65 (`x86_64`), 4 vCPUs (Intel Xeon @ 2.00 GHz), Python 3.12.16
-- **Versions:** Pagedom `0.1.1` (PyO3 release wheel, reused `Engine()`) vs. WeasyPrint `70.0`
-- **Methodology:** 1 warm-up render followed by 3 measured wall-clock runs (median reported; 1 measured run for the 416 KiB / 114-page ledger `02_financial_report.html`). Python-heap peak memory (`tracemalloc`) is measured in a **separate pass** after timing so allocation tracing never distorts wall-clock latency.
+- **Environment:** Linux 7.0.0 (`x86_64`, GitHub Actions `ubuntu-latest`), 4 vCPUs (AMD EPYC 7763), Python 3.12.16 (`fonts-dejavu-core` + `fonts-wqy-zenhei`)
+- **Versions:** Pagedom `0.9.0` (PyO3 release wheel, reused `Engine()`) vs. WeasyPrint `70.0`
+- **Methodology:** 1 warm-up render followed by 3 measured wall-clock runs (median reported; 1 measured run for `>100 KiB` documents such as the 114-page ledger `02_financial_report.html` and large stress fixtures). Python-heap peak memory (`tracemalloc`) is measured in a **separate pass** after timing so allocation tracing never distorts wall-clock latency.
 
-### Single-Document Warm Latency
+### Single-Document Warm Latency (Corpus & Real-World Templates)
 
-| Document | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap* | WeasyPrint Py Heap* | Pages (C / W) | Pagedom Deterministic |
+| Document | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap* | WeasyPrint Py Heap* | Pages (P / W) | Pagedom Deterministic |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| `corpus/01_invoice.html` | 25.83 | 534.96 | **20.71x** | 29.2 KiB | 10,364.9 KiB | 1 / 1 | yes |
-| `corpus/02_financial_report.html` (2,600 rows) | 2,533.89 | 30,303.50 | **11.96x** | 407.5 KiB | 297,536.3 KiB | 114 / 105 | yes |
-| `corpus/03_resume_flex.html` | 154.80 | 583.35 | **3.77x** | 28.8 KiB | 11,188.9 KiB | 1 / 1 | yes |
-| `corpus/04_contract_paged.html` | 21.28 | 303.02 | **14.24x** | 28.8 KiB | 6,287.9 KiB | 1 / 1 | yes |
-| `corpus/05_styled_svg_report.html` | 28.42 | 391.70 | **13.78x** | 29.6 KiB | 9,286.8 KiB | 1 / 1 | yes |
-| `templates/invoice-factur-x.html` | 90.94 | 801.27 | **8.81x** | 47.2 KiB | 13,766.4 KiB | 1 / 1 | yes |
-| `templates/multipage-report.html` | 140.58 | 1,571.48 | **11.18x** | 69.2 KiB | 18,374.2 KiB | 6 / 6 | yes |
-| `templates/resume.html` | 277.55 | 747.74 | **2.69x** | 38.1 KiB | 10,550.2 KiB | 1 / 1 | yes |
-| `templates/rtl-i18n-document.html`† | 71.27 | 19,457.86 | **273.02x** | 65.0 KiB | 206,438.1 KiB | 1 / 1 | yes |
+| `corpus/01_invoice.html` | 3.38 | 72.65 | **21.49x** | 29.2 KiB | 2,505.4 KiB | 1 / 1 | yes |
+| `corpus/02_financial_report.html` (2,600 rows) | 217.36 | 17,502.08 | **80.52x** | 407.5 KiB | 290,856.2 KiB | 114 / 105 | yes |
+| `corpus/03_resume_flex.html` | 3.95 | 122.68 | **31.06x** | 29.4 KiB | 2,320.1 KiB | 1 / 1 | yes |
+| `corpus/04_contract_paged.html` | 3.42 | 53.27 | **15.58x** | 28.8 KiB | 1,347.9 KiB | 1 / 1 | yes |
+| `corpus/05_styled_svg_report.html` | 2.93 | 51.23 | **17.48x** | 24.0 KiB | 1,999.3 KiB | 1 / 1 | yes |
+| `templates/invoice-factur-x.html` | 7.18 | 203.70 | **28.37x** | 48.0 KiB | 4,142.3 KiB | 1 / 1 | yes |
+| `templates/multipage-report.html` | 20.14 | 513.27 | **25.49x** | 75.7 KiB | 10,226.2 KiB | 6 / 6 | yes |
+| `templates/resume.html` | 7.81 | 232.90 | **29.82x** | 40.0 KiB | 3,260.1 KiB | 1 / 1 | yes |
+| `templates/rtl-i18n-document.html` | 16.67 | 139.33 | **8.36x** | 62.7 KiB | 19,787.4 KiB | 1 / 1 | yes |
 
-\* *`tracemalloc` measures CPython-managed heap allocations. Pagedom performs DOM parsing, layout, shaping, and PDF emission inside Rust with the GIL detached, keeping Python heap pressure near the size of the returned `bytes` buffer and eliminating CPython GC pauses in worker processes.*  
-† *`rtl-i18n-document.html` includes Arabic, Hebrew, and CJK paragraphs; WeasyPrint's Python `fontTools` subsetting of large system CJK `.ttc` font collections dominates its runtime on this fixture.*
+### Targeted Stress Suite (`benchmarks/stress/`)
 
-> **Note (`v0.4.0` performance pass):** Standalone `pagedom-cli --runs 3 --profile` release benchmarks on the same 4-vCPU Xeon host (byte-for-byte identical SHA-256 PDFs) measured further major gains from `fontique` script-fallback pre-warming and single-text-item shaping optimization on top of `v0.3.0`'s `TaffySession` cache:
-> - `corpus/02_financial_report.html` (114 pages / 2,600 rows): `2,533.89 ms` → **`522.23 ms`** (**4.9x faster** vs. `v0.1.1`; `table sizing` down from `1,788 ms` to `45.6 ms`)
-> - `templates/multipage-report.html` (6 pages): `140.58 ms` → **`39.76 ms`** (**3.5x faster**)
-> - `templates/invoice-factur-x.html` (1 page): `90.94 ms` → **`15.87 ms`** (**5.7x faster**)
-> - `templates/resume.html` (1 page): `277.55 ms` → **`13.23 ms`** (**21.0x faster**)
-> - `corpus/01_invoice.html`: `25.83 ms` → **`9.37 ms`** | `corpus/03_resume_flex.html`: `154.80 ms` → **`9.75 ms`**
->
-> The head-to-head table above remains pinned to the `0.1.1` vs. WeasyPrint `70.0` run until the next full comparison pass.
+| Stress Fixture | Pagedom (ms) | WeasyPrint (ms) | Speedup | Pagedom Py Heap* | WeasyPrint Py Heap* | Pages (P / W) | Pagedom Deterministic |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
+| `stress/01_utility_css.html` (1,700+ utility rules, 4,179 nodes, `@property`) | 78.16 | 2,913.78 | **37.28x** | 194.9 KiB | 42,577.3 KiB | 18 / 18 | yes |
+| `stress/02_large_table.html` (600×10 table, repeating headers/links) | 102.60 | 9,128.21 | **88.97x** | 612.3 KiB | 163,988.6 KiB | 23 / 21 | yes |
+| `stress/03_repeated_images_tiled.html` (20 pages, shared logo + tiled bg) | 38.75 | 807.05 | **20.83x** | 168.8 KiB | 8,398.1 KiB | 20 / 20 | yes |
+| `stress/04_svg_fontface_report.html` (20 inline SVGs + `@font-face`) | 100.76 | 560.40 | **5.56x** | 189.7 KiB | 11,742.0 KiB | 6 / 6 | yes |
+
+\* *`tracemalloc` measures CPython-managed heap allocations. Pagedom performs DOM parsing, layout, shaping, and PDF emission inside Rust with the GIL detached, keeping Python heap pressure near the size of the returned `bytes` buffer and eliminating CPython GC pauses in worker processes. For native stage-level timings and full process Peak RSS breakdowns (`v0.8.0` → `v0.9.0`), see [`docs/perf-plan.md`](perf-plan.md).*
 
 ### Batch Invoice Throughput (40 × `templates/invoice-factur-x.html`)
 
 | Pipeline | Total Time | Throughput | Speedup |
 | :--- | ---: | ---: | ---: |
-| **Pagedom `Engine.render_batch()` (Rayon, 4 vCPUs)** | **4,436.66 ms** | **9.0 docs/sec** | **7.11x** |
-| WeasyPrint sequential Python loop | 31,533.49 ms | 1.3 docs/sec | 1.00x |
+| **Pagedom `Engine.render_batch()` (Rayon, 4 vCPUs)** | **107.18 ms** | **373.2 docs/sec** | **78.64x** |
+| WeasyPrint sequential Python loop | 8,428.29 ms | 4.7 docs/sec | 1.00x |
 
 ### Reproduce on Your Own Hardware
 
@@ -178,16 +177,23 @@ All measurements below were collected on the same machine using [`benchmarks/wea
 # 1. Build the local release PyO3 wheel (or `pip install pagedom`)
 uvx maturin build --release --out target/wheels
 
-# 2. Run the head-to-head WeasyPrint vs. Pagedom benchmark suite
+# 2. Run the head-to-head WeasyPrint vs. Pagedom benchmark suite (corpus + templates + batch)
 uv run --no-project --with weasyprint --with target/wheels/pagedom-*.whl \
   python benchmarks/weasyprint_compare.py --runs 3 --large-runs 1 --batch-size 40 \
   --json benchmarks/out/weasyprint_compare.json
 
-# 3. Optional: generate side-by-side 3-up visual diff sheets (Pagedom | WeasyPrint | 4x Diff)
+# 3. Optional: run the targeted stress suite head-to-head
+uv run --no-project --with weasyprint --with target/wheels/pagedom-*.whl \
+  python benchmarks/weasyprint_compare.py --suite stress --runs 3 --large-runs 1 --batch-size 0 \
+  --json benchmarks/out/weasyprint_stress.json
+
+# 4. Optional: generate side-by-side 3-up visual diff sheets (Pagedom | WeasyPrint | 4x Diff)
 cargo build --release -p pagedom-cli
 uv run --with weasyprint --with pypdfium2 --with pillow \
   python benchmarks/bench.py --engine both --suite all --visual-diff --max-pages 3
 ```
+
+You can also trigger the manual Linux benchmark workflow ([`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml)) via `gh workflow run benchmark.yml` to reproduce these exact numbers on `ubuntu-latest`.
 
 ---
 
