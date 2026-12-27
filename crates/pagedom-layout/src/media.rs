@@ -48,7 +48,7 @@ pub(crate) struct ReplacedNode {
     pub link_href: Option<String>,
     pub link_struct_node: Option<StructNodeId>,
     pub tag: FragmentTag,
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
     pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub source: ImageSource,
     pub natural_width: Pt,
@@ -77,7 +77,7 @@ pub(crate) fn build_img_node(
     let attr_width = el.attr("width").and_then(parse_html_dimension_pt);
     let attr_height = el.attr("height").and_then(parse_html_dimension_pt);
 
-    let style = style_tree.get(img_id).clone();
+    let style = style_tree.get_arc(img_id);
     let background_layers = resolve_background_layers(&style, assets);
 
     Some(ReplacedNode {
@@ -108,7 +108,7 @@ pub(crate) fn build_svg_node(
     tag_map: &DomTagMap,
 ) -> Option<ReplacedNode> {
     let el = doc.element(svg_id)?;
-    let style = style_tree.get(svg_id).clone();
+    let style = style_tree.get_arc(svg_id);
     let xml = serialize_styled_svg(doc, style_tree, svg_id, assets);
 
     let attr_width = el.attr("width").and_then(parse_svg_length_pt);
@@ -318,7 +318,7 @@ fn write_styled_svg_node(
                 );
             }
             if direct & pagedom_css::SVG_PROP_FILL != 0
-                && let Some(paint) = &node_style.svg_fill
+                && let Some(paint) = node_style.svg_fill()
             {
                 let (val, alpha) = format_svg_paint(paint);
                 let _ = write!(css_style_prefix, "fill:{val};");
@@ -329,7 +329,7 @@ fn write_styled_svg_node(
                 }
             }
             if direct & pagedom_css::SVG_PROP_STROKE != 0
-                && let Some(paint) = &node_style.svg_stroke
+                && let Some(paint) = node_style.svg_stroke()
             {
                 let (val, alpha) = format_svg_paint(paint);
                 let _ = write!(css_style_prefix, "stroke:{val};");
@@ -340,18 +340,18 @@ fn write_styled_svg_node(
                 }
             }
             if direct & pagedom_css::SVG_PROP_STROKE_WIDTH != 0
-                && let Some(sw) = node_style.svg_stroke_width
+                && let Some(sw) = node_style.svg_stroke_width()
             {
                 let px = sw.raw() * (96.0 / 72.0);
                 let _ = write!(css_style_prefix, "stroke-width:{px:.4}px;");
             }
             if direct & pagedom_css::SVG_PROP_FILL_OPACITY != 0
-                && let Some(op) = node_style.svg_fill_opacity
+                && let Some(op) = node_style.svg_fill_opacity()
             {
                 let _ = write!(css_style_prefix, "fill-opacity:{op:.4};");
             }
             if direct & pagedom_css::SVG_PROP_STROKE_OPACITY != 0
-                && let Some(op) = node_style.svg_stroke_opacity
+                && let Some(op) = node_style.svg_stroke_opacity()
             {
                 let _ = write!(css_style_prefix, "stroke-opacity:{op:.4};");
             }
@@ -430,11 +430,12 @@ pub(crate) fn resolve_background_layers(
     style: &ComputedStyle,
     assets: AssetContext<'_>,
 ) -> Vec<ResolvedBackgroundLayer> {
-    if style.background_images.is_empty() {
+    let images = style.background_images();
+    if images.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(style.background_images.len());
-    for img in &style.background_images {
+    let mut out = Vec::with_capacity(images.len());
+    for img in images {
         match img {
             BackgroundImage::None => {}
             BackgroundImage::Url(url) => {
@@ -445,9 +446,9 @@ pub(crate) fn resolve_background_layers(
                         source,
                         natural_width,
                         natural_height,
-                        size: style.background_size,
-                        position: style.background_position,
-                        repeat: style.background_repeat,
+                        size: style.background_size(),
+                        position: style.background_position(),
+                        repeat: style.background_repeat(),
                     });
                 }
             }
@@ -896,7 +897,7 @@ pub(crate) fn resolve_replaced_content_size(
     let spec_w = css_w.or_else(|| node.attr_width.map(Pt::raw));
     let spec_h = css_h.or_else(|| node.attr_height.map(Pt::raw));
 
-    let ratio = style.aspect_ratio.unwrap_or_else(|| {
+    let ratio = style.aspect_ratio().unwrap_or_else(|| {
         if node.natural_height.raw() > 0.0 {
             node.natural_width.raw() / node.natural_height.raw()
         } else {
@@ -927,7 +928,7 @@ pub(crate) fn resolve_replaced_content_size(
 
     // Apply `max-width` / `min-width` proportionally when height is auto.
     if let Some(max_w) = style
-        .max_width
+        .max_width()
         .resolve(container_width)
         .map(|v| adjust_w(v.raw()))
         && w > max_w
@@ -939,7 +940,7 @@ pub(crate) fn resolve_replaced_content_size(
         }
     }
     if let Some(min_w) = style
-        .min_width
+        .min_width()
         .resolve(container_width)
         .map(|v| adjust_w(v.raw()))
         && w < min_w
@@ -951,7 +952,7 @@ pub(crate) fn resolve_replaced_content_size(
         }
     }
 
-    if let Some(max_h) = match &style.max_height {
+    if let Some(max_h) = match style.max_height() {
         SizeValue::Length(pt) => Some(*pt),
         SizeValue::Calc(expr) if expr.is_percent_free() => Some(expr.evaluate(Pt::ZERO)),
         SizeValue::Calc(expr) => container_height.map(|ch| expr.evaluate(ch)),
@@ -966,7 +967,7 @@ pub(crate) fn resolve_replaced_content_size(
             }
         }
     }
-    if let Some(min_h) = match &style.min_height {
+    if let Some(min_h) = match style.min_height() {
         SizeValue::Length(pt) => Some(*pt),
         SizeValue::Calc(expr) if expr.is_percent_free() => Some(expr.evaluate(Pt::ZERO)),
         SizeValue::Calc(expr) => container_height.map(|ch| expr.evaluate(ch)),

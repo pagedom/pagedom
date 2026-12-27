@@ -262,7 +262,7 @@ fn grid_template_areas_and_full_logical_properties_ltr_and_rtl() {
     assert_eq!(ltr.borders.bottom.width, Pt(2.0));
     assert_eq!(ltr.border_radius.top_left, Pt(6.0));
     assert_eq!(ltr.border_radius.bottom_right, Pt(10.0));
-    assert_eq!(ltr.left, pagedom_css::InsetValue::Length(Pt(5.0)));
+    assert_eq!(ltr.left(), &pagedom_css::InsetValue::Length(Pt(5.0)));
 
     // Logical properties flipped in RTL:
     let rtl = tree.get(by_id("rtl"));
@@ -273,7 +273,7 @@ fn grid_template_areas_and_full_logical_properties_ltr_and_rtl() {
     assert_eq!(rtl.borders.right.width, Pt(3.0));
     assert_eq!(rtl.border_radius.top_right, Pt(6.0));
     assert_eq!(rtl.border_radius.bottom_left, Pt(10.0));
-    assert_eq!(rtl.right, pagedom_css::InsetValue::Length(Pt(5.0)));
+    assert_eq!(rtl.right(), &pagedom_css::InsetValue::Length(Pt(5.0)));
 
     // Verify grid-template-areas physical placement (even though DOM order is reversed!):
     let layout = layout_html(html);
@@ -477,7 +477,7 @@ fn empty_cells_hide_line_clamp_and_background_origin() {
         })
         .unwrap();
     assert_eq!(
-        style_tree.get(origin_node).background_origin,
+        style_tree.get(origin_node).background_origin(),
         BackgroundOrigin::ContentBox
     );
 

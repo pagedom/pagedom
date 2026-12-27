@@ -21,7 +21,7 @@ Each step is scoped as **1 self-contained chat / PR** and must be verified again
 
 - [x] **Step P0:** Capture baseline numbers & add targeted performance stress fixtures
 - [x] **Step P1:** CSS cascade indexing (`by_id`/`by_class`), `@property` fast path & `OwnedOrRef` boxing
-- [ ] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → ~250B) & `Arc<ComputedStyle>` sharing into layout
+- [x] **Step P2:** `ComputedStyle` slimming (~1.5–2 KB → 328B) & `Arc<ComputedStyle>` sharing into layout
 - [ ] **Step P3:** Layout `O(N^2)` elimination & move-instead-of-clone hot paths
 - [ ] **Step P4:** Redundant layout, shaping, font-discovery & media-decode pass elimination
 - [ ] **Step P5:** Paint `DrawCommand` slimming (~280B → ≤88B) & PDF backend caching/zero-copy
@@ -129,7 +129,7 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
 
 - **Files:** `crates/pagedom-css/src/lib.rs`, `cascade.rs`, and `crates/pagedom-layout/src/` (`block.rs`, `inline.rs`, `table.rs`, `taffy_layout.rs`, `forms.rs`, `paged.rs`, `floats.rs`, `positioned.rs`)
 - **Tasks:**
-  - [ ] **Factor rare / domain-specific fields out of `ComputedStyle` (`pagedom-css/src/lib.rs:1246-1399`) behind `Option<Box<_>>` or `Arc<_>`:**
+  - [x] **Factor rare / domain-specific fields out of `ComputedStyle` (`pagedom-css/src/lib.rs:1246-1399`) behind `Option<Box<_>>` or `Arc<_>`:**
     - `GridStyle` (template columns/rows/areas, placement, auto-flow)
     - `MulticolStyle` (column count/width/gap/rule/fill/span)
     - `CmykStyle` (7× `Option<CmykColor>` = 168B alone)
@@ -137,16 +137,29 @@ All 13 HTML documents (5 corpus + 4 stress + 4 templates) verified byte-for-byte
     - `PagedStyle` (`page`, `string_set`, `bookmark_*`, `counter_reset/increment/set`, `content`, `running`, `footnote`)
     - `SvgStyle` (`fill`, `stroke`, `stroke_width`, etc.)
     - Pack boolean flags (`margin_*_auto` × 4, `dir_auto`) into a compact bitflags byte.
-  - [ ] **Eliminate double-construction in `resolve_styles_inner` (`cascade.rs:565, 613, 1547-1595`):**
+  - [x] **Eliminate double-construction in `resolve_styles_inner` (`cascade.rs:565, 613, 1547-1595`):**
     - Replace `vec![ComputedStyle::default(); doc.len()]` with `Vec::with_capacity(doc.len())` / `Option` slots, and share immutable inherited sub-structs (e.g., `font_family`, `font_feature_settings`, `font_variation_settings`, `lang`) via `Arc` so `inherit_from` does cheap `Arc::clone`s instead of heap-cloning 8 `Vec`/`String`s per node.
     - Store `Arc<ComputedStyle>` in `StyleTree` (allowing `NodeData::Text` nodes to share their parent's `Arc` directly with zero allocation!).
-  - [ ] **Share `Arc<ComputedStyle>` in `pagedom-layout`:**
+  - [x] **Share `Arc<ComputedStyle>` in `pagedom-layout`:**
     - Store `Arc<ComputedStyle>` on `BlockNode`, `BlockChild::Inline`, `InlineItem::Text`, `TableCell`, `TableRow`, `TableSection`, and `FlexGridNode`.
     - Use `Arc::make_mut` only for the rare mutated elements (`<hr>`, `<fieldset>`, form widgets, HTML `width` attr overrides).
 - **Expected Impact:** 5–8× lower style memory footprint; eliminates hundreds of thousands of heap clones during tree building on large tables/documents.
 - **Acceptance Criteria:**
   - Unit test asserting `size_of::<ComputedStyle>() <= 384` (target ~256B).
   - Large-table & financial-report benchmarks show lower peak RSS and faster tree-build/cascade stages; byte-for-byte PDF output unchanged.
+
+### Step P2 Results (Windows `x86_64`, `--release`, `--runs 10 --profile`)
+
+| Document | CSS Cascade (P1 → P2) | Cascade Delta | Layout (P0 → P2) | Warm Med (P1 → P2) | Peak RSS (P1 → P2) | RSS Delta | SHA-256 Match |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `02_financial_report.html` | 44.18 → 21.74 ms | **2.03× faster** (`-50.8%`) | 165.45 → 98.08 ms (`-40.7%`) | 325.78 → 324.96 ms | 283.9 → 152.8 MiB | **-131.1 MiB** (`-46.2%`) | exact (`37445fc356b0`) |
+| `02_large_table.html` | 20.46 → 9.40 ms | **2.18× faster** (`-54.1%`) | 67.46 → 42.49 ms (`-37.0%`) | 154.96 → 126.39 ms | 149.3 → 88.7 MiB | **-60.6 MiB** (`-40.6%`) | exact (`a982fa0cdaa2`) |
+| `01_utility_css.html` | 5.38 → 3.32 ms | **1.62× faster** (`-38.3%`) | 115.31 → 61.38 ms (`-46.8%`) | 100.06 → 112.17 ms | 41.0 → 32.1 MiB | **-8.9 MiB** (`-21.7%`) | exact (`89d42694d56e`) |
+| `03_repeated_images_tiled.html` | 0.88 → 1.03 ms | +0.15 ms | 85.93 → 68.12 ms (`-20.7%`) | 167.88 → 207.00 ms | 30.2 → 28.4 MiB | **-1.8 MiB** (`-6.0%`) | exact (`0b15d9217fbc`) |
+| `04_svg_fontface_report.html` | 1.32 → 0.68 ms | **1.94× faster** (`-48.5%`) | 4.52 → 3.91 ms (`-13.5%`) | 583.70 → 877.82 ms | 26.9 → 25.1 MiB | **-1.8 MiB** (`-6.7%`) | exact (`7785760df4e7`) |
+
+- `size_of::<ComputedStyle>() == 328` bytes (`<= 384` budget, ~5.5× smaller than pre-P2 ~1.8 KB) while keeping hot box-model fields (`margin`, `padding`, `borders`, `border_radius`, `text_decoration`) inline; `NodeData::Text` and non-element nodes share their parent's `Arc<ComputedStyle>` with zero allocation.
+- All 13 corpus, stress, and template PDFs verified byte-for-byte deterministic under both Standard (exact SHA-256 match vs Step P0/P1) and `--pdf-ua`.
 
 ---
 

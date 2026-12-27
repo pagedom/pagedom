@@ -281,9 +281,9 @@ fn pillar4_filter_color_matrix_and_artifact_drop_shadow() {
 
     let (doc, tree) = resolve_html(html);
     let style = tree.get(find_id(&doc, "f"));
-    assert_eq!(style.filters.len(), 3);
-    assert!(compose_filter_color_matrix(&style.filters).is_some());
-    assert!((compose_filter_opacity(&style.filters) - 0.5).abs() < 1e-4);
+    assert_eq!(style.filters().len(), 3);
+    assert!(compose_filter_color_matrix(style.filters()).is_some());
+    assert!((compose_filter_opacity(style.filters()) - 0.5).abs() < 1e-4);
 
     let layout = layout_html(html);
     let dl = paint_document(&layout);
@@ -368,14 +368,14 @@ fn pillar5_place_shorthands_text_wrap_balance_and_supports() {
         Color::rgb(0x16, 0xa3, 0x4a)
     );
     let grid = tree.get(find_id(&doc, "grid"));
-    assert_eq!(grid.align_items, AlignItems::Center);
-    assert_eq!(grid.justify_items, JustifyItems::Start);
-    assert_eq!(grid.align_content, AlignContent::SpaceBetween);
-    assert_eq!(grid.justify_content, JustifyContent::Center);
+    assert_eq!(grid.align_items(), AlignItems::Center);
+    assert_eq!(grid.justify_items(), JustifyItems::Start);
+    assert_eq!(grid.align_content(), AlignContent::SpaceBetween);
+    assert_eq!(grid.justify_content(), JustifyContent::Center);
 
     let item = tree.get(find_id(&doc, "item"));
-    assert_eq!(item.align_self, AlignSelf::FlexEnd);
-    assert_eq!(item.justify_self, JustifySelf::Center);
+    assert_eq!(item.align_self(), AlignSelf::FlexEnd);
+    assert_eq!(item.justify_self(), JustifySelf::Center);
 
     assert_eq!(
         tree.get(find_id(&doc, "nw")).text_wrap_mode,
@@ -723,11 +723,11 @@ fn review_fix_7_place_baseline_color_scheme_only_and_deferred_colors() {
     "#;
     let (doc, tree) = resolve_html(html);
     assert_eq!(
-        tree.get(find_id(&doc, "p1")).align_items,
+        tree.get(find_id(&doc, "p1")).align_items(),
         AlignItems::Baseline
     );
     assert_eq!(
-        tree.get(find_id(&doc, "p2")).align_self,
+        tree.get(find_id(&doc, "p2")).align_self(),
         AlignSelf::Baseline
     );
     assert_eq!(

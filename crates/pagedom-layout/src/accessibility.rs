@@ -395,7 +395,7 @@ fn walk_node(
             map.link_nodes[node_id.index()] = ctx.active_link;
         }
         NodeData::Element(el) => {
-            if style.display == Display::None || matches!(style.position, Position::Running(_)) {
+            if style.display == Display::None || matches!(style.position(), Position::Running(_)) {
                 return;
             }
 
@@ -647,10 +647,10 @@ fn classify_element_role(
         "caption" | "figcaption" => Some(StructRole::Caption),
         "figure" => Some(StructRole::Div),
         "ul" => Some(StructRole::List {
-            numbering: parse_ul_numbering(el, &style_tree.get(node_id).list_style_type),
+            numbering: parse_ul_numbering(el, style_tree.get(node_id).list_style_type()),
         }),
         "ol" => Some(StructRole::List {
-            numbering: parse_ol_numbering(el, &style_tree.get(node_id).list_style_type),
+            numbering: parse_ol_numbering(el, style_tree.get(node_id).list_style_type()),
         }),
         "dl" => Some(StructRole::List {
             numbering: ListNumbering::None,
@@ -1030,7 +1030,7 @@ pub(crate) fn collect_accessibility_diagnostics(
             continue;
         };
         let style = style_tree.get(node_id);
-        if style.display == Display::None || matches!(style.position, Position::Running(_)) {
+        if style.display == Display::None || matches!(style.position(), Position::Running(_)) {
             continue;
         }
         if is_decorative_or_hidden(el) {

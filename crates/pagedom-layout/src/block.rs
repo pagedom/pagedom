@@ -3,6 +3,7 @@
 
 use crate::resources::AssetContext;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pagedom_css::{
     BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxDecorationBreak, BoxShadow,
@@ -60,7 +61,7 @@ pub(crate) enum ListMarker {
     Text {
         text: String,
         fallback_text: Option<&'static str>,
-        style: Box<ComputedStyle>,
+        style: Arc<ComputedStyle>,
         struct_node: Option<StructNodeId>,
     },
     Image {
@@ -271,7 +272,7 @@ fn find_target_text(doc: &Document, anchor: &str) -> String {
 pub(crate) fn evaluate_pseudo_inline_items(
     doc: &Document,
     elem_id: NodeId,
-    pseudo_style: &ComputedStyle,
+    pseudo_style: &Arc<ComputedStyle>,
     decorations: ActiveDecorations,
     inline_opacity: f32,
     active_href: Option<&str>,
@@ -279,7 +280,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
     link_struct_node: Option<StructNodeId>,
     counters: &CounterEnv,
 ) -> Option<Vec<InlineItem>> {
-    let ContentValue::Items(items) = &pseudo_style.content else {
+    let ContentValue::Items(items) = pseudo_style.content() else {
         return None;
     };
     let mut out_items: Vec<InlineItem> = Vec::new();
@@ -291,7 +292,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
         if !buf.is_empty() {
             out.push(InlineItem::Text {
                 text: std::mem::take(buf),
-                style: pseudo_style.clone(),
+                style: Arc::clone(pseudo_style),
                 preserve_whitespace: preserve_ws,
                 decorations,
                 inline_opacity,
@@ -363,7 +364,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
                     counter: counter.clone(),
                     counter_style: *style,
                     custom_style: custom_style.clone(),
-                    style: pseudo_style.clone(),
+                    style: Arc::clone(pseudo_style),
                     decorations,
                     inline_opacity,
                     link_href: href_owned.clone(),
@@ -375,7 +376,7 @@ pub(crate) fn evaluate_pseudo_inline_items(
                 flush_buf(&mut text_buf, &mut out_items);
                 out_items.push(InlineItem::Leader {
                     pattern: pattern.clone(),
-                    style: pseudo_style.clone(),
+                    style: Arc::clone(pseudo_style),
                     decorations,
                     inline_opacity,
                     link_href: href_owned.clone(),
@@ -394,16 +395,16 @@ pub(crate) fn evaluate_pseudo_inline_items(
 pub(crate) fn build_pseudo_block(
     doc: &Document,
     elem_id: NodeId,
-    pseudo_style: &ComputedStyle,
+    pseudo_style: &Arc<ComputedStyle>,
     elem_tag: FragmentTag,
     assets: AssetContext<'_>,
     counters: &mut CounterEnv,
 ) -> Option<BlockNode> {
-    if !pseudo_style.counter_reset.is_empty() {
-        counters.push_scope(&pseudo_style.counter_reset);
+    if !pseudo_style.counter_reset().is_empty() {
+        counters.push_scope(pseudo_style.counter_reset());
     }
-    if !pseudo_style.counter_increment.is_empty() {
-        counters.apply_increments(&pseudo_style.counter_increment);
+    if !pseudo_style.counter_increment().is_empty() {
+        counters.apply_increments(pseudo_style.counter_increment());
     }
     let dec = ActiveDecorations::default().merge_with(
         pseudo_style.text_decoration,
@@ -425,7 +426,7 @@ pub(crate) fn build_pseudo_block(
         None,
         counters,
     );
-    if !pseudo_style.counter_reset.is_empty() {
+    if !pseudo_style.counter_reset().is_empty() {
         counters.pop_scope();
     }
     let inline_items = inline_items?;
@@ -434,7 +435,7 @@ pub(crate) fn build_pseudo_block(
     if !inline_items.is_empty() {
         children.push(BlockChild::Inline {
             items: inline_items,
-            style: pseudo_style.clone(),
+            style: Arc::clone(pseudo_style),
             tag: elem_tag,
             anchors: Vec::new(),
             string_sets: Vec::new(),
@@ -444,7 +445,7 @@ pub(crate) fn build_pseudo_block(
         id: None,
         node_id: None,
         tag: elem_tag,
-        style: pseudo_style.clone(),
+        style: Arc::clone(pseudo_style),
         background_layers,
         list_marker: None,
         is_hr: false,
@@ -526,7 +527,7 @@ pub(crate) struct BlockNode {
     pub id: Option<String>,
     pub node_id: Option<NodeId>,
     pub tag: FragmentTag,
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
     pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub list_marker: Option<ListMarker>,
     pub is_hr: bool,
@@ -549,7 +550,7 @@ pub(crate) enum BlockChild {
     },
     Inline {
         items: Vec<InlineItem>,
-        style: ComputedStyle,
+        style: Arc<ComputedStyle>,
         tag: FragmentTag,
         anchors: Vec<String>,
         string_sets: Vec<(String, String)>,
@@ -562,7 +563,7 @@ fn evaluate_string_sets(
     style: &ComputedStyle,
 ) -> Vec<(String, String)> {
     style
-        .string_set
+        .string_set()
         .iter()
         .map(|entry| {
             let val = evaluate_node_content_items(doc, node_id, &entry.items);
@@ -576,11 +577,11 @@ fn build_pending_bookmark(
     node_id: NodeId,
     style: &ComputedStyle,
 ) -> Option<PendingBookmark> {
-    let BookmarkLevel::Level(level) = style.bookmark_level else {
+    let BookmarkLevel::Level(level) = style.bookmark_level() else {
         return None;
     };
-    let title = match &style.bookmark_label {
-        Some(items) if items.is_empty() => return None,
+    let title = match style.bookmark_label() {
+        Some([]) => return None,
         Some(items) => evaluate_node_content_items(doc, node_id, items),
         None => collapse_ws(&doc.text_content(node_id)),
     };
@@ -591,7 +592,7 @@ fn build_pending_bookmark(
     Some(PendingBookmark {
         title: trimmed.to_owned(),
         level,
-        open: style.bookmark_state == BookmarkState::Open,
+        open: style.bookmark_state() == BookmarkState::Open,
     })
 }
 
@@ -603,25 +604,25 @@ pub(crate) fn build_block_tree(
     tag_map: &DomTagMap,
 ) -> BlockNode {
     let start = doc.body().unwrap_or_else(|| doc.root());
-    let root_style = style_tree.get(start).clone();
+    let root_style = style_tree.get_arc(start);
     let root_tag = tag_map.tag_for(start);
     let root_bg_layers = resolve_background_layers(&root_style, assets);
     let root_dec =
         ActiveDecorations::default().merge_with(root_style.text_decoration, root_style.color, 1.0);
     let mut counters = CounterEnv::with_registry(style_tree.counter_styles().clone());
-    if !root_style.counter_reset.is_empty() {
-        counters.push_scope(&root_style.counter_reset);
+    if !root_style.counter_reset().is_empty() {
+        counters.push_scope(root_style.counter_reset());
     }
     let mut children = Vec::new();
     let mut pending_inlines = Vec::new();
     let mut pending_anchors = Vec::new();
     let mut pending_string_sets = Vec::new();
 
-    if let Some(before) = style_tree.before_style(start) {
+    if let Some(before) = style_tree.before_style_arc(start) {
         emit_pseudo_into_block(
             doc,
             start,
-            before,
+            &before,
             &root_style,
             root_tag,
             tag_map.link_node_for(start),
@@ -657,11 +658,11 @@ pub(crate) fn build_block_tree(
         );
     }
 
-    if let Some(after) = style_tree.after_style(start) {
+    if let Some(after) = style_tree.after_style_arc(start) {
         emit_pseudo_into_block(
             doc,
             start,
-            after,
+            &after,
             &root_style,
             root_tag,
             tag_map.link_node_for(start),
@@ -706,8 +707,8 @@ pub(crate) fn build_block_tree(
 fn emit_pseudo_into_block(
     doc: &Document,
     elem_id: NodeId,
-    pseudo_style: &ComputedStyle,
-    container_style: &ComputedStyle,
+    pseudo_style: &Arc<ComputedStyle>,
+    container_style: &Arc<ComputedStyle>,
     elem_tag: FragmentTag,
     link_struct_node: Option<StructNodeId>,
     parent_dec: ActiveDecorations,
@@ -720,11 +721,11 @@ fn emit_pseudo_into_block(
     out_children: &mut Vec<BlockChild>,
 ) {
     if pseudo_style.display == Display::Inline {
-        if !pseudo_style.counter_reset.is_empty() {
-            counters.push_scope(&pseudo_style.counter_reset);
+        if !pseudo_style.counter_reset().is_empty() {
+            counters.push_scope(pseudo_style.counter_reset());
         }
-        if !pseudo_style.counter_increment.is_empty() {
-            counters.apply_increments(&pseudo_style.counter_increment);
+        if !pseudo_style.counter_increment().is_empty() {
+            counters.apply_increments(pseudo_style.counter_increment());
         }
         let dec = parent_dec.merge_with(
             pseudo_style.text_decoration,
@@ -746,7 +747,7 @@ fn emit_pseudo_into_block(
             link_struct_node,
             counters,
         );
-        if !pseudo_style.counter_reset.is_empty() {
+        if !pseudo_style.counter_reset().is_empty() {
             counters.pop_scope();
         }
         if let Some(items) = items {
@@ -793,7 +794,7 @@ fn push_running_element(
         tag_map,
         counters,
     );
-    block.style.position = Position::Static;
+    Arc::make_mut(&mut block.style).positioning_mut().position = Position::Static;
     out_children.push(BlockChild::RunningElement {
         name: name.to_owned(),
         block,
@@ -825,17 +826,18 @@ fn push_footnote_call(
         tag_map,
         counters,
     );
-    body.style.float_mode = FloatMode::None;
-    body.style.display = Display::Block;
-    body.style.position = Position::Static;
+    let body_style = Arc::make_mut(&mut body.style);
+    body_style.float_mode = FloatMode::None;
+    body_style.display = Display::Block;
+    if body_style.positioning.is_some() {
+        body_style.positioning_mut().position = Position::Static;
+    }
     let ordinal = counters.next_footnote_ordinal();
     let call_style = style_tree
-        .footnote_call_style(node_id)
-        .cloned()
+        .footnote_call_style_arc(node_id)
         .unwrap_or_else(|| default_footnote_call_style(container_style));
     let marker_style = style_tree
-        .footnote_marker_style(node_id)
-        .cloned()
+        .footnote_marker_style_arc(node_id)
         .unwrap_or_else(|| default_footnote_marker_style(&body.style));
     let struct_node = match tag_map.tag_for(node_id) {
         FragmentTag::Struct(sid) => Some(sid),
@@ -870,7 +872,7 @@ fn push_hr_block(el: &pagedom_dom::ElementData, style: &ComputedStyle, out: &mut
         id: el.id().map(ToString::to_string),
         node_id: None,
         tag: FragmentTag::Artifact(ArtifactKind::Layout),
-        style: hr_style,
+        style: Arc::new(hr_style),
         background_layers: Vec::new(),
         list_marker: None,
         is_hr: true,
@@ -1005,7 +1007,7 @@ fn push_block_child(
 fn push_text_inline(
     raw: &str,
     node_id: NodeId,
-    style: &ComputedStyle,
+    style: Arc<ComputedStyle>,
     preserve_ws: bool,
     active_dec: ActiveDecorations,
     inline_opacity: f32,
@@ -1017,10 +1019,11 @@ fn push_text_inline(
         FragmentTag::Struct(sid) => Some(sid),
         _ => None,
     };
+    let preserve_whitespace = preserve_ws || style.white_space.preserves_spaces();
     pending_inlines.push(InlineItem::Text {
         text: raw.to_owned(),
-        style: style.clone(),
-        preserve_whitespace: preserve_ws || style.white_space.preserves_spaces(),
+        style,
+        preserve_whitespace,
         decorations: active_dec,
         inline_opacity,
         link_href: active_href.map(ToString::to_string),
@@ -1030,10 +1033,8 @@ fn push_text_inline(
 }
 
 #[inline(never)]
-fn push_line_break_inline(style: &ComputedStyle, pending_inlines: &mut Vec<InlineItem>) {
-    pending_inlines.push(InlineItem::LineBreak {
-        style: style.clone(),
-    });
+fn push_line_break_inline(style: Arc<ComputedStyle>, pending_inlines: &mut Vec<InlineItem>) {
+    pending_inlines.push(InlineItem::LineBreak { style });
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1041,7 +1042,7 @@ fn collect_node(
     doc: &Document,
     style_tree: &StyleTree,
     node_id: NodeId,
-    container_style: &ComputedStyle,
+    container_style: &Arc<ComputedStyle>,
     container_tag: FragmentTag,
     preserve_ws: bool,
     active_dec: ActiveDecorations,
@@ -1061,7 +1062,7 @@ fn collect_node(
             if style.display == Display::None {
                 return;
             }
-            if let Position::Running(name) = &style.position {
+            if let Position::Running(name) = style.position() {
                 flush_inlines(
                     pending_inlines,
                     pending_anchors,
@@ -1109,7 +1110,7 @@ fn collect_node(
             };
 
             if el.tag.eq_ignore_ascii_case("br") {
-                push_line_break_inline(style, pending_inlines);
+                push_line_break_inline(style_tree.get_arc(node_id), pending_inlines);
                 return;
             }
             if el.tag.eq_ignore_ascii_case("hr") {
@@ -1171,25 +1172,25 @@ fn collect_node(
 
             let child_preserve = preserve_ws || style.white_space.preserves_spaces();
             let blockified_by_pos_or_float =
-                matches!(style.position, Position::Absolute | Position::Fixed)
+                matches!(style.position(), Position::Absolute | Position::Fixed)
                     || matches!(style.float_mode, FloatMode::Left | FloatMode::Right);
 
             if style.display == Display::Contents {
                 if let Some(id) = el.id() {
                     pending_anchors.push(id.to_owned());
                 }
-                if !style.string_set.is_empty() {
+                if !style.string_set().is_empty() {
                     pending_string_sets.extend(evaluate_string_sets(doc, node_id, style));
                 }
                 let next_opacity = (inline_opacity * style.opacity).clamp(0.0, 1.0);
                 let next_dec =
                     active_dec.merge_with(style.text_decoration, style.color, next_opacity);
-                let pushed_counter = !style.counter_reset.is_empty();
+                let pushed_counter = !style.counter_reset().is_empty();
                 if pushed_counter {
-                    counters.push_scope(&style.counter_reset);
+                    counters.push_scope(style.counter_reset());
                 }
-                if !style.counter_increment.is_empty() {
-                    counters.apply_increments(&style.counter_increment);
+                if !style.counter_increment().is_empty() {
+                    counters.apply_increments(style.counter_increment());
                 }
                 collect_inline_subtree(
                     doc,
@@ -1218,18 +1219,18 @@ fn collect_node(
                 if let Some(id) = el.id() {
                     pending_anchors.push(id.to_owned());
                 }
-                if !style.string_set.is_empty() {
+                if !style.string_set().is_empty() {
                     pending_string_sets.extend(evaluate_string_sets(doc, node_id, style));
                 }
                 let next_opacity = (inline_opacity * style.opacity).clamp(0.0, 1.0);
                 let next_dec =
                     active_dec.merge_with(style.text_decoration, style.color, next_opacity);
-                let pushed_counter = !style.counter_reset.is_empty();
+                let pushed_counter = !style.counter_reset().is_empty();
                 if pushed_counter {
-                    counters.push_scope(&style.counter_reset);
+                    counters.push_scope(style.counter_reset());
                 }
-                if !style.counter_increment.is_empty() {
-                    counters.apply_increments(&style.counter_increment);
+                if !style.counter_increment().is_empty() {
+                    counters.apply_increments(style.counter_increment());
                 }
                 collect_inline_subtree(
                     doc,
@@ -1303,7 +1304,7 @@ fn collect_node(
                 push_text_inline(
                     raw,
                     node_id,
-                    style,
+                    style_tree.get_arc(node_id),
                     preserve_ws,
                     active_dec,
                     inline_opacity,
@@ -1359,15 +1360,15 @@ fn collect_inline_subtree(
     pending_string_sets: &mut Vec<(String, String)>,
     out_children: &mut Vec<BlockChild>,
 ) {
-    let elem_style = style_tree.get(elem_id);
+    let elem_style = style_tree.get_arc(elem_id);
     let elem_tag = tag_map.tag_for(elem_id);
 
-    if let Some(before) = style_tree.before_style(elem_id) {
+    if let Some(before) = style_tree.before_style_arc(elem_id) {
         emit_pseudo_into_block(
             doc,
             elem_id,
-            before,
-            elem_style,
+            &before,
+            &elem_style,
             elem_tag,
             tag_map.link_node_for(elem_id),
             active_dec,
@@ -1386,7 +1387,7 @@ fn collect_inline_subtree(
             doc,
             style_tree,
             child_id,
-            elem_style,
+            &elem_style,
             container_tag,
             preserve_ws,
             active_dec,
@@ -1402,12 +1403,12 @@ fn collect_inline_subtree(
         );
     }
 
-    if let Some(after) = style_tree.after_style(elem_id) {
+    if let Some(after) = style_tree.after_style_arc(elem_id) {
         emit_pseudo_into_block(
             doc,
             elem_id,
-            after,
-            elem_style,
+            &after,
+            &elem_style,
             elem_tag,
             tag_map.link_node_for(elem_id),
             active_dec,
@@ -1457,14 +1458,14 @@ fn build_block_element_with_ctx(
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
 ) -> BlockNode {
-    let mut style = style_tree.get(elem_id).clone();
+    let mut style = style_tree.get_arc(elem_id);
     let elem_tag = tag_map.tag_for(elem_id);
     let el = doc.element(elem_id);
     if let Some(elem) = el {
         if elem.tag.eq_ignore_ascii_case("fieldset") {
-            crate::forms::apply_fieldset_defaults(&mut style);
+            crate::forms::apply_fieldset_defaults(Arc::make_mut(&mut style));
         } else if elem.tag.eq_ignore_ascii_case("legend") {
-            crate::forms::apply_legend_defaults(&mut style);
+            crate::forms::apply_legend_defaults(Arc::make_mut(&mut style));
         }
     }
     let next_href = if el.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
@@ -1475,12 +1476,12 @@ fn build_block_element_with_ctx(
     let background_layers = resolve_background_layers(&style, assets);
     let elem_dec = parent_dec.merge_with(style.text_decoration, style.color, 1.0);
 
-    let pushed_counter = !style.counter_reset.is_empty();
+    let pushed_counter = !style.counter_reset().is_empty();
     if pushed_counter {
-        counters.push_scope(&style.counter_reset);
+        counters.push_scope(style.counter_reset());
     }
-    if !style.counter_increment.is_empty() {
-        counters.apply_increments(&style.counter_increment);
+    if !style.counter_increment().is_empty() {
+        counters.apply_increments(style.counter_increment());
     }
 
     let is_list_container =
@@ -1500,7 +1501,7 @@ fn build_block_element_with_ctx(
         let label_struct = tag_map.list_label_for(elem_id);
         let marker_tag = label_struct.map_or(elem_tag, FragmentTag::Struct);
 
-        let image_marker = match &style.list_style_image {
+        let image_marker = match style.list_style_image() {
             ListStyleImage::Url(url) => load_image_src(url.trim(), assets).map(|(src, nw, nh)| {
                 let max_h = style.font_size.raw().max(6.0);
                 let (w, h) = if nh.raw() > max_h && nh.raw() > 0.0 {
@@ -1522,7 +1523,9 @@ fn build_block_element_with_ctx(
         if let Some(img_marker) = image_marker {
             list_marker = Some(img_marker);
         } else {
-            let effective_type = type_override.as_ref().unwrap_or(&style.list_style_type);
+            let effective_type = type_override
+                .as_ref()
+                .unwrap_or_else(|| style.list_style_type());
             if let Some(marker_text) =
                 format_list_marker_text(effective_type, ordinal, &counters.registry)
             {
@@ -1533,7 +1536,7 @@ fn build_block_element_with_ctx(
                             pending_inlines.push(InlineItem::ListMarker {
                                 text: primary,
                                 fallback,
-                                style: style.clone(),
+                                style: Arc::clone(&style),
                                 struct_node: label_struct,
                             });
                         } else {
@@ -1543,7 +1546,7 @@ fn build_block_element_with_ctx(
                             };
                             pending_inlines.push(InlineItem::Text {
                                 text: inline_text,
-                                style: style.clone(),
+                                style: Arc::clone(&style),
                                 preserve_whitespace: true,
                                 decorations: ActiveDecorations::default(),
                                 inline_opacity: 1.0,
@@ -1557,7 +1560,7 @@ fn build_block_element_with_ctx(
                         list_marker = Some(ListMarker::Text {
                             text: marker_text,
                             fallback_text: fallback_list_marker_text(effective_type),
-                            style: Box::new(style.clone()),
+                            style: Arc::clone(&style),
                             struct_node: label_struct,
                         });
                     }
@@ -1566,11 +1569,11 @@ fn build_block_element_with_ctx(
         }
     }
 
-    if let Some(before) = style_tree.before_style(elem_id) {
+    if let Some(before) = style_tree.before_style_arc(elem_id) {
         emit_pseudo_into_block(
             doc,
             elem_id,
-            before,
+            &before,
             &style,
             elem_tag,
             tag_map.link_node_for(elem_id),
@@ -1607,11 +1610,11 @@ fn build_block_element_with_ctx(
         );
     }
 
-    if let Some(after) = style_tree.after_style(elem_id) {
+    if let Some(after) = style_tree.after_style_arc(elem_id) {
         emit_pseudo_into_block(
             doc,
             elem_id,
-            after,
+            &after,
             &style,
             elem_tag,
             tag_map.link_node_for(elem_id),
@@ -1663,7 +1666,7 @@ fn flush_inlines(
     pending: &mut Vec<InlineItem>,
     pending_anchors: &mut Vec<String>,
     pending_string_sets: &mut Vec<(String, String)>,
-    block_style: &ComputedStyle,
+    block_style: &Arc<ComputedStyle>,
     block_tag: FragmentTag,
     out_children: &mut Vec<BlockChild>,
 ) {
@@ -1691,7 +1694,7 @@ fn flush_inlines(
     if has_meaningful_content || !pending_anchors.is_empty() || !pending_string_sets.is_empty() {
         out_children.push(BlockChild::Inline {
             items: std::mem::take(pending),
-            style: block_style.clone(),
+            style: Arc::clone(block_style),
             tag: block_tag,
             anchors: std::mem::take(pending_anchors),
             string_sets: std::mem::take(pending_string_sets),
@@ -1743,9 +1746,10 @@ pub(crate) struct ActiveBox {
 }
 
 fn has_visible_outline(style: &ComputedStyle) -> bool {
-    !matches!(style.outline.style, BorderStyle::None | BorderStyle::Hidden)
-        && style.outline.width.raw() > 0.0
-        && style.outline.color.a > 0
+    let outline = style.outline();
+    !matches!(outline.style, BorderStyle::None | BorderStyle::Hidden)
+        && outline.width.raw() > 0.0
+        && outline.color.a > 0
 }
 
 fn has_box_cmyk(
@@ -2157,7 +2161,7 @@ pub(crate) struct Paginator<'a> {
     pub(crate) deferred_toc: Vec<DeferredInlineBlock>,
     pub(crate) page_footnotes: Vec<CommittedFootnote>,
     pub(crate) footnote_reserved_height: f32,
-    pub(crate) footnote_area_style: ComputedStyle,
+    pub(crate) footnote_area_style: Arc<ComputedStyle>,
     pub(crate) footnote_counter_reset: Option<i32>,
     pub(crate) page_footnote_ordinal: i32,
     pub(crate) next_dom_order: usize,
@@ -2215,7 +2219,7 @@ impl<'a> Paginator<'a> {
             deferred_toc: Vec::new(),
             page_footnotes: Vec::new(),
             footnote_reserved_height: 0.0,
-            footnote_area_style: resolved_p1.footnote_area,
+            footnote_area_style: Arc::new(resolved_p1.footnote_area),
             footnote_counter_reset: resolved_p1.footnote_counter_reset,
             page_footnote_ordinal: resolved_p1.footnote_counter_reset.unwrap_or(0),
             next_dom_order: 0,
@@ -2270,7 +2274,7 @@ impl<'a> Paginator<'a> {
             deferred_toc: Vec::new(),
             page_footnotes: Vec::new(),
             footnote_reserved_height: 0.0,
-            footnote_area_style: ComputedStyle::default(),
+            footnote_area_style: Arc::new(ComputedStyle::default()),
             footnote_counter_reset: None,
             page_footnote_ordinal: 0,
             next_dom_order: 0,
@@ -2309,7 +2313,7 @@ impl<'a> Paginator<'a> {
         }
         let footnotes = std::mem::take(&mut self.page_footnotes);
         let reserved = self.footnote_reserved_height;
-        let area_style = self.footnote_area_style.clone();
+        let area_style = Arc::clone(&self.footnote_area_style);
         self.footnote_reserved_height = 0.0;
         emit_footnote_area(self.current_page_mut(), &area_style, footnotes, reserved);
     }
@@ -2363,7 +2367,7 @@ impl<'a> Paginator<'a> {
 
     pub(crate) fn record_element_counter_reset(&mut self, style: &ComputedStyle) {
         if let Some((_, val)) = style
-            .counter_reset
+            .counter_reset()
             .iter()
             .rev()
             .find(|(name, _)| name.eq_ignore_ascii_case("page"))
@@ -2768,7 +2772,7 @@ impl<'a> Paginator<'a> {
                     false,
                 );
                 let style = resolved_next.page;
-                self.footnote_area_style = resolved_next.footnote_area;
+                self.footnote_area_style = Arc::new(resolved_next.footnote_area);
                 self.footnote_counter_reset = resolved_next.footnote_counter_reset;
                 if let Some(reset_val) = resolved_next.footnote_counter_reset {
                     self.page_footnote_ordinal = reset_val;
@@ -2859,7 +2863,7 @@ impl<'a> Paginator<'a> {
 
         if !is_root {
             // 1. Honor CSS named page transitions (`page: <name>`).
-            let switched = self.switch_page_name(style.page.as_deref())?;
+            let switched = self.switch_page_name(style.page())?;
             // 2. Honor `break-before: always | left | right`.
             self.apply_forced_break(style.break_before)?;
             if (switched || style.break_before.is_forced()) && matches_page_box {
@@ -2934,8 +2938,8 @@ impl<'a> Paginator<'a> {
         let margin_h = style.margin.horizontal().raw();
         let intrinsic_border_widths = if !is_root
             && (style.width.is_intrinsic()
-                || style.min_width.is_intrinsic()
-                || style.max_width.is_intrinsic())
+                || style.min_width().is_intrinsic()
+                || style.max_width().is_intrinsic())
         {
             let (min_outer, max_outer) = crate::table::measure_block_intrinsic_widths(
                 block,
@@ -2975,17 +2979,17 @@ impl<'a> Paginator<'a> {
         } else {
             avail_border_box
         };
-        if !is_root && let Some(floor) = resolve_border_w(&style.min_width) {
+        if !is_root && let Some(floor) = resolve_border_w(style.min_width()) {
             border_box_w = border_box_w.max(floor.max(1.0));
         }
-        if !is_root && let Some(cap) = resolve_border_w(&style.max_width) {
+        if !is_root && let Some(cap) = resolve_border_w(style.max_width()) {
             border_box_w = border_box_w.min(cap.max(1.0));
         }
         let border_box_width = Pt(border_box_w);
-        let border_box_x = if !is_root && style.margin_left_auto && style.margin_right_auto {
+        let border_box_x = if !is_root && style.margin_left_auto() && style.margin_right_auto() {
             Pt(container_x.raw()
                 + ((container_width.raw() - border_box_width.raw()).max(0.0)) * 0.5)
-        } else if !is_root && style.margin_left_auto {
+        } else if !is_root && style.margin_left_auto() {
             let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
             Pt((right_edge - border_box_width.raw()).max(container_x.raw()))
         } else {
@@ -3028,7 +3032,7 @@ impl<'a> Paginator<'a> {
         let block_start_page = self.current_page_idx;
         let block_start_y = self.cursor_y;
 
-        let is_positioned_cb = !is_root && style.position == Position::Relative;
+        let is_positioned_cb = !is_root && *style.position() == Position::Relative;
         let (offset_x, offset_y) = if is_positioned_cb {
             resolve_relative_offset(
                 style,
@@ -3134,7 +3138,7 @@ impl<'a> Paginator<'a> {
             }
         }
 
-        if style.container_type != pagedom_css::ContainerType::Normal {
+        if style.container_type() != pagedom_css::ContainerType::Normal {
             let border_h = if self.current_page_idx == block_start_page {
                 (self.cursor_y.raw() - block_start_y.raw()).max(0.0)
             } else {
@@ -3227,7 +3231,7 @@ impl<'a> Paginator<'a> {
                     ));
                 }
 
-                if let ZIndex::Integer(z) = style.z_index
+                if let ZIndex::Integer(z) = style.z_index()
                     && self.current_page_idx == block_start_page
                 {
                     let own_frags: Vec<Fragment> = self.pages[block_start_page]
@@ -3292,12 +3296,12 @@ impl<'a> Paginator<'a> {
         &mut self,
         text: &str,
         fallback_text: Option<&'static str>,
-        marker_style: &ComputedStyle,
+        marker_style: &Arc<ComputedStyle>,
         struct_node: Option<StructNodeId>,
     ) -> Option<crate::ShapedLine> {
         let make_item = |s: String| InlineItem::Text {
             text: s,
-            style: marker_style.clone(),
+            style: Arc::clone(marker_style),
             preserve_whitespace: true,
             decorations: ActiveDecorations::default(),
             inline_opacity: 1.0,
@@ -3358,8 +3362,12 @@ impl<'a> Paginator<'a> {
                     return;
                 }
                 let mut marker_style = (**style).clone();
-                marker_style.text_indent = pagedom_css::TextIndent::default();
+                if marker_style.inherited_rare.is_some() {
+                    marker_style.inherited_rare_mut().text_indent =
+                        pagedom_css::TextIndent::default();
+                }
                 marker_style.text_align = pagedom_css::TextAlign::Left;
+                let marker_style = Arc::new(marker_style);
                 if let Some(first_line) =
                     self.shape_list_marker_line(text, *fallback_text, &marker_style, *struct_node)
                 {
@@ -3445,17 +3453,17 @@ impl<'a> Paginator<'a> {
             x,
             width,
             background: style.background_color,
-            cmyk_background_color: style.cmyk_background_color,
+            cmyk_background_color: style.cmyk_background_color(),
             background_layers: background_layers.to_vec(),
-            background_clip: style.background_clip,
-            background_origin: style.background_origin,
+            background_clip: style.background_clip(),
+            background_origin: style.background_origin(),
             padding: style.padding,
             borders: style.borders,
-            cmyk_border_colors: style.cmyk_border_colors,
+            cmyk_border_colors: style.cmyk_border_colors(),
             border_radius: style.border_radius,
             box_shadows: {
-                let mut shadows = style.box_shadows.clone();
-                for fop in &style.filters {
+                let mut shadows = style.box_shadows().to_vec();
+                for fop in style.filters() {
                     if let pagedom_css::FilterOp::DropShadow {
                         offset_x,
                         offset_y,
@@ -3475,19 +3483,19 @@ impl<'a> Paginator<'a> {
                 }
                 shadows
             },
-            outline: style.outline,
-            outline_offset: style.outline_offset,
-            cmyk_outline_color: style.cmyk_outline_color,
-            clip_path: style.clip_path.clone(),
+            outline: style.outline(),
+            outline_offset: style.outline_offset(),
+            cmyk_outline_color: style.cmyk_outline_color(),
+            clip_path: style.clip_path().clone(),
             has_box_chrome,
             has_outline: style.visibility == Visibility::Visible && has_visible_outline(style),
             clips: style.overflow_x.clips() || style.overflow_y.clips(),
-            opacity: (style.opacity * pagedom_css::compose_filter_opacity(&style.filters))
+            opacity: (style.opacity * pagedom_css::compose_filter_opacity(style.filters()))
                 .clamp(0.0, 1.0),
-            filter_matrix: pagedom_css::compose_filter_color_matrix(&style.filters),
-            blend_mode: style.mix_blend_mode,
+            filter_matrix: pagedom_css::compose_filter_color_matrix(style.filters()),
+            blend_mode: style.mix_blend_mode(),
             transform: style.effective_transform_ops(),
-            transform_origin: style.transform_origin,
+            transform_origin: style.transform_origin(),
             slice_start_y,
             box_frag_idx: None,
             outline_frag_idx: None,
@@ -3529,7 +3537,7 @@ impl<'a> Paginator<'a> {
         mut container_width: Pt,
     ) -> Result<(), LayoutError> {
         let style = &replaced.style;
-        if self.switch_page_name(style.page.as_deref())? || style.break_before.is_forced() {
+        if self.switch_page_name(style.page())? || style.break_before.is_forced() {
             self.apply_forced_break(style.break_before)?;
             container_x = self.current_page().style.margin.left;
             container_width = self.current_page().style.content_width();
@@ -3574,8 +3582,8 @@ impl<'a> Paginator<'a> {
                 replaced.link_struct_node,
             ));
         }
-        if style.position == Position::Relative
-            && let ZIndex::Integer(z) = style.z_index
+        if *style.position() == Position::Relative
+            && let ZIndex::Integer(z) = style.z_index()
         {
             let dom_order = self.alloc_dom_order();
             let p_idx = self.current_page_idx;
@@ -3622,7 +3630,7 @@ impl<'a> Paginator<'a> {
 
             // Out-of-flow `position: absolute` and `position: fixed` elements do not advance normal flow.
             if let Some(st) = child_style(child) {
-                match st.position {
+                match st.position() {
                     Position::Absolute => {
                         let dom_order = self.alloc_dom_order();
                         let (_, origin_y) = self.content_origin();
@@ -3710,12 +3718,12 @@ impl<'a> Paginator<'a> {
                     // Honor `break-after: avoid` (keep headings attached to their following sibling).
                     if child_block.style.break_after == BreakRule::Avoid
                         && self.page_has_content
-                        && child_block.style.page.as_deref() == self.current_page_name.as_deref()
+                        && child_block.style.page() == self.current_page_name.as_deref()
                         && !child_block.style.break_before.is_forced()
                         && let Some(next_sibling) = children[i + 1..].iter().find(|c| {
                             !matches!(c, BlockChild::RunningElement { .. })
                                 && child_style(c).is_none_or(|s| {
-                                    !matches!(s.position, Position::Absolute | Position::Fixed)
+                                    !matches!(s.position(), Position::Absolute | Position::Fixed)
                                 })
                         })
                     {
@@ -3785,7 +3793,7 @@ impl<'a> Paginator<'a> {
                     seen_flow_child = true;
                 }
                 BlockChild::FlexGrid(fg_node) => {
-                    let is_rel = fg_node.style.position == Position::Relative;
+                    let is_rel = *fg_node.style.position() == Position::Relative;
                     let start_p = self.current_page_idx;
                     let start_f = self.current_page().fragments.len();
                     let dom_ord = self.alloc_dom_order();
@@ -3803,7 +3811,7 @@ impl<'a> Paginator<'a> {
                                 dy,
                             );
                         }
-                        if let ZIndex::Integer(z) = fg_node.style.z_index
+                        if let ZIndex::Integer(z) = fg_node.style.z_index()
                             && self.current_page_idx == start_p
                         {
                             let frags = self.pages[start_p].fragments.drain(start_f..).collect();
@@ -3820,7 +3828,7 @@ impl<'a> Paginator<'a> {
                     seen_flow_child = true;
                 }
                 BlockChild::Table(table_node) => {
-                    let is_rel = table_node.style.position == Position::Relative;
+                    let is_rel = *table_node.style.position() == Position::Relative;
                     let start_p = self.current_page_idx;
                     let start_f = self.current_page().fragments.len();
                     let dom_ord = self.alloc_dom_order();
@@ -3838,7 +3846,7 @@ impl<'a> Paginator<'a> {
                                 dy,
                             );
                         }
-                        if let ZIndex::Integer(z) = table_node.style.z_index
+                        if let ZIndex::Integer(z) = table_node.style.z_index()
                             && self.current_page_idx == start_p
                         {
                             let frags = self.pages[start_p].fragments.drain(start_f..).collect();
@@ -3959,7 +3967,7 @@ impl<'a> Paginator<'a> {
     fn layout_inline_block(
         &mut self,
         items: &[InlineItem],
-        style: &ComputedStyle,
+        style: &Arc<ComputedStyle>,
         apply_text_indent: bool,
         inline_tag: FragmentTag,
         anchors: &[String],
@@ -4054,7 +4062,7 @@ impl<'a> Paginator<'a> {
             if is_deferred_toc && !toc_placements.is_empty() {
                 self.deferred_toc.push(DeferredInlineBlock {
                     items: items.to_vec(),
-                    block_style: style.clone(),
+                    block_style: Arc::clone(style),
                     apply_text_indent,
                     placements: toc_placements,
                 });
@@ -4166,7 +4174,7 @@ impl<'a> Paginator<'a> {
         if is_deferred_toc && !toc_placements.is_empty() {
             self.deferred_toc.push(DeferredInlineBlock {
                 items: items.to_vec(),
-                block_style: style.clone(),
+                block_style: Arc::clone(style),
                 apply_text_indent,
                 placements: toc_placements,
             });
@@ -4238,7 +4246,7 @@ impl<'a> Paginator<'a> {
             // Commit per-page footnote ordinals and patch superscript call runs if reset per page.
             if self.footnote_counter_reset.is_some() {
                 let mut re_committed = Vec::with_capacity(entry.footnotes.len());
-                let area_style = self.footnote_area_style.clone();
+                let area_style = Arc::clone(&self.footnote_area_style);
                 let bw = area_style.borders.widths();
                 let inner_w = Pt((self.current_page().style.content_width().raw()
                     - area_style.margin.horizontal().raw()
@@ -4251,12 +4259,12 @@ impl<'a> Paginator<'a> {
                     let eff_ord = self.page_footnote_ordinal;
                     if eff_ord != fn_item.ordinal {
                         let old_text = eval_footnote_pseudo_text(
-                            &fn_item.call_style.content,
+                            fn_item.call_style.content(),
                             fn_item.ordinal,
                             &pagedom_css::CounterStyleRegistry::default(),
                         );
                         let new_text = eval_footnote_pseudo_text(
-                            &fn_item.call_style.content,
+                            fn_item.call_style.content(),
                             eff_ord,
                             &pagedom_css::CounterStyleRegistry::default(),
                         );
@@ -4331,7 +4339,7 @@ impl<'a> Paginator<'a> {
         footnotes: &[FootnoteItem],
         advance_page_counter: bool,
     ) -> (Vec<CommittedFootnote>, f32) {
-        let area_style = self.footnote_area_style.clone();
+        let area_style = Arc::clone(&self.footnote_area_style);
         let bw = area_style.borders.widths();
         let inner_w = Pt((self.current_page().style.content_width().raw()
             - area_style.margin.horizontal().raw()
@@ -4374,7 +4382,7 @@ impl<'a> Paginator<'a> {
     fn layout_inline_block_around_floats(
         &mut self,
         items: &[InlineItem],
-        style: &ComputedStyle,
+        style: &Arc<ComputedStyle>,
         apply_text_indent: bool,
         inline_tag: FragmentTag,
         anchors: &[String],
@@ -4602,7 +4610,7 @@ impl<'a> Paginator<'a> {
         let mut first = true;
         for child in &block.children {
             if child_style(child)
-                .is_some_and(|s| matches!(s.position, Position::Absolute | Position::Fixed))
+                .is_some_and(|s| matches!(s.position(), Position::Absolute | Position::Fixed))
             {
                 continue;
             }
@@ -4696,7 +4704,7 @@ impl<'a> Paginator<'a> {
         let first_child_h = match block.children.iter().find(|c| {
             !matches!(c, BlockChild::RunningElement { .. })
                 && child_style(c)
-                    .is_none_or(|s| !matches!(s.position, Position::Absolute | Position::Fixed))
+                    .is_none_or(|s| !matches!(s.position(), Position::Absolute | Position::Fixed))
         }) {
             Some(BlockChild::Inline { items, style, .. }) => {
                 self.measure_inline_min_height(items, style, content_width)
@@ -4954,9 +4962,9 @@ pub(crate) fn layout_replaced_unpaginated(
         Pt(content_w.raw() + bw.horizontal().raw() + style.padding.horizontal().raw());
     let border_box_h = content_h.raw() + bw.vertical().raw() + style.padding.vertical().raw();
 
-    let border_box_x = if style.margin_left_auto && style.margin_right_auto {
+    let border_box_x = if style.margin_left_auto() && style.margin_right_auto() {
         Pt(container_x.raw() + ((container_width.raw() - border_box_w.raw()).max(0.0)) * 0.5)
-    } else if style.margin_left_auto {
+    } else if style.margin_left_auto() {
         let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
         Pt((right_edge - border_box_w.raw()).max(container_x.raw()))
     } else {
@@ -4971,12 +4979,12 @@ pub(crate) fn layout_replaced_unpaginated(
     };
 
     let has_transform = style.has_transform();
-    let filter_matrix = pagedom_css::compose_filter_color_matrix(&style.filters);
-    let filter_opacity = pagedom_css::compose_filter_opacity(&style.filters);
+    let filter_matrix = pagedom_css::compose_filter_color_matrix(style.filters());
+    let filter_opacity = pagedom_css::compose_filter_opacity(style.filters());
     let effective_opacity = (style.opacity * filter_opacity).clamp(0.0, 1.0);
     let has_opacity = effective_opacity < 1.0;
-    let has_blend = style.mix_blend_mode != pagedom_css::MixBlendMode::Normal;
-    let has_clip_path = !matches!(style.clip_path, pagedom_css::ClipPath::None);
+    let has_blend = style.mix_blend_mode() != pagedom_css::MixBlendMode::Normal;
+    let has_clip_path = !matches!(style.clip_path(), pagedom_css::ClipPath::None);
 
     let mut out = Vec::with_capacity(8);
     if has_transform {
@@ -5018,7 +5026,7 @@ pub(crate) fn layout_replaced_unpaginated(
     if has_blend {
         out.push(Fragment {
             rect: border_box_rect,
-            kind: FragmentKind::PushBlendMode(style.mix_blend_mode),
+            kind: FragmentKind::PushBlendMode(style.mix_blend_mode()),
             tag: FragmentTag::None,
         });
     }
@@ -5027,7 +5035,7 @@ pub(crate) fn layout_replaced_unpaginated(
         out.push(Fragment {
             rect: border_box_rect,
             kind: FragmentKind::PushClipPath {
-                shape: style.clip_path.clone(),
+                shape: style.clip_path().clone(),
             },
             tag: FragmentTag::None,
         });
@@ -5035,13 +5043,13 @@ pub(crate) fn layout_replaced_unpaginated(
 
     if style.visibility == Visibility::Visible {
         if has_visible_box(style, &replaced.background_layers) {
-            let use_cmyk = has_box_cmyk(style.cmyk_background_color, style.cmyk_border_colors);
+            let use_cmyk = has_box_cmyk(style.cmyk_background_color(), style.cmyk_border_colors());
             if use_cmyk {
                 out.push(Fragment {
                     rect: Rect::default(),
                     kind: FragmentKind::PushBoxCmyk {
-                        background: style.cmyk_background_color,
-                        borders: style.cmyk_border_colors,
+                        background: style.cmyk_background_color(),
+                        borders: style.cmyk_border_colors(),
                     },
                     tag: FragmentTag::None,
                 });
@@ -5054,8 +5062,8 @@ pub(crate) fn layout_replaced_unpaginated(
                     borders: style.borders,
                     border_radius: style.border_radius,
                     box_shadows: {
-                        let mut shadows = style.box_shadows.clone();
-                        for fop in &style.filters {
+                        let mut shadows = style.box_shadows().to_vec();
+                        for fop in style.filters() {
                             if let pagedom_css::FilterOp::DropShadow {
                                 offset_x,
                                 offset_y,
@@ -5090,10 +5098,10 @@ pub(crate) fn layout_replaced_unpaginated(
             out.push(Fragment {
                 rect: border_box_rect,
                 kind: FragmentKind::Outline {
-                    side: style.outline,
-                    offset: style.outline_offset,
+                    side: style.outline(),
+                    offset: style.outline_offset(),
                     border_radius: style.border_radius,
-                    cmyk: style.cmyk_outline_color,
+                    cmyk: style.cmyk_outline_color(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -5110,7 +5118,7 @@ pub(crate) fn layout_replaced_unpaginated(
             replaced.natural_width,
             replaced.natural_height,
             replaced.style.object_fit,
-            replaced.style.object_position,
+            replaced.style.object_position(),
         );
         out.push(Fragment {
             rect: draw_rect,
@@ -5188,10 +5196,10 @@ pub(crate) fn resolve_block_target_height(
     };
 
     let mut h = resolve_abs_h(&style.height).unwrap_or(natural_border_box_h);
-    if let Some(min_h) = resolve_abs_h(&style.min_height) {
+    if let Some(min_h) = resolve_abs_h(style.min_height()) {
         h = h.max(min_h);
     }
-    if let Some(max_h) = resolve_abs_h(&style.max_height) {
+    if let Some(max_h) = resolve_abs_h(style.max_height()) {
         h = h.min(max_h);
     }
     h.max(0.0)
@@ -5207,11 +5215,11 @@ pub(crate) fn has_active_layer(
         && (has_visible_box(style, background_layers) || has_visible_outline(style)))
         || style.overflow_x.clips()
         || style.overflow_y.clips()
-        || !matches!(style.clip_path, pagedom_css::ClipPath::None)
+        || !matches!(style.clip_path(), pagedom_css::ClipPath::None)
         || style.opacity < 1.0
-        || style.mix_blend_mode != pagedom_css::MixBlendMode::Normal
+        || style.mix_blend_mode() != pagedom_css::MixBlendMode::Normal
         || style.has_transform()
-        || !style.filters.is_empty()
+        || !style.filters().is_empty()
 }
 
 pub(crate) fn has_visible_box_chrome(
@@ -5220,7 +5228,7 @@ pub(crate) fn has_visible_box_chrome(
 ) -> bool {
     if style.background_color.a > 0
         || !background_layers.is_empty()
-        || !style.box_shadows.is_empty()
+        || !style.box_shadows().is_empty()
     {
         return true;
     }
@@ -5243,7 +5251,7 @@ pub(crate) fn has_visible_box(
 ) -> bool {
     has_visible_box_chrome(style, background_layers)
         || style
-            .filters
+            .filters()
             .iter()
             .any(|f| matches!(f, pagedom_css::FilterOp::DropShadow { .. }))
 }
@@ -5278,8 +5286,8 @@ pub(crate) fn wrap_unpaginated_box(
     } else {
         false
     };
-    let filter_matrix = pagedom_css::compose_filter_color_matrix(&style.filters);
-    let filter_opacity = pagedom_css::compose_filter_opacity(&style.filters);
+    let filter_matrix = pagedom_css::compose_filter_color_matrix(style.filters());
+    let filter_opacity = pagedom_css::compose_filter_opacity(style.filters());
     let effective_opacity = (style.opacity * filter_opacity).clamp(0.0, 1.0);
     let pushed_filter = if let Some(mat) = filter_matrix {
         out.push(Fragment {
@@ -5305,7 +5313,7 @@ pub(crate) fn wrap_unpaginated_box(
 
     if style.visibility == Visibility::Visible {
         let drop_shadows: Vec<pagedom_css::BoxShadow> = style
-            .filters
+            .filters()
             .iter()
             .filter_map(|fop| match *fop {
                 pagedom_css::FilterOp::DropShadow {
@@ -5339,24 +5347,24 @@ pub(crate) fn wrap_unpaginated_box(
         }
     }
 
-    let pushed_blend = if style.mix_blend_mode == pagedom_css::MixBlendMode::Normal {
+    let pushed_blend = if style.mix_blend_mode() == pagedom_css::MixBlendMode::Normal {
         false
     } else {
         out.push(Fragment {
             rect: box_rect,
-            kind: FragmentKind::PushBlendMode(style.mix_blend_mode),
+            kind: FragmentKind::PushBlendMode(style.mix_blend_mode()),
             tag: FragmentTag::None,
         });
         true
     };
 
-    let pushed_clip_path = if matches!(style.clip_path, pagedom_css::ClipPath::None) {
+    let pushed_clip_path = if matches!(style.clip_path(), pagedom_css::ClipPath::None) {
         false
     } else {
         out.push(Fragment {
             rect: box_rect,
             kind: FragmentKind::PushClipPath {
-                shape: style.clip_path.clone(),
+                shape: style.clip_path().clone(),
             },
             tag: FragmentTag::None,
         });
@@ -5369,14 +5377,14 @@ pub(crate) fn wrap_unpaginated_box(
             box_rect,
             style.background_color,
             background_layers.to_vec(),
-            style.background_clip,
-            style.background_origin,
+            style.background_clip(),
+            style.background_origin(),
             style.padding,
             style.borders,
             style.border_radius,
-            style.box_shadows.clone(),
-            style.cmyk_background_color,
-            style.cmyk_border_colors,
+            style.box_shadows().to_vec(),
+            style.cmyk_background_color(),
+            style.cmyk_border_colors(),
         );
     }
 
@@ -5384,10 +5392,10 @@ pub(crate) fn wrap_unpaginated_box(
         out.push(Fragment {
             rect: box_rect,
             kind: FragmentKind::Outline {
-                side: style.outline,
-                offset: style.outline_offset,
+                side: style.outline(),
+                offset: style.outline_offset(),
                 border_radius: style.border_radius,
-                cmyk: style.cmyk_outline_color,
+                cmyk: style.cmyk_outline_color(),
             },
             tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
@@ -5481,7 +5489,7 @@ fn patch_footnote_call_run(
     runs: &mut [crate::ShapedGlyphRun],
     old_text: &str,
     new_text: &str,
-    call_style: &ComputedStyle,
+    call_style: &Arc<ComputedStyle>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) {
@@ -5493,7 +5501,7 @@ fn patch_footnote_call_run(
     let orig_sn = runs[pos].struct_node;
     let item = InlineItem::Text {
         text: new_text.to_owned(),
-        style: call_style.clone(),
+        style: Arc::clone(call_style),
         preserve_whitespace: true,
         decorations: ActiveDecorations::default(),
         inline_opacity: call_style.opacity,

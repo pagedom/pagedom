@@ -1240,71 +1240,148 @@ impl PageStyle {
     }
 }
 
-/// Resolved CSS properties for a single DOM node.
+/// Compact bitflags for rare boolean properties on [`ComputedStyle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StyleFlags(u8);
+
+impl StyleFlags {
+    pub const MARGIN_TOP_AUTO: u8 = 1 << 0;
+    pub const MARGIN_RIGHT_AUTO: u8 = 1 << 1;
+    pub const MARGIN_BOTTOM_AUTO: u8 = 1 << 2;
+    pub const MARGIN_LEFT_AUTO: u8 = 1 << 3;
+    pub const DIR_AUTO: u8 = 1 << 4;
+
+    #[must_use]
+    pub const fn contains(self, mask: u8) -> bool {
+        (self.0 & mask) != 0
+    }
+
+    pub const fn set(&mut self, mask: u8, value: bool) {
+        if value {
+            self.0 |= mask;
+        } else {
+            self.0 &= !mask;
+        }
+    }
+}
+
+/// Inherited SVG presentation properties cascaded from stylesheets onto inline `<svg>`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SvgStyle {
+    pub fill: Option<SvgPaint>,
+    pub stroke: Option<SvgPaint>,
+    pub stroke_width: Option<Pt>,
+    pub fill_opacity: Option<f32>,
+    pub stroke_opacity: Option<f32>,
+}
+
+/// Inherited rare / heap-allocating properties shared across subtrees via `Arc`.
 #[derive(Debug, Clone, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
-pub struct ComputedStyle {
-    pub display: Display,
-    pub box_sizing: BoxSizing,
-    pub width: SizeValue,
-    pub height: SizeValue,
+pub struct InheritedRareStyle {
+    pub lang: Option<Arc<str>>,
+    pub font_feature_settings: Vec<FontFeatureSetting>,
+    pub font_variation_settings: Vec<FontVariationSetting>,
+    pub text_shadows: Vec<TextShadow>,
+    pub text_indent: TextIndent,
+    pub text_underline_offset: TextUnderlineOffset,
+    pub tab_size: TabSize,
+    pub list_style_type: ListStyleType,
+    pub list_style_image: ListStyleImage,
+    pub page: Option<String>,
+    pub cmyk_color: Option<CmykColor>,
+    pub svg: Option<Arc<SvgStyle>>,
+}
+
+impl Default for InheritedRareStyle {
+    fn default() -> Self {
+        Self {
+            lang: None,
+            font_feature_settings: Vec::new(),
+            font_variation_settings: Vec::new(),
+            text_shadows: Vec::new(),
+            text_indent: TextIndent::default(),
+            text_underline_offset: TextUnderlineOffset::Auto,
+            tab_size: TabSize::default(),
+            list_style_type: ListStyleType::Disc,
+            list_style_image: ListStyleImage::None,
+            page: None,
+            cmyk_color: None,
+            svg: None,
+        }
+    }
+}
+
+/// Rare box sizing constraints (`min-*`, `max-*`, `aspect-ratio`, `object-position`, `line-clamp`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SizingStyle {
     pub min_width: SizeValue,
     pub max_width: SizeValue,
     pub min_height: SizeValue,
     pub max_height: SizeValue,
     pub aspect_ratio: Option<f32>,
-    pub color: Color,
-    pub background_color: Color,
-    pub background_images: Vec<BackgroundImage>,
-    pub background_size: BackgroundSize,
-    pub background_position: BackgroundPosition,
-    pub background_repeat: BackgroundRepeat,
-    pub background_clip: BackgroundClip,
+    pub object_position: BackgroundPosition,
+    pub line_clamp: Option<u32>,
+}
+
+/// Non-color background layer properties (`background-image`, size, position, repeat, clip, origin).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackgroundStyle {
+    pub images: Vec<BackgroundImage>,
+    pub size: BackgroundSize,
+    pub position: BackgroundPosition,
+    pub repeat: BackgroundRepeat,
+    pub clip: BackgroundClip,
+    pub origin: BackgroundOrigin,
+}
+
+impl Default for BackgroundStyle {
+    fn default() -> Self {
+        Self {
+            images: Vec::new(),
+            size: BackgroundSize::Auto,
+            position: BackgroundPosition::default(),
+            repeat: BackgroundRepeat::Repeat,
+            clip: BackgroundClip::BorderBox,
+            origin: BackgroundOrigin::PaddingBox,
+        }
+    }
+}
+
+/// Visual effects (`box-shadow`, 2D transforms, `filter`, `clip-path`, `outline`, `mix-blend-mode`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EffectsStyle {
     pub box_shadows: Vec<BoxShadow>,
-    pub opacity: f32,
-    pub visibility: Visibility,
-    pub overflow_x: Overflow,
-    pub overflow_y: Overflow,
     pub transform: Vec<TransformOp>,
     pub transform_origin: TransformOrigin,
-    pub font_family: Arc<[String]>,
-    pub font_size: Pt,
-    pub font_weight: u16,
-    pub font_style: FontStyle,
-    pub line_height: f32,
-    pub letter_spacing: Pt,
-    pub direction: Direction,
-    pub unicode_bidi: UnicodeBidi,
-    pub dir_auto: bool,
-    pub lang: Option<Arc<str>>,
-    pub text_align: TextAlign,
-    pub text_transform: TextTransform,
-    pub text_decoration: TextDecoration,
-    pub white_space: WhiteSpace,
-    pub overflow_wrap: OverflowWrap,
-    pub word_break: WordBreak,
-    pub text_indent: TextIndent,
-    pub list_style_type: ListStyleType,
-    pub list_style_position: ListStylePosition,
-    pub list_style_image: ListStyleImage,
-    pub vertical_align: VerticalAlign,
-    pub margin: Edges,
-    pub margin_top_auto: bool,
-    pub margin_right_auto: bool,
-    pub margin_bottom_auto: bool,
-    pub margin_left_auto: bool,
-    pub padding: Edges,
-    pub borders: Borders,
-    pub border_radius: CornerRadii,
-    pub border_collapse: BorderCollapse,
-    pub border_spacing: (Pt, Pt),
-    pub table_layout: TableLayout,
-    pub caption_side: CaptionSide,
-    pub flex_direction: FlexDirection,
-    pub flex_wrap: FlexWrap,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-    pub flex_basis: SizeValue,
+    pub translate: Option<(LengthOrPercent, LengthOrPercent)>,
+    pub rotate: Option<f32>,
+    pub scale: Option<(f32, f32)>,
+    pub filters: Vec<FilterOp>,
+    pub clip_path: ClipPath,
+    pub outline: BorderSide,
+    pub outline_offset: Pt,
+    pub mix_blend_mode: MixBlendMode,
+}
+
+/// CSS positioning & inset offsets (`position`, `top`/`right`/`bottom`/`left`, `z-index`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PositionStyle {
+    pub position: Position,
+    pub top: InsetValue,
+    pub right: InsetValue,
+    pub bottom: InsetValue,
+    pub left: InsetValue,
+    pub z_index: ZIndex,
+}
+
+/// CSS Flexbox & Box Alignment properties (`flex-*`, `justify-*`, `align-*`, `gap`, `order`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlexStyle {
+    pub direction: FlexDirection,
+    pub wrap: FlexWrap,
+    pub grow: f32,
+    pub shrink: f32,
+    pub basis: SizeValue,
     pub justify_content: JustifyContent,
     pub align_items: AlignItems,
     pub align_self: AlignSelf,
@@ -1314,26 +1391,67 @@ pub struct ComputedStyle {
     pub row_gap: SizeValue,
     pub column_gap: SizeValue,
     pub order: i32,
-    pub grid_template_columns: Vec<GridTrackEntry>,
-    pub grid_template_rows: Vec<GridTrackEntry>,
-    pub grid_auto_columns: Vec<GridTrackSize>,
-    pub grid_auto_rows: Vec<GridTrackSize>,
-    pub grid_auto_flow: GridAutoFlow,
-    pub grid_column_start: GridLinePlacement,
-    pub grid_column_end: GridLinePlacement,
-    pub grid_row_start: GridLinePlacement,
-    pub grid_row_end: GridLinePlacement,
-    pub object_fit: ObjectFit,
-    pub object_position: BackgroundPosition,
-    pub page: Option<String>,
-    pub position: Position,
-    pub top: InsetValue,
-    pub right: InsetValue,
-    pub bottom: InsetValue,
-    pub left: InsetValue,
-    pub z_index: ZIndex,
-    pub float_mode: FloatMode,
-    pub clear: ClearMode,
+}
+
+impl Default for FlexStyle {
+    fn default() -> Self {
+        Self {
+            direction: FlexDirection::Row,
+            wrap: FlexWrap::NoWrap,
+            grow: 0.0,
+            shrink: 1.0,
+            basis: SizeValue::Auto,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignSelf::Auto,
+            align_content: AlignContent::Stretch,
+            justify_items: JustifyItems::Stretch,
+            justify_self: JustifySelf::Auto,
+            row_gap: SizeValue::Length(Pt::ZERO),
+            column_gap: SizeValue::Length(Pt::ZERO),
+            order: 0,
+        }
+    }
+}
+
+/// CSS Grid template, auto-track, placement, and named-area properties.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GridStyle {
+    pub template_columns: Vec<GridTrackEntry>,
+    pub template_rows: Vec<GridTrackEntry>,
+    pub auto_columns: Vec<GridTrackSize>,
+    pub auto_rows: Vec<GridTrackSize>,
+    pub auto_flow: GridAutoFlow,
+    pub column_start: GridLinePlacement,
+    pub column_end: GridLinePlacement,
+    pub row_start: GridLinePlacement,
+    pub row_end: GridLinePlacement,
+    pub template_areas: GridTemplateAreas,
+    pub area: Option<String>,
+}
+
+/// CSS Multi-Column Layout properties.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MulticolStyle {
+    pub column_count: ColumnCount,
+    pub column_width: ColumnWidth,
+    pub column_rule: BorderSide,
+    pub column_span: ColumnSpan,
+    pub column_fill: ColumnFill,
+}
+
+/// Non-inherited exact `DeviceCMYK` color overrides for backgrounds, borders, outlines, and column rules.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CmykStyle {
+    pub background_color: Option<CmykColor>,
+    pub border_colors: BorderCmykColors,
+    pub outline_color: Option<CmykColor>,
+    pub column_rule_color: Option<CmykColor>,
+}
+
+/// Paged Media / GCPM / Container Query properties (`string-set`, `content`, `bookmark-*`, `counter-*`, `container-*`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PagedStyle {
     pub string_set: Vec<StringSetEntry>,
     pub content: ContentValue,
     pub bookmark_level: BookmarkLevel,
@@ -1341,91 +1459,850 @@ pub struct ComputedStyle {
     pub bookmark_state: BookmarkState,
     pub counter_reset: Vec<(String, i32)>,
     pub counter_increment: Vec<(String, i32)>,
+    pub container_type: ContainerType,
+    pub container_name: Vec<String>,
+}
+
+static DEFAULT_SIZE_AUTO: SizeValue = SizeValue::Auto;
+static DEFAULT_SIZE_ZERO: SizeValue = SizeValue::Length(Pt::ZERO);
+static DEFAULT_INSET_AUTO: InsetValue = InsetValue::Auto;
+static DEFAULT_POSITION_STATIC: Position = Position::Static;
+static DEFAULT_CLIP_PATH_NONE: ClipPath = ClipPath::None;
+static DEFAULT_TEXT_INDENT: TextIndent = TextIndent::Length(Pt::ZERO);
+static DEFAULT_LIST_STYLE_TYPE: ListStyleType = ListStyleType::Disc;
+static DEFAULT_LIST_STYLE_IMAGE: ListStyleImage = ListStyleImage::None;
+static DEFAULT_CONTENT_NORMAL: ContentValue = ContentValue::Normal;
+static DEFAULT_GRID_TEMPLATE_AREAS: GridTemplateAreas = GridTemplateAreas {
+    num_rows: 0,
+    num_columns: 0,
+    areas: Vec::new(),
+};
+
+/// Resolved CSS properties for a single DOM node.
+///
+/// Hot box-model and typography fields live inline; rare/domain-specific property groups
+/// (`sizing`, `background`, `effects`, `positioning`, `flex`, `grid`, `multicol`, `cmyk`,
+/// `paged`) are boxed on demand, and rare inherited properties (`inherited_rare`) are
+/// shared across subtrees via `Arc`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub box_sizing: BoxSizing,
+    pub width: SizeValue,
+    pub height: SizeValue,
+    pub color: Color,
+    pub background_color: Color,
+    pub opacity: f32,
+    pub visibility: Visibility,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub font_family: Arc<[String]>,
+    pub font_size: Pt,
+    pub font_weight: u16,
+    pub font_style: FontStyle,
+    pub line_height: f32,
+    pub letter_spacing: Pt,
+    pub word_spacing: Pt,
+    pub direction: Direction,
+    pub unicode_bidi: UnicodeBidi,
+    pub text_align: TextAlign,
+    pub text_align_last: TextAlignLast,
+    pub text_transform: TextTransform,
+    pub text_decoration: TextDecoration,
+    pub white_space: WhiteSpace,
+    pub text_wrap_mode: TextWrapMode,
+    pub text_wrap_style: TextWrapStyle,
+    pub overflow_wrap: OverflowWrap,
+    pub word_break: WordBreak,
+    pub list_style_position: ListStylePosition,
+    pub vertical_align: VerticalAlign,
+    pub margin: Edges,
+    pub padding: Edges,
+    pub borders: Borders,
+    pub border_radius: CornerRadii,
+    pub border_collapse: BorderCollapse,
+    pub border_spacing: (Pt, Pt),
+    pub table_layout: TableLayout,
+    pub caption_side: CaptionSide,
+    pub empty_cells: EmptyCells,
+    pub object_fit: ObjectFit,
+    pub float_mode: FloatMode,
+    pub clear: ClearMode,
     pub break_before: BreakRule,
     pub break_after: BreakRule,
     pub break_inside: BreakRule,
     pub orphans: u16,
     pub widows: u16,
-    // v0.3.0 additive fields (all default-initialized for backwards compatibility):
-    pub column_count: ColumnCount,
-    pub column_width: ColumnWidth,
-    pub column_rule: BorderSide,
-    pub cmyk_column_rule_color: Option<CmykColor>,
-    pub column_span: ColumnSpan,
-    pub column_fill: ColumnFill,
     pub hyphens: Hyphens,
-    pub cmyk_color: Option<CmykColor>,
-    pub cmyk_background_color: Option<CmykColor>,
-    pub cmyk_border_colors: BorderCmykColors,
-    pub font_feature_settings: Vec<FontFeatureSetting>,
     pub font_variant_numeric: FontVariantNumeric,
-    pub word_spacing: Pt,
     pub box_decoration_break: BoxDecorationBreak,
     pub text_overflow: TextOverflow,
-    pub outline: BorderSide,
-    pub outline_offset: Pt,
-    pub cmyk_outline_color: Option<CmykColor>,
-    pub clip_path: ClipPath,
-    // v0.4.0 additive fields:
-    pub mix_blend_mode: MixBlendMode,
-    pub text_shadows: Vec<TextShadow>,
-    pub font_variation_settings: Vec<FontVariationSetting>,
-    // v0.6.0 print typography fields:
-    pub text_align_last: TextAlignLast,
-    pub text_underline_offset: TextUnderlineOffset,
-    pub tab_size: TabSize,
-    // v0.7.0 container query, grid area & SVG styling fields:
-    pub container_type: ContainerType,
-    pub container_name: Vec<String>,
-    pub grid_template_areas: GridTemplateAreas,
-    pub grid_area: Option<String>,
-    pub svg_fill: Option<SvgPaint>,
-    pub svg_stroke: Option<SvgPaint>,
-    pub svg_stroke_width: Option<Pt>,
-    pub svg_fill_opacity: Option<f32>,
-    pub svg_stroke_opacity: Option<f32>,
-    pub svg_direct_props: u8,
-    pub empty_cells: EmptyCells,
-    pub line_clamp: Option<u32>,
-    pub background_origin: BackgroundOrigin,
-    // v0.8.0 fields:
     pub color_scheme: ColorScheme,
-    pub translate: Option<(LengthOrPercent, LengthOrPercent)>,
-    pub rotate: Option<f32>,
-    pub scale: Option<(f32, f32)>,
-    pub filters: Vec<FilterOp>,
-    pub text_wrap_mode: TextWrapMode,
-    pub text_wrap_style: TextWrapStyle,
+    pub svg_direct_props: u8,
+    pub flags: StyleFlags,
+    // Boxed / Arc-shared rare & domain-specific property groups:
+    pub inherited_rare: Option<Arc<InheritedRareStyle>>,
+    pub sizing: Option<Box<SizingStyle>>,
+    pub background: Option<Box<BackgroundStyle>>,
+    pub effects: Option<Box<EffectsStyle>>,
+    pub positioning: Option<Box<PositionStyle>>,
+    pub flex: Option<Box<FlexStyle>>,
+    pub grid: Option<Box<GridStyle>>,
+    pub multicol: Option<Box<MulticolStyle>>,
+    pub cmyk: Option<Box<CmykStyle>>,
+    pub paged: Option<Box<PagedStyle>>,
 }
 
 impl ComputedStyle {
+    // --- Packed boolean flags ---
+
+    #[must_use]
+    pub const fn margin_top_auto(&self) -> bool {
+        self.flags.contains(StyleFlags::MARGIN_TOP_AUTO)
+    }
+
+    pub const fn set_margin_top_auto(&mut self, value: bool) {
+        self.flags.set(StyleFlags::MARGIN_TOP_AUTO, value);
+    }
+
+    #[must_use]
+    pub const fn margin_right_auto(&self) -> bool {
+        self.flags.contains(StyleFlags::MARGIN_RIGHT_AUTO)
+    }
+
+    pub const fn set_margin_right_auto(&mut self, value: bool) {
+        self.flags.set(StyleFlags::MARGIN_RIGHT_AUTO, value);
+    }
+
+    #[must_use]
+    pub const fn margin_bottom_auto(&self) -> bool {
+        self.flags.contains(StyleFlags::MARGIN_BOTTOM_AUTO)
+    }
+
+    pub const fn set_margin_bottom_auto(&mut self, value: bool) {
+        self.flags.set(StyleFlags::MARGIN_BOTTOM_AUTO, value);
+    }
+
+    #[must_use]
+    pub const fn margin_left_auto(&self) -> bool {
+        self.flags.contains(StyleFlags::MARGIN_LEFT_AUTO)
+    }
+
+    pub const fn set_margin_left_auto(&mut self, value: bool) {
+        self.flags.set(StyleFlags::MARGIN_LEFT_AUTO, value);
+    }
+
+    #[must_use]
+    pub const fn dir_auto(&self) -> bool {
+        self.flags.contains(StyleFlags::DIR_AUTO)
+    }
+
+    pub const fn set_dir_auto(&mut self, value: bool) {
+        self.flags.set(StyleFlags::DIR_AUTO, value);
+    }
+
+    // --- Inherited rare style accessors ---
+
+    pub fn inherited_rare_mut(&mut self) -> &mut InheritedRareStyle {
+        Arc::make_mut(
+            self.inherited_rare
+                .get_or_insert_with(|| Arc::new(InheritedRareStyle::default())),
+        )
+    }
+
+    pub fn svg_mut(&mut self) -> &mut SvgStyle {
+        Arc::make_mut(
+            self.inherited_rare_mut()
+                .svg
+                .get_or_insert_with(|| Arc::new(SvgStyle::default())),
+        )
+    }
+
+    #[must_use]
+    pub fn lang(&self) -> Option<&str> {
+        self.inherited_rare
+            .as_deref()
+            .and_then(|r| r.lang.as_deref())
+    }
+
+    #[must_use]
+    pub fn lang_arc(&self) -> Option<Arc<str>> {
+        self.inherited_rare
+            .as_deref()
+            .and_then(|r| r.lang.as_ref().map(Arc::clone))
+    }
+
+    #[must_use]
+    pub fn font_feature_settings(&self) -> &[FontFeatureSetting] {
+        self.inherited_rare
+            .as_deref()
+            .map_or(&[], |r| r.font_feature_settings.as_slice())
+    }
+
+    #[must_use]
+    pub fn font_variation_settings(&self) -> &[FontVariationSetting] {
+        self.inherited_rare
+            .as_deref()
+            .map_or(&[], |r| r.font_variation_settings.as_slice())
+    }
+
+    #[must_use]
+    pub fn text_shadows(&self) -> &[TextShadow] {
+        self.inherited_rare
+            .as_deref()
+            .map_or(&[], |r| r.text_shadows.as_slice())
+    }
+
+    #[must_use]
+    pub fn text_indent(&self) -> &TextIndent {
+        self.inherited_rare
+            .as_deref()
+            .map_or(&DEFAULT_TEXT_INDENT, |r| &r.text_indent)
+    }
+
+    #[must_use]
+    pub fn text_underline_offset(&self) -> TextUnderlineOffset {
+        self.inherited_rare
+            .as_deref()
+            .map_or(TextUnderlineOffset::Auto, |r| r.text_underline_offset)
+    }
+
+    #[must_use]
+    pub fn tab_size(&self) -> TabSize {
+        self.inherited_rare
+            .as_deref()
+            .map_or_else(TabSize::default, |r| r.tab_size)
+    }
+
+    #[must_use]
+    pub fn list_style_type(&self) -> &ListStyleType {
+        self.inherited_rare
+            .as_deref()
+            .map_or(&DEFAULT_LIST_STYLE_TYPE, |r| &r.list_style_type)
+    }
+
+    #[must_use]
+    pub fn list_style_image(&self) -> &ListStyleImage {
+        self.inherited_rare
+            .as_deref()
+            .map_or(&DEFAULT_LIST_STYLE_IMAGE, |r| &r.list_style_image)
+    }
+
+    #[must_use]
+    pub fn page(&self) -> Option<&str> {
+        self.inherited_rare
+            .as_deref()
+            .and_then(|r| r.page.as_deref())
+    }
+
+    #[must_use]
+    pub fn cmyk_color(&self) -> Option<CmykColor> {
+        self.inherited_rare.as_deref().and_then(|r| r.cmyk_color)
+    }
+
+    #[must_use]
+    pub fn svg(&self) -> Option<&SvgStyle> {
+        self.inherited_rare
+            .as_deref()
+            .and_then(|r| r.svg.as_deref())
+    }
+
+    #[must_use]
+    pub fn svg_fill(&self) -> Option<&SvgPaint> {
+        self.svg().and_then(|s| s.fill.as_ref())
+    }
+
+    #[must_use]
+    pub fn svg_stroke(&self) -> Option<&SvgPaint> {
+        self.svg().and_then(|s| s.stroke.as_ref())
+    }
+
+    #[must_use]
+    pub fn svg_stroke_width(&self) -> Option<Pt> {
+        self.svg().and_then(|s| s.stroke_width)
+    }
+
+    #[must_use]
+    pub fn svg_fill_opacity(&self) -> Option<f32> {
+        self.svg().and_then(|s| s.fill_opacity)
+    }
+
+    #[must_use]
+    pub fn svg_stroke_opacity(&self) -> Option<f32> {
+        self.svg().and_then(|s| s.stroke_opacity)
+    }
+
+    // --- Sizing extras accessors ---
+
+    pub fn sizing_mut(&mut self) -> &mut SizingStyle {
+        self.sizing.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn min_width(&self) -> &SizeValue {
+        self.sizing
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_AUTO, |s| &s.min_width)
+    }
+
+    #[must_use]
+    pub fn max_width(&self) -> &SizeValue {
+        self.sizing
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_AUTO, |s| &s.max_width)
+    }
+
+    #[must_use]
+    pub fn min_height(&self) -> &SizeValue {
+        self.sizing
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_AUTO, |s| &s.min_height)
+    }
+
+    #[must_use]
+    pub fn max_height(&self) -> &SizeValue {
+        self.sizing
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_AUTO, |s| &s.max_height)
+    }
+
+    #[must_use]
+    pub fn aspect_ratio(&self) -> Option<f32> {
+        self.sizing.as_deref().and_then(|s| s.aspect_ratio)
+    }
+
+    #[must_use]
+    pub fn object_position(&self) -> BackgroundPosition {
+        self.sizing
+            .as_deref()
+            .map_or_else(BackgroundPosition::default, |s| s.object_position)
+    }
+
+    #[must_use]
+    pub fn line_clamp(&self) -> Option<u32> {
+        self.sizing.as_deref().and_then(|s| s.line_clamp)
+    }
+
+    // --- Background style accessors ---
+
+    pub fn background_mut(&mut self) -> &mut BackgroundStyle {
+        self.background.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn background_images(&self) -> &[BackgroundImage] {
+        self.background
+            .as_deref()
+            .map_or(&[], |b| b.images.as_slice())
+    }
+
+    #[must_use]
+    pub fn background_size(&self) -> BackgroundSize {
+        self.background
+            .as_deref()
+            .map_or(BackgroundSize::Auto, |b| b.size)
+    }
+
+    #[must_use]
+    pub fn background_position(&self) -> BackgroundPosition {
+        self.background
+            .as_deref()
+            .map_or_else(BackgroundPosition::default, |b| b.position)
+    }
+
+    #[must_use]
+    pub fn background_repeat(&self) -> BackgroundRepeat {
+        self.background
+            .as_deref()
+            .map_or(BackgroundRepeat::Repeat, |b| b.repeat)
+    }
+
+    #[must_use]
+    pub fn background_clip(&self) -> BackgroundClip {
+        self.background
+            .as_deref()
+            .map_or(BackgroundClip::BorderBox, |b| b.clip)
+    }
+
+    #[must_use]
+    pub fn background_origin(&self) -> BackgroundOrigin {
+        self.background
+            .as_deref()
+            .map_or(BackgroundOrigin::PaddingBox, |b| b.origin)
+    }
+
+    // --- Effects style accessors ---
+
+    pub fn effects_mut(&mut self) -> &mut EffectsStyle {
+        self.effects.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn box_shadows(&self) -> &[BoxShadow] {
+        self.effects
+            .as_deref()
+            .map_or(&[], |e| e.box_shadows.as_slice())
+    }
+
+    #[must_use]
+    pub fn transform(&self) -> &[TransformOp] {
+        self.effects
+            .as_deref()
+            .map_or(&[], |e| e.transform.as_slice())
+    }
+
+    #[must_use]
+    pub fn transform_origin(&self) -> TransformOrigin {
+        self.effects
+            .as_deref()
+            .map_or_else(TransformOrigin::default, |e| e.transform_origin)
+    }
+
+    #[must_use]
+    pub fn translate(&self) -> Option<(LengthOrPercent, LengthOrPercent)> {
+        self.effects.as_deref().and_then(|e| e.translate)
+    }
+
+    #[must_use]
+    pub fn rotate(&self) -> Option<f32> {
+        self.effects.as_deref().and_then(|e| e.rotate)
+    }
+
+    #[must_use]
+    pub fn scale(&self) -> Option<(f32, f32)> {
+        self.effects.as_deref().and_then(|e| e.scale)
+    }
+
+    #[must_use]
+    pub fn filters(&self) -> &[FilterOp] {
+        self.effects
+            .as_deref()
+            .map_or(&[], |e| e.filters.as_slice())
+    }
+
+    #[must_use]
+    pub fn clip_path(&self) -> &ClipPath {
+        self.effects
+            .as_deref()
+            .map_or(&DEFAULT_CLIP_PATH_NONE, |e| &e.clip_path)
+    }
+
+    #[must_use]
+    pub fn outline(&self) -> BorderSide {
+        self.effects
+            .as_deref()
+            .map_or_else(BorderSide::default, |e| e.outline)
+    }
+
+    #[must_use]
+    pub fn outline_offset(&self) -> Pt {
+        self.effects
+            .as_deref()
+            .map_or(Pt::ZERO, |e| e.outline_offset)
+    }
+
+    #[must_use]
+    pub fn mix_blend_mode(&self) -> MixBlendMode {
+        self.effects
+            .as_deref()
+            .map_or(MixBlendMode::Normal, |e| e.mix_blend_mode)
+    }
+
+    // --- Positioning style accessors ---
+
+    pub fn positioning_mut(&mut self) -> &mut PositionStyle {
+        self.positioning.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn position(&self) -> &Position {
+        self.positioning
+            .as_deref()
+            .map_or(&DEFAULT_POSITION_STATIC, |p| &p.position)
+    }
+
+    #[must_use]
+    pub fn top(&self) -> &InsetValue {
+        self.positioning
+            .as_deref()
+            .map_or(&DEFAULT_INSET_AUTO, |p| &p.top)
+    }
+
+    #[must_use]
+    pub fn right(&self) -> &InsetValue {
+        self.positioning
+            .as_deref()
+            .map_or(&DEFAULT_INSET_AUTO, |p| &p.right)
+    }
+
+    #[must_use]
+    pub fn bottom(&self) -> &InsetValue {
+        self.positioning
+            .as_deref()
+            .map_or(&DEFAULT_INSET_AUTO, |p| &p.bottom)
+    }
+
+    #[must_use]
+    pub fn left(&self) -> &InsetValue {
+        self.positioning
+            .as_deref()
+            .map_or(&DEFAULT_INSET_AUTO, |p| &p.left)
+    }
+
+    #[must_use]
+    pub fn z_index(&self) -> ZIndex {
+        self.positioning
+            .as_deref()
+            .map_or(ZIndex::Auto, |p| p.z_index)
+    }
+
+    // --- Flex & alignment style accessors ---
+
+    pub fn flex_mut(&mut self) -> &mut FlexStyle {
+        self.flex.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn flex_direction(&self) -> FlexDirection {
+        self.flex
+            .as_deref()
+            .map_or(FlexDirection::Row, |f| f.direction)
+    }
+
+    #[must_use]
+    pub fn flex_wrap(&self) -> FlexWrap {
+        self.flex.as_deref().map_or(FlexWrap::NoWrap, |f| f.wrap)
+    }
+
+    #[must_use]
+    pub fn flex_grow(&self) -> f32 {
+        self.flex.as_deref().map_or(0.0, |f| f.grow)
+    }
+
+    #[must_use]
+    pub fn flex_shrink(&self) -> f32 {
+        self.flex.as_deref().map_or(1.0, |f| f.shrink)
+    }
+
+    #[must_use]
+    pub fn flex_basis(&self) -> &SizeValue {
+        self.flex
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_AUTO, |f| &f.basis)
+    }
+
+    #[must_use]
+    pub fn justify_content(&self) -> JustifyContent {
+        self.flex
+            .as_deref()
+            .map_or(JustifyContent::FlexStart, |f| f.justify_content)
+    }
+
+    #[must_use]
+    pub fn align_items(&self) -> AlignItems {
+        self.flex
+            .as_deref()
+            .map_or(AlignItems::Stretch, |f| f.align_items)
+    }
+
+    #[must_use]
+    pub fn align_self(&self) -> AlignSelf {
+        self.flex
+            .as_deref()
+            .map_or(AlignSelf::Auto, |f| f.align_self)
+    }
+
+    #[must_use]
+    pub fn align_content(&self) -> AlignContent {
+        self.flex
+            .as_deref()
+            .map_or(AlignContent::Stretch, |f| f.align_content)
+    }
+
+    #[must_use]
+    pub fn justify_items(&self) -> JustifyItems {
+        self.flex
+            .as_deref()
+            .map_or(JustifyItems::Stretch, |f| f.justify_items)
+    }
+
+    #[must_use]
+    pub fn justify_self(&self) -> JustifySelf {
+        self.flex
+            .as_deref()
+            .map_or(JustifySelf::Auto, |f| f.justify_self)
+    }
+
+    #[must_use]
+    pub fn row_gap(&self) -> &SizeValue {
+        self.flex
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_ZERO, |f| &f.row_gap)
+    }
+
+    #[must_use]
+    pub fn column_gap(&self) -> &SizeValue {
+        self.flex
+            .as_deref()
+            .map_or(&DEFAULT_SIZE_ZERO, |f| &f.column_gap)
+    }
+
+    #[must_use]
+    pub fn order(&self) -> i32 {
+        self.flex.as_deref().map_or(0, |f| f.order)
+    }
+
+    // --- Grid style accessors ---
+
+    pub fn grid_mut(&mut self) -> &mut GridStyle {
+        self.grid.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn grid_template_columns(&self) -> &[GridTrackEntry] {
+        self.grid
+            .as_deref()
+            .map_or(&[], |g| g.template_columns.as_slice())
+    }
+
+    #[must_use]
+    pub fn grid_template_rows(&self) -> &[GridTrackEntry] {
+        self.grid
+            .as_deref()
+            .map_or(&[], |g| g.template_rows.as_slice())
+    }
+
+    #[must_use]
+    pub fn grid_auto_columns(&self) -> &[GridTrackSize] {
+        self.grid
+            .as_deref()
+            .map_or(&[], |g| g.auto_columns.as_slice())
+    }
+
+    #[must_use]
+    pub fn grid_auto_rows(&self) -> &[GridTrackSize] {
+        self.grid.as_deref().map_or(&[], |g| g.auto_rows.as_slice())
+    }
+
+    #[must_use]
+    pub fn grid_auto_flow(&self) -> GridAutoFlow {
+        self.grid
+            .as_deref()
+            .map_or(GridAutoFlow::Row, |g| g.auto_flow)
+    }
+
+    #[must_use]
+    pub fn grid_column_start(&self) -> GridLinePlacement {
+        self.grid
+            .as_deref()
+            .map_or(GridLinePlacement::Auto, |g| g.column_start)
+    }
+
+    #[must_use]
+    pub fn grid_column_end(&self) -> GridLinePlacement {
+        self.grid
+            .as_deref()
+            .map_or(GridLinePlacement::Auto, |g| g.column_end)
+    }
+
+    #[must_use]
+    pub fn grid_row_start(&self) -> GridLinePlacement {
+        self.grid
+            .as_deref()
+            .map_or(GridLinePlacement::Auto, |g| g.row_start)
+    }
+
+    #[must_use]
+    pub fn grid_row_end(&self) -> GridLinePlacement {
+        self.grid
+            .as_deref()
+            .map_or(GridLinePlacement::Auto, |g| g.row_end)
+    }
+
+    #[must_use]
+    pub fn grid_template_areas(&self) -> &GridTemplateAreas {
+        self.grid
+            .as_deref()
+            .map_or(&DEFAULT_GRID_TEMPLATE_AREAS, |g| &g.template_areas)
+    }
+
+    #[must_use]
+    pub fn grid_area(&self) -> Option<&str> {
+        self.grid.as_deref().and_then(|g| g.area.as_deref())
+    }
+
+    // --- Multicol style accessors ---
+
+    pub fn multicol_mut(&mut self) -> &mut MulticolStyle {
+        self.multicol.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn column_count(&self) -> ColumnCount {
+        self.multicol
+            .as_deref()
+            .map_or(ColumnCount::Auto, |m| m.column_count)
+    }
+
+    #[must_use]
+    pub fn column_width(&self) -> ColumnWidth {
+        self.multicol
+            .as_deref()
+            .map_or(ColumnWidth::Auto, |m| m.column_width)
+    }
+
+    #[must_use]
+    pub fn column_rule(&self) -> BorderSide {
+        self.multicol
+            .as_deref()
+            .map_or_else(BorderSide::default, |m| m.column_rule)
+    }
+
+    #[must_use]
+    pub fn column_span(&self) -> ColumnSpan {
+        self.multicol
+            .as_deref()
+            .map_or(ColumnSpan::None, |m| m.column_span)
+    }
+
+    #[must_use]
+    pub fn column_fill(&self) -> ColumnFill {
+        self.multicol
+            .as_deref()
+            .map_or(ColumnFill::Balance, |m| m.column_fill)
+    }
+
+    // --- CMYK style accessors ---
+
+    pub fn cmyk_mut(&mut self) -> &mut CmykStyle {
+        self.cmyk.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn cmyk_background_color(&self) -> Option<CmykColor> {
+        self.cmyk.as_deref().and_then(|c| c.background_color)
+    }
+
+    #[must_use]
+    pub fn cmyk_border_colors(&self) -> BorderCmykColors {
+        self.cmyk
+            .as_deref()
+            .map_or_else(BorderCmykColors::default, |c| c.border_colors)
+    }
+
+    #[must_use]
+    pub fn cmyk_outline_color(&self) -> Option<CmykColor> {
+        self.cmyk.as_deref().and_then(|c| c.outline_color)
+    }
+
+    #[must_use]
+    pub fn cmyk_column_rule_color(&self) -> Option<CmykColor> {
+        self.cmyk.as_deref().and_then(|c| c.column_rule_color)
+    }
+
+    // --- Paged / GCPM / Container style accessors ---
+
+    pub fn paged_mut(&mut self) -> &mut PagedStyle {
+        self.paged.get_or_insert_with(Box::default)
+    }
+
+    #[must_use]
+    pub fn string_set(&self) -> &[StringSetEntry] {
+        self.paged
+            .as_deref()
+            .map_or(&[], |p| p.string_set.as_slice())
+    }
+
+    #[must_use]
+    pub fn content(&self) -> &ContentValue {
+        self.paged
+            .as_deref()
+            .map_or(&DEFAULT_CONTENT_NORMAL, |p| &p.content)
+    }
+
+    #[must_use]
+    pub fn bookmark_level(&self) -> BookmarkLevel {
+        self.paged
+            .as_deref()
+            .map_or(BookmarkLevel::None, |p| p.bookmark_level)
+    }
+
+    #[must_use]
+    pub fn bookmark_label(&self) -> Option<&[ContentItem]> {
+        self.paged
+            .as_deref()
+            .and_then(|p| p.bookmark_label.as_deref())
+    }
+
+    #[must_use]
+    pub fn bookmark_state(&self) -> BookmarkState {
+        self.paged
+            .as_deref()
+            .map_or(BookmarkState::Open, |p| p.bookmark_state)
+    }
+
+    #[must_use]
+    pub fn counter_reset(&self) -> &[(String, i32)] {
+        self.paged
+            .as_deref()
+            .map_or(&[], |p| p.counter_reset.as_slice())
+    }
+
+    #[must_use]
+    pub fn counter_increment(&self) -> &[(String, i32)] {
+        self.paged
+            .as_deref()
+            .map_or(&[], |p| p.counter_increment.as_slice())
+    }
+
+    #[must_use]
+    pub fn container_type(&self) -> ContainerType {
+        self.paged
+            .as_deref()
+            .map_or(ContainerType::Normal, |p| p.container_type)
+    }
+
+    #[must_use]
+    pub fn container_name(&self) -> &[String] {
+        self.paged
+            .as_deref()
+            .map_or(&[], |p| p.container_name.as_slice())
+    }
+
+    // --- Transform composition helpers ---
+
     /// Returns `true` if this element has any transform (`translate`, `rotate`, `scale`, or `transform`).
     #[must_use]
     pub fn has_transform(&self) -> bool {
-        self.translate.is_some()
-            || self.rotate.is_some()
-            || self.scale.is_some()
-            || !self.transform.is_empty()
+        self.effects.as_deref().is_some_and(|e| {
+            e.translate.is_some()
+                || e.rotate.is_some()
+                || e.scale.is_some()
+                || !e.transform.is_empty()
+        })
     }
 
     /// Returns the combined transform operation list in exact CSS Transforms Level 2 §3 order:
     /// `translate` -> `rotate` -> `scale` -> `transform`.
     #[must_use]
     pub fn effective_transform_ops(&self) -> Vec<TransformOp> {
-        if self.translate.is_none() && self.rotate.is_none() && self.scale.is_none() {
-            return self.transform.clone();
+        let Some(e) = self.effects.as_deref() else {
+            return Vec::new();
+        };
+        if e.translate.is_none() && e.rotate.is_none() && e.scale.is_none() {
+            return e.transform.clone();
         }
-        let mut ops = Vec::with_capacity(self.transform.len() + 3);
-        if let Some((tx, ty)) = self.translate {
+        let mut ops = Vec::with_capacity(e.transform.len() + 3);
+        if let Some((tx, ty)) = e.translate {
             ops.push(TransformOp::Translate(tx, ty));
         }
-        if let Some(rad) = self.rotate {
+        if let Some(rad) = e.rotate {
             ops.push(TransformOp::Rotate(rad));
         }
-        if let Some((sx, sy)) = self.scale {
+        if let Some((sx, sy)) = e.scale {
             ops.push(TransformOp::Scale(sx, sy));
         }
-        ops.extend_from_slice(&self.transform);
+        ops.extend_from_slice(&e.transform);
         ops
     }
 
@@ -1439,84 +2316,68 @@ impl ComputedStyle {
         box_w: f32,
         box_h: f32,
     ) -> [f32; 6] {
-        if self.translate.is_none() && self.rotate.is_none() && self.scale.is_none() {
+        let Some(e) = self.effects.as_deref() else {
+            return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        };
+        if e.translate.is_none() && e.rotate.is_none() && e.scale.is_none() {
             return compute_transform_matrix(
-                &self.transform,
-                self.transform_origin,
+                &e.transform,
+                e.transform_origin,
                 box_x,
                 box_y,
                 box_w,
                 box_h,
             );
         }
-        let mut ops = Vec::with_capacity(self.transform.len() + 3);
-        if let Some((tx, ty)) = self.translate {
+        let mut ops = Vec::with_capacity(e.transform.len() + 3);
+        if let Some((tx, ty)) = e.translate {
             ops.push(TransformOp::Translate(tx, ty));
         }
-        if let Some(rad) = self.rotate {
+        if let Some(rad) = e.rotate {
             ops.push(TransformOp::Rotate(rad));
         }
-        if let Some((sx, sy)) = self.scale {
+        if let Some((sx, sy)) = e.scale {
             ops.push(TransformOp::Scale(sx, sy));
         }
-        ops.extend_from_slice(&self.transform);
-        compute_transform_matrix(&ops, self.transform_origin, box_x, box_y, box_w, box_h)
+        ops.extend_from_slice(&e.transform);
+        compute_transform_matrix(&ops, e.transform_origin, box_x, box_y, box_w, box_h)
     }
 }
 
 impl Default for ComputedStyle {
-    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
         Self {
             display: Display::Block,
             box_sizing: BoxSizing::ContentBox,
             width: SizeValue::Auto,
             height: SizeValue::Auto,
-            min_width: SizeValue::Auto,
-            max_width: SizeValue::Auto,
-            min_height: SizeValue::Auto,
-            max_height: SizeValue::Auto,
-            aspect_ratio: None,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
-            background_images: Vec::new(),
-            background_size: BackgroundSize::Auto,
-            background_position: BackgroundPosition::default(),
-            background_repeat: BackgroundRepeat::Repeat,
-            background_clip: BackgroundClip::BorderBox,
-            box_shadows: Vec::new(),
             opacity: 1.0,
             visibility: Visibility::Visible,
             overflow_x: Overflow::Visible,
             overflow_y: Overflow::Visible,
-            transform: Vec::new(),
-            transform_origin: TransformOrigin::default(),
             font_family: default_font_family(),
             font_size: Pt(12.0),
             font_weight: 400,
             font_style: FontStyle::Normal,
             line_height: 1.4,
             letter_spacing: Pt::ZERO,
+            word_spacing: Pt::ZERO,
             direction: Direction::Ltr,
             unicode_bidi: UnicodeBidi::Normal,
-            dir_auto: false,
-            lang: None,
             text_align: TextAlign::Start,
+            text_align_last: TextAlignLast::Auto,
             text_transform: TextTransform::None,
             text_decoration: TextDecoration::default(),
             white_space: WhiteSpace::Normal,
+            text_wrap_mode: TextWrapMode::Wrap,
+            text_wrap_style: TextWrapStyle::Auto,
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
-            text_indent: TextIndent::default(),
-            list_style_type: ListStyleType::Disc,
             list_style_position: ListStylePosition::Outside,
-            list_style_image: ListStyleImage::None,
             vertical_align: VerticalAlign::Baseline,
             margin: Edges::default(),
-            margin_top_auto: false,
-            margin_right_auto: false,
-            margin_bottom_auto: false,
-            margin_left_auto: false,
             padding: Edges::default(),
             borders: Borders::default(),
             border_radius: CornerRadii::default(),
@@ -1524,97 +2385,32 @@ impl Default for ComputedStyle {
             border_spacing: (Pt::ZERO, Pt::ZERO),
             table_layout: TableLayout::Auto,
             caption_side: CaptionSide::Top,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::NoWrap,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: SizeValue::Auto,
-            justify_content: JustifyContent::FlexStart,
-            align_items: AlignItems::Stretch,
-            align_self: AlignSelf::Auto,
-            align_content: AlignContent::Stretch,
-            justify_items: JustifyItems::Stretch,
-            justify_self: JustifySelf::Auto,
-            row_gap: SizeValue::Length(Pt::ZERO),
-            column_gap: SizeValue::Length(Pt::ZERO),
-            order: 0,
-            grid_template_columns: Vec::new(),
-            grid_template_rows: Vec::new(),
-            grid_auto_columns: Vec::new(),
-            grid_auto_rows: Vec::new(),
-            grid_auto_flow: GridAutoFlow::Row,
-            grid_column_start: GridLinePlacement::Auto,
-            grid_column_end: GridLinePlacement::Auto,
-            grid_row_start: GridLinePlacement::Auto,
-            grid_row_end: GridLinePlacement::Auto,
+            empty_cells: EmptyCells::Show,
             object_fit: ObjectFit::Fill,
-            object_position: BackgroundPosition::default(),
-            page: None,
-            position: Position::Static,
-            top: InsetValue::Auto,
-            right: InsetValue::Auto,
-            bottom: InsetValue::Auto,
-            left: InsetValue::Auto,
-            z_index: ZIndex::Auto,
             float_mode: FloatMode::None,
             clear: ClearMode::None,
-            string_set: Vec::new(),
-            content: ContentValue::Normal,
-            bookmark_level: BookmarkLevel::None,
-            bookmark_label: None,
-            bookmark_state: BookmarkState::Open,
-            counter_reset: Vec::new(),
-            counter_increment: Vec::new(),
             break_before: BreakRule::Auto,
             break_after: BreakRule::Auto,
             break_inside: BreakRule::Auto,
             orphans: 2,
             widows: 2,
-            column_count: ColumnCount::Auto,
-            column_width: ColumnWidth::Auto,
-            column_rule: BorderSide::default(),
-            cmyk_column_rule_color: None,
-            column_span: ColumnSpan::None,
-            column_fill: ColumnFill::Balance,
             hyphens: Hyphens::Manual,
-            cmyk_color: None,
-            cmyk_background_color: None,
-            cmyk_border_colors: BorderCmykColors::default(),
-            font_feature_settings: Vec::new(),
             font_variant_numeric: FontVariantNumeric::NORMAL,
-            word_spacing: Pt::ZERO,
             box_decoration_break: BoxDecorationBreak::Slice,
             text_overflow: TextOverflow::Clip,
-            outline: BorderSide::default(),
-            outline_offset: Pt::ZERO,
-            cmyk_outline_color: None,
-            clip_path: ClipPath::None,
-            mix_blend_mode: MixBlendMode::Normal,
-            text_shadows: Vec::new(),
-            font_variation_settings: Vec::new(),
-            text_align_last: TextAlignLast::Auto,
-            text_underline_offset: TextUnderlineOffset::Auto,
-            tab_size: TabSize::default(),
-            container_type: ContainerType::Normal,
-            container_name: Vec::new(),
-            grid_template_areas: GridTemplateAreas::default(),
-            grid_area: None,
-            svg_fill: None,
-            svg_stroke: None,
-            svg_stroke_width: None,
-            svg_fill_opacity: None,
-            svg_stroke_opacity: None,
-            svg_direct_props: 0,
-            empty_cells: EmptyCells::Show,
-            line_clamp: None,
-            background_origin: BackgroundOrigin::PaddingBox,
             color_scheme: ColorScheme::Light,
-            translate: None,
-            rotate: None,
-            scale: None,
-            filters: Vec::new(),
-            text_wrap_mode: TextWrapMode::Wrap,
-            text_wrap_style: TextWrapStyle::Auto,
+            svg_direct_props: 0,
+            flags: StyleFlags::default(),
+            inherited_rare: None,
+            sizing: None,
+            background: None,
+            effects: None,
+            positioning: None,
+            flex: None,
+            grid: None,
+            multicol: None,
+            cmyk: None,
+            paged: None,
         }
     }
 }
@@ -1631,5 +2427,15 @@ mod tests {
         assert!((PageSize::A4.height.raw() - 841.8898).abs() < 0.01);
         assert_eq!(PageSize::A4.landscape().width, PageSize::A4.height);
         assert_eq!(PageSize::A4.landscape().height, PageSize::A4.width);
+    }
+
+    #[test]
+    fn computed_style_size_budget() {
+        let size = std::mem::size_of::<ComputedStyle>();
+        println!("ComputedStyle size = {size} bytes");
+        assert!(
+            size <= 384,
+            "ComputedStyle grew beyond 384-byte Step P2 budget: {size} bytes"
+        );
     }
 }

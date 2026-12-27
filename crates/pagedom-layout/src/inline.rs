@@ -362,7 +362,7 @@ pub(crate) enum InlineItem {
     /// A literal text run styled with its owning element's [`ComputedStyle`].
     Text {
         text: String,
-        style: ComputedStyle,
+        style: Arc<ComputedStyle>,
         preserve_whitespace: bool,
         decorations: ActiveDecorations,
         inline_opacity: f32,
@@ -371,14 +371,14 @@ pub(crate) enum InlineItem {
         link_struct_node: Option<StructNodeId>,
     },
     /// An explicit `<br>` hard line break.
-    LineBreak { style: ComputedStyle },
+    LineBreak { style: Arc<ComputedStyle> },
     /// A deferred CSS GCPM `target-counter()` reference resolved in Phase 2.
     TargetCounter {
         target_anchor: String,
         counter: String,
         counter_style: CounterStyle,
         custom_style: Option<String>,
-        style: ComputedStyle,
+        style: Arc<ComputedStyle>,
         decorations: ActiveDecorations,
         inline_opacity: f32,
         link_href: Option<String>,
@@ -388,7 +388,7 @@ pub(crate) enum InlineItem {
     /// A deferred CSS GCPM `leader(<pattern>)` expanded in Phase 2.
     Leader {
         pattern: LeaderPattern,
-        style: ComputedStyle,
+        style: Arc<ComputedStyle>,
         decorations: ActiveDecorations,
         inline_opacity: f32,
         link_href: Option<String>,
@@ -402,7 +402,7 @@ pub(crate) enum InlineItem {
     ListMarker {
         text: &'static str,
         fallback: &'static str,
-        style: ComputedStyle,
+        style: Arc<ComputedStyle>,
         struct_node: Option<StructNodeId>,
     },
 }
@@ -484,7 +484,7 @@ impl PreparedInline {
         layout_cx: &mut LayoutContext<TextBrush>,
     ) -> Self {
         let text_indent = if apply_text_indent {
-            block_style.text_indent.clone()
+            block_style.text_indent().clone()
         } else {
             TextIndent::default()
         };
@@ -503,13 +503,13 @@ impl PreparedInline {
                 footnotes_table: Vec::new(),
                 text_indent,
                 block_hyphens: block_style.hyphens,
-                block_lang: block_style.lang.clone(),
+                block_lang: block_style.lang_arc(),
                 block_text_align: block_style.text_align,
                 block_text_align_last: block_style.text_align_last,
                 block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
                 block_text_wrap_style: block_style.text_wrap_style,
-                block_line_clamp: block_style.line_clamp,
+                block_line_clamp: block_style.line_clamp(),
                 block_overflow_clips,
                 block_wraps,
                 block_font_size: block_style.font_size,
@@ -520,14 +520,14 @@ impl PreparedInline {
             };
         }
 
-        let base_dir = if block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi::Plaintext
-        {
-            BaseDirection::Auto
-        } else if block_style.direction == Direction::Rtl {
-            BaseDirection::Rtl
-        } else {
-            BaseDirection::Ltr
-        };
+        let base_dir =
+            if block_style.dir_auto() || block_style.unicode_bidi == UnicodeBidi::Plaintext {
+                BaseDirection::Auto
+            } else if block_style.direction == Direction::Rtl {
+                BaseDirection::Rtl
+            } else {
+                BaseDirection::Ltr
+            };
 
         let mut link_table: Vec<String> = Vec::new();
         let mut decorations_table: Vec<ActiveDecorations> = Vec::new();
@@ -565,7 +565,7 @@ impl PreparedInline {
                     let mut col = 0_usize;
                     Cow::Owned(expand_tabs_with_col(
                         &transformed,
-                        style.tab_size,
+                        style.tab_size(),
                         style.font_size,
                         &mut col,
                     ))
@@ -602,13 +602,13 @@ impl PreparedInline {
                         0
                     } else {
                         decorations_table
-                            .push(decorations.with_underline_offset(style.text_underline_offset));
+                            .push(decorations.with_underline_offset(style.text_underline_offset()));
                         1
                     };
-                    let text_shadows_id = if style.text_shadows.is_empty() {
+                    let text_shadows_id = if style.text_shadows().is_empty() {
                         0
                     } else {
-                        text_shadows_table.push(style.text_shadows.clone());
+                        text_shadows_table.push(style.text_shadows().to_vec());
                         1
                     };
                     let families = to_parley_families(&style.font_family);
@@ -744,9 +744,9 @@ impl PreparedInline {
                         }
                         let link_id = push_link(link_href);
                         let decorations_id = push_dec(
-                            &decorations.with_underline_offset(style.text_underline_offset),
+                            &decorations.with_underline_offset(style.text_underline_offset()),
                         );
-                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let text_shadows_id = push_shadows(style.text_shadows());
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
                         let variations = build_font_variations(style);
@@ -768,7 +768,7 @@ impl PreparedInline {
                         let tab_expanded = if *preserve_whitespace && transformed.contains('\t') {
                             Cow::Owned(expand_tabs_with_col(
                                 &transformed,
-                                style.tab_size,
+                                style.tab_size(),
                                 style.font_size,
                                 &mut tab_col,
                             ))
@@ -844,9 +844,9 @@ impl PreparedInline {
                         any_preserved = true;
                         let link_id = push_link(link_href);
                         let decorations_id = push_dec(
-                            &decorations.with_underline_offset(style.text_underline_offset),
+                            &decorations.with_underline_offset(style.text_underline_offset()),
                         );
-                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let text_shadows_id = push_shadows(style.text_shadows());
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
                         let variations = build_font_variations(style);
@@ -883,9 +883,9 @@ impl PreparedInline {
                         any_preserved = true;
                         let link_id = push_link(link_href);
                         let decorations_id = push_dec(
-                            &decorations.with_underline_offset(style.text_underline_offset),
+                            &decorations.with_underline_offset(style.text_underline_offset()),
                         );
-                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let text_shadows_id = push_shadows(style.text_shadows());
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
                         let variations = build_font_variations(style);
@@ -915,11 +915,11 @@ impl PreparedInline {
                         footnotes_table.push((**fn_item).clone());
                         let fn_id = u32::try_from(footnotes_table.len()).unwrap_or(0);
                         let call_text = eval_footnote_pseudo_text(
-                            &fn_item.call_style.content,
+                            fn_item.call_style.content(),
                             fn_item.ordinal,
                             &pagedom_css::CounterStyleRegistry::default(),
                         );
-                        let text_shadows_id = push_shadows(&fn_item.call_style.text_shadows);
+                        let text_shadows_id = push_shadows(fn_item.call_style.text_shadows());
                         let families = to_parley_families(&fn_item.call_style.font_family);
                         let features = build_font_features(&fn_item.call_style);
                         let variations = build_font_variations(&fn_item.call_style);
@@ -962,7 +962,7 @@ impl PreparedInline {
                             .copied()
                             .unwrap_or(*fallback);
                         marker_idx += 1;
-                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let text_shadows_id = push_shadows(style.text_shadows());
                         let families = to_parley_families(&style.font_family);
                         let features = build_font_features(style);
                         let variations = build_font_variations(style);
@@ -1008,13 +1008,13 @@ impl PreparedInline {
                 footnotes_table,
                 text_indent,
                 block_hyphens: block_style.hyphens,
-                block_lang: block_style.lang.clone(),
+                block_lang: block_style.lang_arc(),
                 block_text_align: block_style.text_align,
                 block_text_align_last: block_style.text_align_last,
                 block_direction: block_style.direction,
                 block_text_overflow: block_style.text_overflow,
                 block_text_wrap_style: block_style.text_wrap_style,
-                block_line_clamp: block_style.line_clamp,
+                block_line_clamp: block_style.line_clamp(),
                 block_overflow_clips,
                 block_wraps,
                 block_font_size: block_style.font_size,
@@ -1045,7 +1045,7 @@ impl PreparedInline {
 
         let needs_ellipsis = (block_style.text_overflow == TextOverflow::Ellipsis
             && block_overflow_clips)
-            || block_style.line_clamp.is_some();
+            || block_style.line_clamp().is_some();
         let ellipsis_glyph = if needs_ellipsis {
             resolve_ellipsis_glyph(block_style, font_cx, layout_cx)
         } else {
@@ -1061,13 +1061,13 @@ impl PreparedInline {
             footnotes_table,
             text_indent,
             block_hyphens: block_style.hyphens,
-            block_lang: block_style.lang.clone(),
+            block_lang: block_style.lang_arc(),
             block_text_align: block_style.text_align,
             block_text_align_last: block_style.text_align_last,
             block_direction: block_style.direction,
             block_text_overflow: block_style.text_overflow,
             block_text_wrap_style: block_style.text_wrap_style,
-            block_line_clamp: block_style.line_clamp,
+            block_line_clamp: block_style.line_clamp(),
             block_overflow_clips,
             block_wraps,
             block_font_size: block_style.font_size,
@@ -1401,11 +1401,11 @@ fn apply_inline_bidi_controls<'a>(
             }
         }
         UnicodeBidi::Isolate => {
-            if style.dir_auto {
+            if style.dir_auto() {
                 ("\u{2068}", "\u{2069}")
             } else if style.direction == block_style.direction
                 && block_style.unicode_bidi == UnicodeBidi::Isolate
-                && !block_style.dir_auto
+                && !block_style.dir_auto()
             {
                 // Avoid redundant isolate markers when text inherits the block's own `dir="..."`.
                 return Cow::Borrowed(text);
@@ -1613,7 +1613,8 @@ pub(crate) fn shape_inline_entries_with_pseudos(
 /// `FontFeature` entries, with explicit `font-feature-settings` overriding matching tags.
 fn build_font_features(style: &ComputedStyle) -> Vec<FontFeature> {
     let fvn = style.font_variant_numeric;
-    if fvn.is_normal() && style.font_feature_settings.is_empty() {
+    let explicit = style.font_feature_settings();
+    if fvn.is_normal() && explicit.is_empty() {
         return Vec::new();
     }
     let mut features = Vec::new();
@@ -1649,7 +1650,7 @@ fn build_font_features(style: &ComputedStyle) -> Vec<FontFeature> {
             features.push(FontFeature::new(Tag::new(b"zero"), 1));
         }
     }
-    for setting in &style.font_feature_settings {
+    for setting in explicit {
         let tag = Tag::from_bytes(setting.tag);
         let value = u16::try_from(setting.value).unwrap_or(u16::MAX);
         if let Some(existing) = features.iter_mut().find(|f| f.tag == tag) {
@@ -1662,11 +1663,11 @@ fn build_font_features(style: &ComputedStyle) -> Vec<FontFeature> {
 }
 
 fn build_font_variations(style: &ComputedStyle) -> Vec<FontVariation> {
-    if style.font_variation_settings.is_empty() {
+    let variations = style.font_variation_settings();
+    if variations.is_empty() {
         return Vec::new();
     }
-    style
-        .font_variation_settings
+    variations
         .iter()
         .map(|v| FontVariation::new(Tag::from_bytes(v.tag), v.value))
         .collect()
@@ -1724,7 +1725,7 @@ fn make_text_style<'a, 'b>(
         CssWordBreak::KeepAll => ParleyWordBreak::KeepAll,
     };
 
-    let locale = style.lang.as_deref().and_then(|l| Language::parse(l).ok());
+    let locale = style.lang().and_then(|l| Language::parse(l).ok());
 
     let color = apply_alpha_scale(style.color, inline_opacity);
 
@@ -1757,12 +1758,15 @@ fn make_text_style<'a, 'b>(
         locale,
         brush: TextBrush {
             color,
-            cmyk_color: cmyk_to_bits(apply_cmyk_alpha_scale(style.cmyk_color, inline_opacity)),
+            cmyk_color: cmyk_to_bits(apply_cmyk_alpha_scale(style.cmyk_color(), inline_opacity)),
             link_id,
             decorations_id,
             text_shadows_id,
             visible: style.visibility == Visibility::Visible,
-            vertical_align: style.vertical_align,
+            vertical_align: match style.vertical_align {
+                VerticalAlign::Super | VerticalAlign::Sub => style.vertical_align,
+                _ => VerticalAlign::Baseline,
+            },
             footnote_id,
             struct_node,
             link_struct_node,
@@ -3240,10 +3244,13 @@ fn split_first_letter_range(text: &str) -> Option<(usize, usize)> {
     }
 }
 
-fn merge_pseudo_text_style(base: &ComputedStyle, pseudo: &ComputedStyle) -> ComputedStyle {
+fn merge_pseudo_text_style(base: &ComputedStyle, pseudo: &ComputedStyle) -> Arc<ComputedStyle> {
     let mut merged = base.clone();
     merged.color = pseudo.color;
-    merged.cmyk_color = pseudo.cmyk_color;
+    let pseudo_cmyk = pseudo.cmyk_color();
+    if pseudo_cmyk != merged.cmyk_color() {
+        merged.inherited_rare_mut().cmyk_color = pseudo_cmyk;
+    }
     merged.font_family = Arc::clone(&pseudo.font_family);
     merged.font_size = pseudo.font_size;
     merged.font_weight = pseudo.font_weight;
@@ -3253,13 +3260,14 @@ fn merge_pseudo_text_style(base: &ComputedStyle, pseudo: &ComputedStyle) -> Comp
     merged.word_spacing = pseudo.word_spacing;
     merged.text_transform = pseudo.text_transform;
     merged.text_decoration = pseudo.text_decoration;
-    merged
-        .font_feature_settings
-        .clone_from(&pseudo.font_feature_settings);
+    let pseudo_feats = pseudo.font_feature_settings();
+    if merged.font_feature_settings() != pseudo_feats {
+        merged.inherited_rare_mut().font_feature_settings = pseudo_feats.to_vec();
+    }
     merged.font_variant_numeric = pseudo.font_variant_numeric;
     merged.vertical_align = pseudo.vertical_align;
     merged.hyphens = pseudo.hyphens;
-    merged
+    Arc::new(merged)
 }
 
 fn apply_first_letter_to_items(
@@ -3485,7 +3493,7 @@ mod tests {
     fn make_text_item(text: &str, style: &ComputedStyle) -> InlineItem {
         InlineItem::Text {
             text: text.to_owned(),
-            style: style.clone(),
+            style: Arc::new(style.clone()),
             preserve_whitespace: false,
             decorations: ActiveDecorations::default(),
             inline_opacity: 1.0,
@@ -3510,7 +3518,7 @@ mod tests {
         style.font_variant_numeric.figure = Some(NumericFigure::OldstyleNums);
         style.font_variant_numeric.fraction = Some(NumericFraction::DiagonalFractions);
         style.font_variant_numeric.slashed_zero = true;
-        style.font_feature_settings = vec![
+        style.inherited_rare_mut().font_feature_settings = vec![
             FontFeatureSetting {
                 tag: *b"tnum",
                 value: 0,
@@ -3591,12 +3599,12 @@ mod tests {
     #[test]
     fn hyphens_auto_splits_overflowing_word_with_visible_hyphen() {
         let (mut fcx, mut lcx) = test_contexts();
-        let style = ComputedStyle {
+        let mut style = ComputedStyle {
             font_size: Pt(12.0),
             hyphens: Hyphens::Auto,
-            lang: Some(Arc::from("en-US")),
             ..ComputedStyle::default()
         };
+        style.inherited_rare_mut().lang = Some(Arc::from("en-US"));
 
         let lines = shape_inline_items(
             &[make_text_item("internationalization", &style)],
@@ -3734,12 +3742,12 @@ mod tests {
     fn hyphens_auto_handles_non_ascii_french_and_german_words() {
         let (mut fcx, mut lcx) = test_contexts();
 
-        let fr_style = ComputedStyle {
+        let mut fr_style = ComputedStyle {
             font_size: Pt(12.0),
             hyphens: Hyphens::Auto,
-            lang: Some(Arc::from("fr-FR")),
             ..ComputedStyle::default()
         };
+        fr_style.inherited_rare_mut().lang = Some(Arc::from("fr-FR"));
         let fr_lines = shape_inline_items(
             &[make_text_item("accessibilité", &fr_style)],
             &fr_style,
@@ -3760,12 +3768,12 @@ mod tests {
             .collect();
         assert_eq!(fr_joined.replace('-', ""), "accessibilité");
 
-        let de_style = ComputedStyle {
+        let mut de_style = ComputedStyle {
             font_size: Pt(12.0),
             hyphens: Hyphens::Auto,
-            lang: Some(Arc::from("de-DE")),
             ..ComputedStyle::default()
         };
+        de_style.inherited_rare_mut().lang = Some(Arc::from("de-DE"));
         let de_lines = shape_inline_items(
             &[make_text_item("Dokumentation", &de_style)],
             &de_style,
@@ -3845,14 +3853,14 @@ mod tests {
     fn hyphen_pull_up_respects_indent_and_alignment_without_overlap() {
         let (mut fcx, mut lcx) = test_contexts();
         for align in [TextAlign::Left, TextAlign::Right, TextAlign::Center] {
-            let style = ComputedStyle {
+            let mut style = ComputedStyle {
                 font_size: Pt(12.0),
                 hyphens: Hyphens::Auto,
-                lang: Some(Arc::from("en-US")),
                 text_align: align,
-                text_indent: TextIndent::Length(Pt(24.0)),
                 ..ComputedStyle::default()
             };
+            style.inherited_rare_mut().lang = Some(Arc::from("en-US"));
+            style.inherited_rare_mut().text_indent = TextIndent::Length(Pt(24.0));
             let wrap_w = Pt(110.0);
             let lines = shape_inline_items(
                 &[make_text_item("Hi internationalization", &style)],
@@ -3888,21 +3896,21 @@ mod tests {
         let parent_cmyk = pagedom_css::CmykColor::new(0.0, 0.0, 0.0, 1.0);
         let fl_cmyk = pagedom_css::CmykColor::new(0.0, 1.0, 1.0, 0.0);
 
-        let block = ComputedStyle {
+        let mut block = ComputedStyle {
             font_size: Pt(12.0),
             color: Color::BLACK,
-            cmyk_color: Some(parent_cmyk),
             ..ComputedStyle::default()
         };
+        block.inherited_rare_mut().cmyk_color = Some(parent_cmyk);
         let mut fl = block.clone();
         fl.font_size = Pt(24.0);
         fl.color = Color::rgba(255, 0, 0, 255);
-        fl.cmyk_color = Some(fl_cmyk);
+        fl.inherited_rare_mut().cmyk_color = Some(fl_cmyk);
 
         let mut fline = block.clone();
         fline.color = Color::rgba(0, 0, 255, 255);
         // Explicitly override with sRGB (must clear parent `cmyk_color`).
-        fline.cmyk_color = None;
+        fline.inherited_rare_mut().cmyk_color = None;
 
         let items = [make_text_item(
             "\n   Typography matters across every single paginated line of a book.",
@@ -3947,15 +3955,16 @@ mod tests {
     #[test]
     fn inline_opacity_scales_cmyk_alpha() {
         let (mut fcx, mut lcx) = test_contexts();
-        let style = ComputedStyle {
+        let mut style = ComputedStyle {
             font_size: Pt(12.0),
             color: Color::rgba(0, 0, 0, 255),
-            cmyk_color: Some(pagedom_css::CmykColor::with_alpha(1.0, 0.0, 0.0, 0.0, 0.8)),
             ..ComputedStyle::default()
         };
+        style.inherited_rare_mut().cmyk_color =
+            Some(pagedom_css::CmykColor::with_alpha(1.0, 0.0, 0.0, 0.0, 0.8));
         let item = InlineItem::Text {
             text: "CMYK".to_owned(),
-            style: style.clone(),
+            style: Arc::new(style.clone()),
             preserve_whitespace: false,
             decorations: ActiveDecorations::default(),
             inline_opacity: 0.5,

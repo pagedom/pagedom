@@ -5,6 +5,7 @@
 //!   `::footnote-call`, `::footnote-marker`, and `counter(footnote)`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pagedom_css::{
     ComputedStyle, ContentItem, ContentValue, Display, LeaderPattern, Pt, StyleTree, VerticalAlign,
@@ -31,7 +32,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub(crate) struct DeferredInlineBlock {
     pub items: Vec<InlineItem>,
-    pub block_style: ComputedStyle,
+    pub block_style: Arc<ComputedStyle>,
     pub apply_text_indent: bool,
     /// `(page_idx, fragment_idx, line_x, line_width)` for each emitted line of this inline block.
     pub placements: Vec<(usize, usize, Pt, Pt)>,
@@ -199,9 +200,11 @@ pub(crate) fn resolve_deferred_toc_lines(
         };
 
         // Shape the right-hand part unwrapped so we know its exact advance.
-        let mut right_block_style = entry.block_style.clone();
+        let mut right_block_style = (*entry.block_style).clone();
         right_block_style.text_align = pagedom_css::TextAlign::Left;
-        right_block_style.text_indent = pagedom_css::TextIndent::default();
+        if right_block_style.inherited_rare.is_some() {
+            right_block_style.inherited_rare_mut().text_indent = pagedom_css::TextIndent::default();
+        }
         let right_lines = shape_inline_items_with_indent(
             right_items,
             &right_block_style,
@@ -223,7 +226,7 @@ pub(crate) fn resolve_deferred_toc_lines(
 
         // Shape the left-hand part within the target line width.
         let (_, _, _, last_line_w) = *entry.placements.last().unwrap();
-        let mut left_block_style = entry.block_style.clone();
+        let mut left_block_style = (*entry.block_style).clone();
         left_block_style.text_align = pagedom_css::TextAlign::Left;
         let left_lines = shape_inline_items_with_indent(
             left_items,
@@ -346,12 +349,15 @@ fn build_aligned_leader_runs(
 ) -> Vec<ShapedGlyphRun> {
     let mut leader_style = style.clone();
     leader_style.text_align = pagedom_css::TextAlign::Left;
-    leader_style.text_indent = pagedom_css::TextIndent::default();
+    if leader_style.inherited_rare.is_some() {
+        leader_style.inherited_rare_mut().text_indent = pagedom_css::TextIndent::default();
+    }
     leader_style.white_space = pagedom_css::WhiteSpace::Pre;
+    let leader_style_arc = Arc::new(leader_style);
 
     let probe_item = InlineItem::Text {
         text: unit.to_owned(),
-        style: leader_style.clone(),
+        style: Arc::clone(&leader_style_arc),
         preserve_whitespace: true,
         decorations,
         inline_opacity,
@@ -361,7 +367,7 @@ fn build_aligned_leader_runs(
     };
     let probe_lines = shape_inline_items_with_indent(
         &[probe_item],
-        &leader_style,
+        &leader_style_arc,
         false,
         Pt(10_000.0),
         font_cx,
@@ -388,7 +394,7 @@ fn build_aligned_leader_runs(
     let repeated = unit.repeat(count);
     let full_item = InlineItem::Text {
         text: repeated,
-        style: leader_style.clone(),
+        style: Arc::clone(&leader_style_arc),
         preserve_whitespace: true,
         decorations,
         inline_opacity,
@@ -398,7 +404,7 @@ fn build_aligned_leader_runs(
     };
     let lines = shape_inline_items_with_indent(
         &[full_item],
-        &leader_style,
+        &leader_style_arc,
         false,
         Pt(10_000.0),
         font_cx,
@@ -427,8 +433,8 @@ fn build_aligned_leader_runs(
 pub(crate) struct FootnoteItem {
     /// Default document-wide 1-based ordinal (overridden if `@page { counter-reset: footnote }` is set).
     pub ordinal: i32,
-    pub call_style: ComputedStyle,
-    pub marker_style: ComputedStyle,
+    pub call_style: Arc<ComputedStyle>,
+    pub marker_style: Arc<ComputedStyle>,
     pub body: BlockNode,
     pub struct_node: Option<StructNodeId>,
 }
@@ -442,25 +448,25 @@ pub(crate) struct CommittedFootnote {
 
 /// Default `::footnote-call` style when no UA/author rule matched.
 #[must_use]
-pub(crate) fn default_footnote_call_style(parent: &ComputedStyle) -> ComputedStyle {
+pub(crate) fn default_footnote_call_style(parent: &ComputedStyle) -> Arc<ComputedStyle> {
     let mut st = parent.clone();
     st.display = Display::Inline;
     st.font_size = Pt((parent.font_size.raw() * 0.75).max(6.0));
     st.vertical_align = VerticalAlign::Super;
-    st.content = ContentValue::Items(vec![ContentItem::Counter {
+    st.paged_mut().content = ContentValue::Items(vec![ContentItem::Counter {
         name: String::from("footnote"),
         style: pagedom_css::CounterStyle::Decimal,
         custom_style: None,
     }]);
-    st
+    Arc::new(st)
 }
 
 /// Default `::footnote-marker` style when no UA/author rule matched.
 #[must_use]
-pub(crate) fn default_footnote_marker_style(fn_style: &ComputedStyle) -> ComputedStyle {
+pub(crate) fn default_footnote_marker_style(fn_style: &ComputedStyle) -> Arc<ComputedStyle> {
     let mut st = fn_style.clone();
     st.display = Display::Inline;
-    st.content = ContentValue::Items(vec![
+    st.paged_mut().content = ContentValue::Items(vec![
         ContentItem::Counter {
             name: String::from("footnote"),
             style: pagedom_css::CounterStyle::Decimal,
@@ -468,7 +474,7 @@ pub(crate) fn default_footnote_marker_style(fn_style: &ComputedStyle) -> Compute
         },
         ContentItem::Literal(String::from(". ")),
     ]);
-    st
+    Arc::new(st)
 }
 
 /// Evaluates `::footnote-call` or `::footnote-marker` `ContentValue` using the active `footnote` counter.
@@ -521,18 +527,18 @@ pub(crate) fn layout_footnote_entry(
     }
 
     let marker_text = eval_footnote_pseudo_text(
-        &item.marker_style.content,
+        item.marker_style.content(),
         effective_ordinal,
         &pagedom_css::CounterStyleRegistry::default(),
     );
     if !marker_text.is_empty() {
-        let mut marker_style = item.marker_style.clone();
+        let mut marker_style = Arc::clone(&item.marker_style);
         if (marker_style.font_size.raw() - 12.0).abs() < 0.01 && area_style.font_size.raw() < 11.9 {
-            marker_style.font_size = area_style.font_size;
+            Arc::make_mut(&mut marker_style).font_size = area_style.font_size;
         }
         let marker_inline = InlineItem::Text {
             text: marker_text,
-            style: marker_style.clone(),
+            style: Arc::clone(&marker_style),
             preserve_whitespace: true,
             decorations: ActiveDecorations::default().merge_with(
                 marker_style.text_decoration,
@@ -561,14 +567,14 @@ pub(crate) fn layout_footnote_entry(
 }
 
 fn apply_default_footnote_font_size(block: &mut BlockNode, target_size: Pt) {
-    block.style.font_size = target_size;
+    Arc::make_mut(&mut block.style).font_size = target_size;
     for child in &mut block.children {
         match child {
             BlockChild::Inline { items, style, .. } => {
-                style.font_size = target_size;
+                Arc::make_mut(style).font_size = target_size;
                 for it in items {
                     if let InlineItem::Text { style: s, .. } = it {
-                        s.font_size = target_size;
+                        Arc::make_mut(s).font_size = target_size;
                     }
                 }
             }
@@ -651,7 +657,7 @@ pub(crate) fn emit_footnote_area(
                 background_layers: bg_layers,
                 borders: area_style.borders,
                 border_radius: area_style.border_radius,
-                box_shadows: area_style.box_shadows.clone(),
+                box_shadows: area_style.box_shadows().to_vec(),
             },
             tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });

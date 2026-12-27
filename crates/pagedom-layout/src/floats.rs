@@ -227,8 +227,8 @@ pub(crate) fn layout_float_box(
 
     let needs_intrinsic = matches!(style.width, SizeValue::Auto)
         || style.width.is_intrinsic()
-        || style.min_width.is_intrinsic()
-        || style.max_width.is_intrinsic();
+        || style.min_width().is_intrinsic()
+        || style.max_width().is_intrinsic();
     let intrinsic_border = if needs_intrinsic {
         let (min_outer, max_outer) = match child {
             BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
@@ -266,10 +266,10 @@ pub(crate) fn layout_float_box(
         max_border.min(avail_border_w).max(min_border).max(1.0)
     };
 
-    if let Some(floor) = resolve_border_w(&style.min_width) {
+    if let Some(floor) = resolve_border_w(style.min_width()) {
         border_box_w = border_box_w.max(floor.max(1.0));
     }
-    if let Some(cap) = resolve_border_w(&style.max_width) {
+    if let Some(cap) = resolve_border_w(style.max_width()) {
         border_box_w = border_box_w.min(cap.max(1.0));
     }
 
@@ -314,15 +314,16 @@ pub(crate) fn layout_float_box(
         }
         BlockChild::Replaced(rep) => {
             let mut stripped = rep.clone();
-            stripped.style.margin.left = Pt::ZERO;
-            stripped.style.margin.right = Pt::ZERO;
-            stripped.style.margin_left_auto = false;
-            stripped.style.margin_right_auto = false;
             let avail_w = Pt((border_box_w - h_chrome).max(1.0));
             let (cw, ch) = resolve_replaced_content_size(rep, avail_w, None);
-            stripped.style.width = SizeValue::Length(cw);
-            stripped.style.height = SizeValue::Length(ch);
-            stripped.style.box_sizing = BoxSizing::ContentBox;
+            let s = std::sync::Arc::make_mut(&mut stripped.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(cw);
+            s.height = SizeValue::Length(ch);
+            s.box_sizing = BoxSizing::ContentBox;
             let (rh, rfrags) = layout_replaced_unpaginated(&stripped, Pt::ZERO, Pt(border_box_w));
             if let Some(id) = &rep.id {
                 outputs.anchors.push((id.clone(), Pt::ZERO, Pt::ZERO));
@@ -343,22 +344,24 @@ pub(crate) fn layout_float_box(
         }
         BlockChild::Table(table) => {
             let mut stripped = table.clone();
-            stripped.style.margin.left = Pt::ZERO;
-            stripped.style.margin.right = Pt::ZERO;
-            stripped.style.margin_left_auto = false;
-            stripped.style.margin_right_auto = false;
-            stripped.style.width = SizeValue::Length(Pt(border_box_w));
-            stripped.style.box_sizing = BoxSizing::BorderBox;
+            let s = std::sync::Arc::make_mut(&mut stripped.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(Pt(border_box_w));
+            s.box_sizing = BoxSizing::BorderBox;
             layout_unpaginated_table(&stripped, Pt::ZERO, Pt(border_box_w), font_cx, layout_cx)
         }
         BlockChild::FlexGrid(fg) => {
             let mut stripped = (**fg).clone();
-            stripped.style.margin.left = Pt::ZERO;
-            stripped.style.margin.right = Pt::ZERO;
-            stripped.style.margin_left_auto = false;
-            stripped.style.margin_right_auto = false;
-            stripped.style.width = SizeValue::Length(Pt(border_box_w));
-            stripped.style.box_sizing = BoxSizing::BorderBox;
+            let s = std::sync::Arc::make_mut(&mut stripped.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(Pt(border_box_w));
+            s.box_sizing = BoxSizing::BorderBox;
             layout_unpaginated_flex_grid(&stripped, Pt::ZERO, Pt(border_box_w), font_cx, layout_cx)
         }
         BlockChild::RunningElement { .. } | BlockChild::Inline { .. } => return None,

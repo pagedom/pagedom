@@ -86,33 +86,33 @@ pub(crate) fn child_style(child: &BlockChild) -> Option<&ComputedStyle> {
 #[must_use]
 pub(crate) fn creates_stacking_context(style: &ComputedStyle) -> bool {
     let positioned = matches!(
-        style.position,
+        style.position(),
         Position::Relative | Position::Absolute | Position::Fixed
     );
-    (positioned && style.z_index != ZIndex::Auto)
+    (positioned && style.z_index() != ZIndex::Auto)
         || style.opacity < 1.0
         || style.has_transform()
-        || !style.filters.is_empty()
-        || style.mix_blend_mode != pagedom_css::MixBlendMode::Normal
+        || !style.filters().is_empty()
+        || style.mix_blend_mode() != pagedom_css::MixBlendMode::Normal
 }
 
 /// Computes the visual `(dx, dy)` offset for `position: relative` against containing-block size.
 #[must_use]
 pub(crate) fn resolve_relative_offset(style: &ComputedStyle, cb_w: Pt, cb_h: Pt) -> (f32, f32) {
-    if style.position != Position::Relative {
+    if *style.position() != Position::Relative {
         return (0.0, 0.0);
     }
     let dx = style
-        .left
+        .left()
         .resolve(cb_w)
         .map(Pt::raw)
-        .or_else(|| style.right.resolve(cb_w).map(|r| -r.raw()))
+        .or_else(|| style.right().resolve(cb_w).map(|r| -r.raw()))
         .unwrap_or(0.0);
     let dy = style
-        .top
+        .top()
         .resolve(cb_h)
         .map(Pt::raw)
-        .or_else(|| style.bottom.resolve(cb_h).map(|b| -b.raw()))
+        .or_else(|| style.bottom().resolve(cb_h).map(|b| -b.raw()))
         .unwrap_or(0.0);
     (dx, dy)
 }
@@ -149,15 +149,15 @@ pub(crate) fn layout_out_of_flow_box(
         return (0, Vec::new(), PositionedOutputs::default());
     };
 
-    let z_index = match style.z_index {
+    let z_index = match style.z_index() {
         ZIndex::Auto => 0,
         ZIndex::Integer(z) => z,
     };
 
-    let left = style.left.resolve(cb.width).map(Pt::raw);
-    let right = style.right.resolve(cb.width).map(Pt::raw);
-    let top = style.top.resolve(cb.height).map(Pt::raw);
-    let bottom = style.bottom.resolve(cb.height).map(Pt::raw);
+    let left = style.left().resolve(cb.width).map(Pt::raw);
+    let right = style.right().resolve(cb.width).map(Pt::raw);
+    let top = style.top().resolve(cb.height).map(Pt::raw);
+    let bottom = style.bottom().resolve(cb.height).map(Pt::raw);
 
     let bw = style.borders.widths();
     let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
@@ -174,8 +174,8 @@ pub(crate) fn layout_out_of_flow_box(
     let needs_intrinsic = (matches!(style.width, SizeValue::Auto)
         && !(left.is_some() && right.is_some()))
         || style.width.is_intrinsic()
-        || style.min_width.is_intrinsic()
-        || style.max_width.is_intrinsic();
+        || style.min_width().is_intrinsic()
+        || style.max_width().is_intrinsic();
     let intrinsic_border = if needs_intrinsic {
         let (min_outer, max_outer) = match child {
             BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
@@ -216,18 +216,18 @@ pub(crate) fn layout_out_of_flow_box(
         max_border.min(avail_w).max(min_border).max(1.0)
     };
 
-    if let Some(floor) = resolve_border_w(&style.min_width) {
+    if let Some(floor) = resolve_border_w(style.min_width()) {
         border_box_w = border_box_w.max(floor.max(1.0));
     }
-    if let Some(cap) = resolve_border_w(&style.max_width) {
+    if let Some(cap) = resolve_border_w(style.max_width()) {
         border_box_w = border_box_w.min(cap.max(1.0));
     }
 
     // 2. Resolve horizontal border-box X coordinate.
     let border_box_x = if let (Some(l), Some(r)) = (left, right) {
-        if style.margin_left_auto && style.margin_right_auto {
+        if style.margin_left_auto() && style.margin_right_auto() {
             cb.x.raw() + l + ((cb.width.raw() - l - r - border_box_w) * 0.5)
-        } else if style.margin_left_auto {
+        } else if style.margin_left_auto() {
             cb.x.raw() + cb.width.raw() - r - style.margin.right.raw() - border_box_w
         } else {
             cb.x.raw() + l + style.margin.left.raw()
@@ -256,12 +256,13 @@ pub(crate) fn layout_out_of_flow_box(
         ),
         BlockChild::Table(table) => {
             let mut stripped = table.clone();
-            stripped.style.margin.left = Pt::ZERO;
-            stripped.style.margin.right = Pt::ZERO;
-            stripped.style.margin_left_auto = false;
-            stripped.style.margin_right_auto = false;
-            stripped.style.width = SizeValue::Length(Pt(border_box_w));
-            stripped.style.box_sizing = BoxSizing::BorderBox;
+            let s = std::sync::Arc::make_mut(&mut stripped.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(Pt(border_box_w));
+            s.box_sizing = BoxSizing::BorderBox;
             layout_unpaginated_table(
                 &stripped,
                 Pt(border_box_x),
@@ -272,19 +273,20 @@ pub(crate) fn layout_out_of_flow_box(
         }
         BlockChild::FlexGrid(fg) => {
             let mut stripped = (**fg).clone();
-            stripped.style.margin.left = Pt::ZERO;
-            stripped.style.margin.right = Pt::ZERO;
-            stripped.style.margin_left_auto = false;
-            stripped.style.margin_right_auto = false;
-            stripped.style.width = SizeValue::Length(Pt(border_box_w));
-            stripped.style.box_sizing = BoxSizing::BorderBox;
+            let s = std::sync::Arc::make_mut(&mut stripped.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(Pt(border_box_w));
+            s.box_sizing = BoxSizing::BorderBox;
             if let Some(h) =
                 resolve_vertical_size(&style.height, cb.height, style.box_sizing, v_chrome)
             {
-                stripped.style.height = SizeValue::Length(Pt(h));
+                s.height = SizeValue::Length(Pt(h));
             } else if let (Some(t), Some(b)) = (top, bottom) {
                 let stretched = (cb.height.raw() - t - b - margin_v).max(v_chrome);
-                stripped.style.height = SizeValue::Length(Pt(stretched));
+                s.height = SizeValue::Length(Pt(stretched));
             }
             layout_unpaginated_flex_grid(
                 &stripped,
@@ -296,18 +298,19 @@ pub(crate) fn layout_out_of_flow_box(
         }
         BlockChild::Replaced(rep) => {
             let mut stripped = rep.clone();
-            stripped.style.margin.left = Pt::ZERO;
-            stripped.style.margin.right = Pt::ZERO;
-            stripped.style.margin_left_auto = false;
-            stripped.style.margin_right_auto = false;
             let avail_w = Pt((border_box_w - h_chrome).max(1.0));
             let explicit_h =
                 resolve_vertical_size(&style.height, cb.height, style.box_sizing, v_chrome)
                     .map(|h| Pt((h - v_chrome).max(1.0)));
             let (cw, ch) = resolve_replaced_content_size(rep, avail_w, explicit_h);
-            stripped.style.width = SizeValue::Length(cw);
-            stripped.style.height = SizeValue::Length(ch);
-            stripped.style.box_sizing = BoxSizing::ContentBox;
+            let s = std::sync::Arc::make_mut(&mut stripped.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(cw);
+            s.height = SizeValue::Length(ch);
+            s.box_sizing = BoxSizing::ContentBox;
             let (rh, rfrags) =
                 layout_replaced_unpaginated(&stripped, Pt(border_box_x), Pt(border_box_w));
             if let Some(id) = &rep.id {
@@ -343,12 +346,12 @@ pub(crate) fn layout_out_of_flow_box(
         natural_h
     };
     if let Some(min_h) =
-        resolve_vertical_size(&style.min_height, cb.height, style.box_sizing, v_chrome)
+        resolve_vertical_size(style.min_height(), cb.height, style.box_sizing, v_chrome)
     {
         border_box_h = border_box_h.max(min_h);
     }
     if let Some(max_h) =
-        resolve_vertical_size(&style.max_height, cb.height, style.box_sizing, v_chrome)
+        resolve_vertical_size(style.max_height(), cb.height, style.box_sizing, v_chrome)
     {
         border_box_h = border_box_h.min(max_h);
     }
@@ -356,9 +359,9 @@ pub(crate) fn layout_out_of_flow_box(
 
     // 5. Resolve vertical border-box Y coordinate.
     let border_box_y = if let (Some(t), Some(b)) = (top, bottom) {
-        if style.margin_top_auto && style.margin_bottom_auto {
+        if style.margin_top_auto() && style.margin_bottom_auto() {
             cb.y.raw() + t + ((cb.height.raw() - t - b - border_box_h) * 0.5)
-        } else if style.margin_top_auto {
+        } else if style.margin_top_auto() {
             cb.y.raw() + cb.height.raw() - b - style.margin.bottom.raw() - border_box_h
         } else {
             cb.y.raw() + t + style.margin.top.raw()
@@ -416,9 +419,9 @@ fn layout_positioned_block(
     let mut normal_children: Vec<BlockChild> = Vec::with_capacity(block.children.len());
     let mut nested_absolutes: Vec<(usize, BlockChild)> = Vec::new();
     for (idx, ch) in block.children.iter().enumerate() {
-        if child_style(ch).is_some_and(|s| s.position == Position::Absolute) {
+        if child_style(ch).is_some_and(|s| *s.position() == Position::Absolute) {
             nested_absolutes.push((idx, ch.clone()));
-        } else if child_style(ch).is_some_and(|s| s.position == Position::Fixed) {
+        } else if child_style(ch).is_some_and(|s| *s.position() == Position::Fixed) {
             // Nested fixed elements are handled at document level.
         } else {
             normal_children.push(ch.clone());
@@ -440,11 +443,11 @@ fn layout_positioned_block(
         } else {
             resolve_block_target_height(style, natural_h, v_chrome)
         };
-    if let Some(min_h) = resolve_vertical_size(&style.min_height, cb_h, style.box_sizing, v_chrome)
+    if let Some(min_h) = resolve_vertical_size(style.min_height(), cb_h, style.box_sizing, v_chrome)
     {
         box_h = box_h.max(min_h);
     }
-    if let Some(max_h) = resolve_vertical_size(&style.max_height, cb_h, style.box_sizing, v_chrome)
+    if let Some(max_h) = resolve_vertical_size(style.max_height(), cb_h, style.box_sizing, v_chrome)
     {
         box_h = box_h.min(max_h);
     }

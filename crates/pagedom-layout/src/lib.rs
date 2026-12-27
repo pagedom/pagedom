@@ -970,13 +970,13 @@ pub(crate) fn record_container_box(
     content_width: Pt,
     content_height: Pt,
 ) {
-    if style.container_type == pagedom_css::ContainerType::Normal {
+    if style.container_type() == pagedom_css::ContainerType::Normal {
         return;
     }
     let Some(id) = node_id else {
         return;
     };
-    let h = match style.container_type {
+    let h = match style.container_type() {
         pagedom_css::ContainerType::InlineSize => Pt::ZERO,
         pagedom_css::ContainerType::Size => Pt(content_height.raw().max(0.0)),
         pagedom_css::ContainerType::Normal => return,
@@ -990,12 +990,12 @@ pub(crate) fn record_container_box(
 
 fn has_nested_query_containers(doc: &Document, style_tree: &StyleTree) -> bool {
     for node_id in doc.descendants(doc.root()) {
-        if style_tree.get(node_id).container_type == pagedom_css::ContainerType::Normal {
+        if style_tree.get(node_id).container_type() == pagedom_css::ContainerType::Normal {
             continue;
         }
         let mut cursor = doc.get(node_id).parent;
         while let Some(anc) = cursor {
-            if style_tree.get(anc).container_type != pagedom_css::ContainerType::Normal {
+            if style_tree.get(anc).container_type() != pagedom_css::ContainerType::Normal {
                 return true;
             }
             cursor = doc.get(anc).parent;

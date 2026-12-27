@@ -68,8 +68,8 @@ impl ColumnHeightSchedule {
 /// Returns `true` when `style` establishes a CSS multi-column container.
 #[must_use]
 pub fn is_multicol(style: &ComputedStyle) -> bool {
-    matches!(style.column_count, ColumnCount::Count(_))
-        || matches!(style.column_width, ColumnWidth::Length(_))
+    matches!(style.column_count(), ColumnCount::Count(_))
+        || matches!(style.column_width(), ColumnWidth::Length(_))
 }
 
 /// Computes `(used_column_count, used_column_width, column_gap)` per CSS Multi-column Layout Level 1 §3.4.
@@ -77,11 +77,11 @@ pub fn is_multicol(style: &ComputedStyle) -> bool {
 pub fn resolve_column_geometry(style: &ComputedStyle, available_width: Pt) -> ColumnGeometry {
     let avail = available_width.raw().max(1.0);
     let gap = style
-        .column_gap
+        .column_gap()
         .resolve(available_width)
         .map_or(0.0, |p| p.raw().max(0.0));
 
-    let raw_count = match (style.column_count, style.column_width) {
+    let raw_count = match (style.column_count(), style.column_width()) {
         (ColumnCount::Auto, ColumnWidth::Auto) => 1_usize,
         (ColumnCount::Auto, ColumnWidth::Length(w)) => {
             let cw = w.raw();
@@ -142,7 +142,7 @@ fn partition_segments(children: &[BlockChild]) -> Vec<MulticolSegment<'_>> {
     let mut run_start = 0_usize;
 
     for (idx, child) in children.iter().enumerate() {
-        let is_span_all = child_style(child).is_some_and(|s| s.column_span == ColumnSpan::All);
+        let is_span_all = child_style(child).is_some_and(|s| s.column_span() == ColumnSpan::All);
         if is_span_all {
             if run_start < idx {
                 segments.push(MulticolSegment::Columns(&children[run_start..idx]));
@@ -370,7 +370,7 @@ pub(crate) fn layout_multicol_children(
                 };
 
                 // Balance columns on the final (or only) band when `column-fill: balance`.
-                if style.column_fill == ColumnFill::Balance && !result.pages.is_empty() {
+                if style.column_fill() == ColumnFill::Balance && !result.pages.is_empty() {
                     let total_cols = result.pages.len();
                     let full_bands = (total_cols - 1) / geom.count;
                     let last_band_start = full_bands * geom.count;
@@ -497,7 +497,7 @@ pub(crate) fn layout_multicol_children(
                     }
 
                     // Draw vertical `column-rule` centered in each gap between adjacent occupied columns.
-                    if band_count >= 2 && style.column_rule.effective_width().raw() > 0.0 {
+                    if band_count >= 2 && style.column_rule().effective_width().raw() > 0.0 {
                         for slot in 0..(band_count - 1) {
                             let col_x = column_slot_x(content_x, content_width, geom, slot, is_rtl);
                             let gap_center_x = if is_rtl {
@@ -507,8 +507,8 @@ pub(crate) fn layout_multicol_children(
                             };
                             emit_column_rule(
                                 &mut paginator.current_page_mut().fragments,
-                                style.column_rule,
-                                style.cmyk_column_rule_color,
+                                style.column_rule(),
+                                style.cmyk_column_rule_color(),
                                 gap_center_x,
                                 band_top_y,
                                 band_h,
@@ -545,25 +545,23 @@ mod tests {
 
     #[test]
     fn resolves_column_geometry_per_w3c_spec() {
-        let mut s = ComputedStyle {
-            column_count: ColumnCount::Count(3),
-            column_gap: SizeValue::Length(Pt(12.0)),
-            ..ComputedStyle::default()
-        };
+        let mut s = ComputedStyle::default();
+        s.multicol_mut().column_count = ColumnCount::Count(3);
+        s.flex_mut().column_gap = SizeValue::Length(Pt(12.0));
         let g = resolve_column_geometry(&s, Pt(324.0));
         assert_eq!(g.count, 3);
         assert!((g.column_width - 100.0).abs() < 1e-3);
         assert!((g.column_gap - 12.0).abs() < 1e-3);
 
         // `column-width` caps column count when width cannot fit all requested columns.
-        s.column_width = ColumnWidth::Length(Pt(160.0));
+        s.multicol_mut().column_width = ColumnWidth::Length(Pt(160.0));
         let g2 = resolve_column_geometry(&s, Pt(324.0));
         assert_eq!(g2.count, 1);
         assert!((g2.column_width - 324.0).abs() < 1e-3);
 
         // `column-count: auto` derives count from `column-width`.
-        s.column_count = ColumnCount::Auto;
-        s.column_width = ColumnWidth::Length(Pt(100.0));
+        s.multicol_mut().column_count = ColumnCount::Auto;
+        s.multicol_mut().column_width = ColumnWidth::Length(Pt(100.0));
         let g3 = resolve_column_geometry(&s, Pt(324.0));
         assert_eq!(g3.count, 3);
         assert!((g3.column_width - 100.0).abs() < 1e-3);
@@ -681,19 +679,15 @@ mod tests {
 
     #[test]
     fn caps_extreme_column_count_and_tiny_column_width() {
-        let s1 = ComputedStyle {
-            column_count: ColumnCount::Count(u16::MAX),
-            ..ComputedStyle::default()
-        };
+        let mut s1 = ComputedStyle::default();
+        s1.multicol_mut().column_count = ColumnCount::Count(u16::MAX);
         assert_eq!(
             resolve_column_geometry(&s1, Pt(500.0)).count,
             MAX_COLUMN_COUNT
         );
 
-        let s2 = ComputedStyle {
-            column_width: ColumnWidth::Length(Pt(0.01)),
-            ..ComputedStyle::default()
-        };
+        let mut s2 = ComputedStyle::default();
+        s2.multicol_mut().column_width = ColumnWidth::Length(Pt(0.01));
         assert_eq!(
             resolve_column_geometry(&s2, Pt(500.0)).count,
             MAX_COLUMN_COUNT

@@ -7,6 +7,8 @@
 //! - Fragmentation-first pagination with repeating `<thead>` and `<tfoot>`, rowspan-safe
 //!   atomic row clusters, `<caption>`, and nested blocks/tables inside cells.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::resources::AssetContext;
 
 use pagedom_css::{
@@ -37,11 +39,16 @@ const MAX_COLSPAN: usize = 1000;
 /// Maximum HTML5 `rowspan` value per WHATWG table processing model.
 const MAX_ROWSPAN: usize = 65_534;
 
+fn default_style_arc() -> Arc<ComputedStyle> {
+    static DEFAULT: OnceLock<Arc<ComputedStyle>> = OnceLock::new();
+    Arc::clone(DEFAULT.get_or_init(|| Arc::new(ComputedStyle::default())))
+}
+
 /// A parsed and grid-assigned HTML table ready for sizing and pagination.
 #[derive(Debug, Clone)]
 pub(crate) struct TableNode {
     pub id: Option<String>,
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
     pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub top_captions: Vec<BlockNode>,
     pub bottom_captions: Vec<BlockNode>,
@@ -63,7 +70,7 @@ pub(crate) struct TableCol {
 /// A table row group (`<thead>`, `<tbody>`, `<tfoot>`, or anonymous group).
 #[derive(Debug, Clone)]
 pub(crate) struct TableSection {
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
     pub rows: Vec<TableRow>,
     pub cells: Vec<TableCell>,
     /// Occupancy matrix `grid[row][col] -> Option<cell_index_in_section>`.
@@ -73,7 +80,7 @@ pub(crate) struct TableSection {
 /// A single `<tr>` row within a [`TableSection`].
 #[derive(Debug, Clone)]
 pub(crate) struct TableRow {
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
 }
 
 /// A positioned `<td>` / `<th>` cell inside its enclosing [`TableSection`].
@@ -83,19 +90,19 @@ pub(crate) struct TableCell {
     pub col: usize,
     pub rowspan: usize,
     pub colspan: usize,
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
     pub content: BlockNode,
 }
 
 struct RawRow {
-    style: ComputedStyle,
+    style: Arc<ComputedStyle>,
     cells: Vec<RawCell>,
 }
 
 struct RawCell {
     colspan: usize,
     rowspan: usize, // 0 means "span remaining rows in section"
-    style: ComputedStyle,
+    style: Arc<ComputedStyle>,
     content: BlockNode,
 }
 
@@ -111,7 +118,7 @@ pub(crate) fn build_table_node(
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> TableNode {
-    let mut table_style = style_tree.get(table_id).clone();
+    let mut table_style = style_tree.get_arc(table_id);
     apply_html_width_attr(doc, table_id, &mut table_style);
     let id = doc
         .element(table_id)
@@ -267,7 +274,7 @@ pub(crate) fn build_table_node(
                         tag_map,
                     );
                     loose_rows.push(RawRow {
-                        style: ComputedStyle::default(),
+                        style: default_style_arc(),
                         cells: vec![cell],
                     });
                 }
@@ -376,7 +383,7 @@ fn collect_col(
     parent_group: Option<&ComputedStyle>,
     out_cols: &mut Vec<TableCol>,
 ) {
-    let mut style = style_tree.get(col_id).clone();
+    let mut style = style_tree.get_arc(col_id);
     apply_html_width_attr(doc, col_id, &mut style);
     let bg = if style.background_color.a > 0 {
         style.background_color
@@ -426,7 +433,7 @@ fn build_section(
         LooseCell(NodeId, Option<&'a str>),
     }
 
-    let section_style = style_tree.get(section_id).clone();
+    let section_style = style_tree.get_arc(section_id);
 
     fn collect_section_items<'a>(
         doc: &'a Document,
@@ -526,7 +533,7 @@ fn build_section(
                 SectionItem::Row(child_id, row_href) => {
                     if !loose_cells.is_empty() {
                         raw_rows.push(RawRow {
-                            style: ComputedStyle::default(),
+                            style: default_style_arc(),
                             cells: std::mem::take(&mut loose_cells),
                         });
                     }
@@ -555,7 +562,7 @@ fn build_section(
         }
         if !loose_cells.is_empty() {
             raw_rows.push(RawRow {
-                style: ComputedStyle::default(),
+                style: default_style_arc(),
                 cells: loose_cells,
             });
         }
@@ -570,7 +577,7 @@ fn flush_loose_rows(loose_rows: &mut Vec<RawRow>, body_sections: &mut Vec<TableS
         return;
     }
     let rows = std::mem::take(loose_rows);
-    body_sections.push(assign_section_grid(ComputedStyle::default(), rows));
+    body_sections.push(assign_section_grid(default_style_arc(), rows));
 }
 
 #[allow(clippy::items_after_statements)]
@@ -583,7 +590,7 @@ fn build_raw_row(
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> RawRow {
-    let style = style_tree.get(row_id).clone();
+    let style = style_tree.get_arc(row_id);
     let mut cells = Vec::new();
     #[allow(clippy::too_many_arguments)]
     fn collect_row_cells(
@@ -661,7 +668,7 @@ fn build_raw_cell(
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> RawCell {
-    let mut style = style_tree.get(cell_id).clone();
+    let mut style = style_tree.get_arc(cell_id);
     apply_html_width_attr(doc, cell_id, &mut style);
 
     let (colspan, rowspan) = doc.element(cell_id).map_or((1, 1), |el| {
@@ -699,7 +706,7 @@ fn build_raw_cell(
 ///
 /// `rowspan` is strictly bounded to the section, and `rowspan == 0` spans to
 /// the final row of the section.
-fn assign_section_grid(section_style: ComputedStyle, raw_rows: Vec<RawRow>) -> TableSection {
+fn assign_section_grid(section_style: Arc<ComputedStyle>, raw_rows: Vec<RawRow>) -> TableSection {
     let row_count = raw_rows.len();
     let mut rows = Vec::with_capacity(row_count);
     let mut cells = Vec::new();
@@ -765,7 +772,7 @@ fn parse_rowspan(s: &str) -> Option<usize> {
     s.trim().parse().ok()
 }
 
-fn apply_html_width_attr(doc: &Document, node_id: NodeId, style: &mut ComputedStyle) {
+fn apply_html_width_attr(doc: &Document, node_id: NodeId, style: &mut Arc<ComputedStyle>) {
     if style.width != SizeValue::Auto {
         return;
     }
@@ -778,28 +785,35 @@ fn apply_html_width_attr(doc: &Document, node_id: NodeId, style: &mut ComputedSt
     if raw.is_empty() {
         return;
     }
-    if let Some(pct_str) = raw.strip_suffix('%') {
-        if let Ok(pct) = pct_str.trim().parse::<f32>()
-            && pct >= 0.0
-        {
-            style.width = SizeValue::Percent(pct);
-        }
+    let parsed = if let Some(pct_str) = raw.strip_suffix('%') {
+        pct_str
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|&pct| pct >= 0.0)
+            .map(SizeValue::Percent)
     } else if let Some(px_str) = raw.strip_suffix("px") {
-        if let Ok(px) = px_str.trim().parse::<f32>()
-            && px >= 0.0
-        {
-            style.width = SizeValue::Length(Pt::from_px(px));
-        }
+        px_str
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|&px| px >= 0.0)
+            .map(|px| SizeValue::Length(Pt::from_px(px)))
     } else if let Some(pt_str) = raw.strip_suffix("pt") {
-        if let Ok(pt) = pt_str.trim().parse::<f32>()
-            && pt >= 0.0
-        {
-            style.width = SizeValue::Length(Pt(pt));
-        }
-    } else if let Ok(px) = raw.parse::<f32>()
-        && px >= 0.0
-    {
-        style.width = SizeValue::Length(Pt::from_px(px));
+        pt_str
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|&pt| pt >= 0.0)
+            .map(|pt| SizeValue::Length(Pt(pt)))
+    } else {
+        raw.parse::<f32>()
+            .ok()
+            .filter(|&px| px >= 0.0)
+            .map(|px| SizeValue::Length(Pt::from_px(px)))
+    };
+    if let Some(width) = parsed {
+        Arc::make_mut(style).width = width;
     }
 }
 
@@ -1294,10 +1308,10 @@ fn resolve_table_horizontal_geometry(
         };
 
     // Horizontal alignment honoring `margin-left: auto` / `margin-right: auto`.
-    let table_x = if table.style.margin_left_auto && table.style.margin_right_auto {
+    let table_x = if table.style.margin_left_auto() && table.style.margin_right_auto() {
         let slack = (container_width.raw() - resolved_table_w).max(0.0);
         Pt(container_x.raw() + slack * 0.5)
-    } else if table.style.margin_left_auto {
+    } else if table.style.margin_left_auto() {
         let right_edge = container_x.raw() + container_width.raw() - table.style.margin.right.raw();
         Pt((right_edge - resolved_table_w).max(container_x.raw()))
     } else {
@@ -1851,7 +1865,7 @@ pub(crate) fn layout_unpaginated_children(
             }
             BlockChild::Block(block) => {
                 if matches!(
-                    block.style.position,
+                    block.style.position(),
                     pagedom_css::Position::Absolute | pagedom_css::Position::Fixed
                 ) {
                     continue;
@@ -1891,7 +1905,7 @@ pub(crate) fn layout_unpaginated_children(
                     natural_box_h,
                     top_chrome + bottom_chrome,
                 );
-                if block.style.container_type != pagedom_css::ContainerType::Normal {
+                if block.style.container_type() != pagedom_css::ContainerType::Normal {
                     let content_h = Pt((box_h - top_chrome - bottom_chrome).max(0.0));
                     crate::record_container_box(block.node_id, &block.style, inner_w, content_h);
                 }
@@ -1899,14 +1913,14 @@ pub(crate) fn layout_unpaginated_children(
                 translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
 
                 // Resolve `position: absolute` children if this unpaginated block is `position: relative`.
-                if block.style.position == pagedom_css::Position::Relative {
+                if *block.style.position() == pagedom_css::Position::Relative {
                     let abs_children: Vec<(usize, &BlockChild)> = block
                         .children
                         .iter()
                         .enumerate()
                         .filter(|(_, c)| {
                             crate::positioned::child_style(c)
-                                .is_some_and(|s| s.position == pagedom_css::Position::Absolute)
+                                .is_some_and(|s| *s.position() == pagedom_css::Position::Absolute)
                         })
                         .collect();
                     if !abs_children.is_empty() {
@@ -1966,7 +1980,7 @@ pub(crate) fn layout_unpaginated_children(
                     inner_frags,
                     &mut box_frags,
                 );
-                if block.style.position == pagedom_css::Position::Relative {
+                if *block.style.position() == pagedom_css::Position::Relative {
                     let (dx, dy) =
                         crate::positioned::resolve_relative_offset(&block.style, width, Pt(box_h));
                     if dx != 0.0 || dy != 0.0 {
@@ -2760,7 +2774,7 @@ fn emit_table_slice(
                     background_layers: table.background_layers.clone(),
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
-                    box_shadows: table.style.box_shadows.clone(),
+                    box_shadows: table.style.box_shadows().to_vec(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -2794,7 +2808,7 @@ fn emit_table_slice(
                 background_layers: table.background_layers.clone(),
                 borders,
                 border_radius: table.style.border_radius,
-                box_shadows: table.style.box_shadows.clone(),
+                box_shadows: table.style.box_shadows().to_vec(),
             },
             tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
@@ -2931,7 +2945,7 @@ fn emit_table_slice(
                 if cell.style.visibility == pagedom_css::Visibility::Visible
                     && (cell.style.background_color.a > 0
                         || !cell.content.background_layers.is_empty()
-                        || !cell.style.box_shadows.is_empty())
+                        || !cell.style.box_shadows().is_empty())
                 {
                     out_fragments.push(Fragment {
                         rect: Rect {
@@ -2945,7 +2959,7 @@ fn emit_table_slice(
                             background_layers: cell.content.background_layers.clone(),
                             borders: Borders::default(),
                             border_radius: CornerRadii::default(),
-                            box_shadows: cell.style.box_shadows.clone(),
+                            box_shadows: cell.style.box_shadows().to_vec(),
                         },
                         tag: FragmentTag::Artifact(ArtifactKind::Layout),
                     });
@@ -2967,7 +2981,7 @@ fn emit_table_slice(
                         background_layers: cell.content.background_layers.clone(),
                         borders: cell.style.borders,
                         border_radius: cell.style.border_radius,
-                        box_shadows: cell.style.box_shadows.clone(),
+                        box_shadows: cell.style.box_shadows().to_vec(),
                     },
                     tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 });
@@ -3185,7 +3199,7 @@ pub(crate) fn layout_table_paginated(
     let matches_page_box = (container_x.raw() - initial_ox.raw()).abs() < 0.05
         && (container_width.raw() - initial_cw.raw()).abs() < 0.05;
 
-    let switched = paginator.switch_page_name(table.style.page.as_deref())?;
+    let switched = paginator.switch_page_name(table.style.page())?;
     paginator.apply_forced_break(table.style.break_before)?;
     if (switched || table.style.break_before.is_forced()) && matches_page_box {
         container_x = paginator.current_page().style.margin.left;

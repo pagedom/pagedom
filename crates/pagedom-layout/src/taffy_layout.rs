@@ -7,6 +7,7 @@
 
 use crate::resources::AssetContext;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use pagedom_css::{
     AlignContent as CssAlignContent, AlignItems as CssAlignItems, AlignSelf as CssAlignSelf,
@@ -51,7 +52,7 @@ use crate::{Fragment, FragmentKind, FragmentTag, LayoutError, Rect, ResolvedBack
 pub(crate) struct FlexGridNode {
     pub id: Option<String>,
     pub node_id: Option<NodeId>,
-    pub style: ComputedStyle,
+    pub style: Arc<ComputedStyle>,
     pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub children: Vec<FlexGridItem>,
 }
@@ -97,7 +98,7 @@ pub(crate) fn build_flex_grid_node(
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> FlexGridNode {
-    let style = style_tree.get(elem_id).clone();
+    let style = style_tree.get_arc(elem_id);
     let background_layers = resolve_background_layers(&style, assets);
     let container_tag = tag_map.tag_for(elem_id);
     let el_data = doc.element(elem_id);
@@ -110,11 +111,11 @@ pub(crate) fn build_flex_grid_node(
     let mut pending_text: Vec<InlineItem> = Vec::new();
     let mut pseudo_counters = CounterEnv::default();
 
-    if let Some(before) = style_tree.before_style(elem_id)
+    if let Some(before) = style_tree.before_style_arc(elem_id)
         && let Some(block) = build_pseudo_block(
             doc,
             elem_id,
-            before,
+            &before,
             container_tag,
             assets,
             &mut pseudo_counters,
@@ -221,7 +222,7 @@ pub(crate) fn build_flex_grid_node(
                     }
                 }
                 NodeData::Text(raw) if preserve_ws || !raw.trim().is_empty() => {
-                    let text_style = style_tree.get(child_id).clone();
+                    let text_style = style_tree.get_arc(child_id);
                     let struct_node = match tag_map.tag_for(child_id) {
                         FragmentTag::Struct(sid) => Some(sid),
                         _ => None,
@@ -263,11 +264,11 @@ pub(crate) fn build_flex_grid_node(
     );
     flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
 
-    if let Some(after) = style_tree.after_style(elem_id)
+    if let Some(after) = style_tree.after_style_arc(elem_id)
         && let Some(block) = build_pseudo_block(
             doc,
             elem_id,
-            after,
+            &after,
             container_tag,
             assets,
             &mut pseudo_counters,
@@ -277,7 +278,7 @@ pub(crate) fn build_flex_grid_node(
     }
 
     // Stable sort by CSS `order` property (default 0 preserves DOM order).
-    children.sort_by_key(|item| item.style().order);
+    children.sort_by_key(|item| item.style().order());
 
     FlexGridNode {
         id: el_data.and_then(|e| e.id()).map(ToString::to_string),
@@ -325,11 +326,12 @@ fn flush_anonymous_text_item(
             ..ComputedStyle::default()
         };
         anon_style.display = CssDisplay::Block;
+        let anon_style = Arc::new(anon_style);
         out.push(FlexGridItem::Block(BlockNode {
             id: None,
             node_id: None,
             tag: container_tag,
-            style: anon_style.clone(),
+            style: Arc::clone(&anon_style),
             background_layers: Vec::new(),
             list_marker: None,
             is_hr: false,
@@ -550,7 +552,7 @@ fn build_taffy_subtree<'a>(
         Some(Pt((root_border_box_width.raw() - h_chrome).max(0.0)))
     };
 
-    let parent_areas = &node.style.grid_template_areas;
+    let parent_areas = node.style.grid_template_areas();
     let mut child_ids = Vec::with_capacity(node.children.len());
     for item in &node.children {
         let id = match item {
@@ -562,7 +564,7 @@ fn build_taffy_subtree<'a>(
                     content_ref_width.unwrap_or(root_border_box_width),
                 );
                 if !parent_areas.areas.is_empty()
-                    && nested.style.grid_area.is_some()
+                    && nested.style.grid_area().is_some()
                     && let Ok(existing) = tree.style(nested_id).cloned()
                 {
                     let mut patched = existing;
@@ -778,7 +780,7 @@ fn measure_taffy_leaf(
                 .unwrap_or(replaced.natural_height)
                 .raw()
                 .max(1.0);
-            let ratio = replaced.style.aspect_ratio.unwrap_or(nat_w / nat_h);
+            let ratio = replaced.style.aspect_ratio().unwrap_or(nat_w / nat_h);
 
             let bw = replaced.style.borders.widths();
             let h_inset = bw.horizontal().raw() + replaced.style.padding.horizontal().raw();
@@ -797,7 +799,7 @@ fn measure_taffy_leaf(
                         let avail = avail.max(0.0);
                         if nat_w > avail
                             && avail > 0.0
-                            && !matches!(replaced.style.max_width, SizeValue::Auto)
+                            && !matches!(replaced.style.max_width(), SizeValue::Auto)
                         {
                             (avail, if ratio > 0.0 { avail / ratio } else { nat_h })
                         } else {
@@ -934,11 +936,11 @@ fn measure_flex_grid_intrinsic_widths_cached(
             node.style.display,
             CssDisplay::Grid | CssDisplay::InlineGrid
         ) || matches!(
-            node.style.flex_direction,
+            node.style.flex_direction(),
             CssFlexDirection::Row | CssFlexDirection::RowReverse
         );
 
-        let gap_x = match &node.style.column_gap {
+        let gap_x = match node.style.column_gap() {
             SizeValue::Length(pt) => pt.raw().max(0.0),
             SizeValue::Calc(expr) if expr.is_percent_free() => {
                 expr.evaluate(Pt::ZERO).raw().max(0.0)
@@ -1030,7 +1032,7 @@ fn measure_block_children_height_cached(
             }
             BlockChild::Block(child_block) => {
                 if matches!(
-                    child_block.style.position,
+                    child_block.style.position(),
                     pagedom_css::Position::Absolute | pagedom_css::Position::Fixed
                 ) {
                     continue;
@@ -1208,7 +1210,7 @@ fn layout_children_cached(
             }
             BlockChild::Block(block) => {
                 if matches!(
-                    block.style.position,
+                    block.style.position(),
                     pagedom_css::Position::Absolute | pagedom_css::Position::Fixed
                 ) {
                     continue;
@@ -1253,14 +1255,14 @@ fn layout_children_cached(
                 translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
 
                 // Resolve `position: absolute` children if this unpaginated block is `position: relative`.
-                if block.style.position == pagedom_css::Position::Relative {
+                if *block.style.position() == pagedom_css::Position::Relative {
                     let abs_children: Vec<(usize, &BlockChild)> = block
                         .children
                         .iter()
                         .enumerate()
                         .filter(|(_, c)| {
                             crate::positioned::child_style(c)
-                                .is_some_and(|s| s.position == pagedom_css::Position::Absolute)
+                                .is_some_and(|s| *s.position() == pagedom_css::Position::Absolute)
                         })
                         .collect();
                     if !abs_children.is_empty() {
@@ -1312,7 +1314,7 @@ fn layout_children_cached(
                     width: bw_box,
                     height: Pt(box_h),
                 };
-                if block.style.container_type != pagedom_css::ContainerType::Normal {
+                if block.style.container_type() != pagedom_css::ContainerType::Normal {
                     let content_h = Pt((box_h - top_chrome - bottom_chrome).max(0.0));
                     crate::record_container_box(block.node_id, &block.style, inner_w, content_h);
                 }
@@ -1324,7 +1326,7 @@ fn layout_children_cached(
                     inner_frags,
                     &mut box_frags,
                 );
-                if block.style.position == pagedom_css::Position::Relative {
+                if *block.style.position() == pagedom_css::Position::Relative {
                     let (dx, dy) =
                         crate::positioned::resolve_relative_offset(&block.style, width, Pt(box_h));
                     if dx != 0.0 || dy != 0.0 {
@@ -1460,7 +1462,7 @@ fn layout_unpaginated_flex_grid_with_session(
         .layout(computed.root)
         .map_or(0.0, |l| l.size.height.max(0.0));
 
-    if node.style.container_type != pagedom_css::ContainerType::Normal {
+    if node.style.container_type() != pagedom_css::ContainerType::Normal {
         let bw = node.style.borders.widths();
         let cw = Pt((border_box_w.raw()
             - bw.horizontal().raw()
@@ -1500,7 +1502,7 @@ pub(crate) fn layout_flex_grid_paginated(
     let matches_page_box = (container_x.raw() - initial_ox.raw()).abs() < 0.05
         && (container_width.raw() - initial_cw.raw()).abs() < 0.05;
 
-    let switched = paginator.switch_page_name(style.page.as_deref())?;
+    let switched = paginator.switch_page_name(style.page())?;
     paginator.apply_forced_break(style.break_before)?;
     if (switched || style.break_before.is_forced()) && matches_page_box {
         container_x = paginator.current_page().style.margin.left;
@@ -1536,7 +1538,7 @@ pub(crate) fn layout_flex_grid_paginated(
         );
         let avail = (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
         border_box_w = Pt(max_w.min(avail).max(1.0));
-        if let Some(max_lim) = style.max_width.resolve(container_width) {
+        if let Some(max_lim) = style.max_width().resolve(container_width) {
             let bw = style.borders.widths();
             let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
             let cap = match style.box_sizing {
@@ -1545,7 +1547,7 @@ pub(crate) fn layout_flex_grid_paginated(
             };
             border_box_w = Pt(border_box_w.raw().min(cap.max(1.0)));
         }
-        if let Some(min_lim) = style.min_width.resolve(container_width) {
+        if let Some(min_lim) = style.min_width().resolve(container_width) {
             let bw = style.borders.widths();
             let h_chrome = bw.horizontal().raw() + style.padding.horizontal().raw();
             let floor = match style.box_sizing {
@@ -1554,11 +1556,11 @@ pub(crate) fn layout_flex_grid_paginated(
             };
             border_box_w = Pt(border_box_w.raw().max(floor.min(avail)));
         }
-        if style.margin_left_auto && style.margin_right_auto {
+        if style.margin_left_auto() && style.margin_right_auto() {
             border_box_x =
                 Pt(container_x.raw()
                     + ((container_width.raw() - border_box_w.raw()).max(0.0)) * 0.5);
-        } else if style.margin_left_auto {
+        } else if style.margin_left_auto() {
             let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
             border_box_x = Pt((right_edge - border_box_w.raw()).max(container_x.raw()));
         }
@@ -1577,7 +1579,7 @@ pub(crate) fn layout_flex_grid_paginated(
         .layout(computed.root)
         .map_or(0.0, |l| l.size.height.max(0.0));
 
-    if node.style.container_type != pagedom_css::ContainerType::Normal {
+    if node.style.container_type() != pagedom_css::ContainerType::Normal {
         let bw = node.style.borders.widths();
         let cw = Pt((border_box_w.raw()
             - bw.horizontal().raw()
@@ -1684,8 +1686,8 @@ pub(crate) fn layout_flex_grid_paginated(
                 if cs.break_after.is_forced() {
                     band_break_after = cs.break_after;
                 }
-                if band_page_name.is_none() && cs.page.is_some() {
-                    band_page_name = cs.page.as_deref();
+                if band_page_name.is_none() && cs.page().is_some() {
+                    band_page_name = cs.page();
                 }
                 let lh = (cs.font_size.raw() * cs.line_height).max(1.0);
                 if !has_font_metric || lh < min_start_h {
@@ -1822,47 +1824,51 @@ fn layout_taffy_item_paginated(
         TaffyItemCtx::Container(nested) => {
             // Strip outer horizontal margins/width since Taffy already placed `item_x`/`item_w`.
             let mut adjusted = (*nested).clone();
-            adjusted.style.margin.left = Pt::ZERO;
-            adjusted.style.margin.right = Pt::ZERO;
-            adjusted.style.margin.top = Pt::ZERO;
-            adjusted.style.margin.bottom = Pt::ZERO;
-            adjusted.style.margin_left_auto = false;
-            adjusted.style.margin_right_auto = false;
-            adjusted.style.width = SizeValue::Length(item_w);
-            adjusted.style.box_sizing = CssBoxSizing::BorderBox;
+            let s = Arc::make_mut(&mut adjusted.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.margin.top = Pt::ZERO;
+            s.margin.bottom = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(item_w);
+            s.box_sizing = CssBoxSizing::BorderBox;
             layout_flex_grid_paginated(paginator, &adjusted, item_x, item_w)
         }
         TaffyItemCtx::Block(block) => {
             let mut adjusted = (*block).clone();
-            adjusted.style.margin.left = Pt::ZERO;
-            adjusted.style.margin.right = Pt::ZERO;
-            adjusted.style.margin.top = Pt::ZERO;
-            adjusted.style.margin.bottom = Pt::ZERO;
-            adjusted.style.margin_left_auto = false;
-            adjusted.style.margin_right_auto = false;
-            adjusted.style.width = SizeValue::Length(item_w);
-            adjusted.style.box_sizing = CssBoxSizing::BorderBox;
+            let s = Arc::make_mut(&mut adjusted.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.margin.top = Pt::ZERO;
+            s.margin.bottom = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(item_w);
+            s.box_sizing = CssBoxSizing::BorderBox;
             paginator.layout_block(&adjusted, item_x, item_w, false)
         }
         TaffyItemCtx::Table(table) => {
             let mut adjusted = (*table).clone();
-            adjusted.style.margin.left = Pt::ZERO;
-            adjusted.style.margin.right = Pt::ZERO;
-            adjusted.style.margin.top = Pt::ZERO;
-            adjusted.style.margin.bottom = Pt::ZERO;
-            adjusted.style.margin_left_auto = false;
-            adjusted.style.margin_right_auto = false;
-            adjusted.style.width = SizeValue::Length(item_w);
+            let s = Arc::make_mut(&mut adjusted.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.margin.top = Pt::ZERO;
+            s.margin.bottom = Pt::ZERO;
+            s.set_margin_left_auto(false);
+            s.set_margin_right_auto(false);
+            s.width = SizeValue::Length(item_w);
             layout_table_paginated(paginator, &adjusted, item_x, item_w)
         }
         TaffyItemCtx::Replaced(replaced) => {
             let mut adjusted = (*replaced).clone();
-            adjusted.style.margin.left = Pt::ZERO;
-            adjusted.style.margin.right = Pt::ZERO;
-            adjusted.style.margin.top = Pt::ZERO;
-            adjusted.style.margin.bottom = Pt::ZERO;
-            adjusted.style.width = SizeValue::Length(item_w);
-            adjusted.style.box_sizing = CssBoxSizing::BorderBox;
+            let s = Arc::make_mut(&mut adjusted.style);
+            s.margin.left = Pt::ZERO;
+            s.margin.right = Pt::ZERO;
+            s.margin.top = Pt::ZERO;
+            s.margin.bottom = Pt::ZERO;
+            s.width = SizeValue::Length(item_w);
+            s.box_sizing = CssBoxSizing::BorderBox;
             paginator.layout_replaced(&adjusted, item_x, item_w)
         }
     }
@@ -2072,7 +2078,7 @@ fn emit_taffy_node_unsplit_at(
 
     match ctx {
         TaffyItemCtx::Container(fg) => {
-            if fg.style.container_type != pagedom_css::ContainerType::Normal {
+            if fg.style.container_type() != pagedom_css::ContainerType::Normal {
                 let bw = fg.style.borders.widths();
                 let cw =
                     Pt((w - bw.horizontal().raw() - fg.style.padding.horizontal().raw()).max(0.0));
@@ -2105,7 +2111,7 @@ fn emit_taffy_node_unsplit_at(
             wrap_unpaginated_box(box_rect, &fg.style, &fg.background_layers, inner, out);
         }
         TaffyItemCtx::Block(block) => {
-            if block.style.container_type != pagedom_css::ContainerType::Normal {
+            if block.style.container_type() != pagedom_css::ContainerType::Normal {
                 let bw = block.style.borders.widths();
                 let cw = Pt(
                     (w - bw.horizontal().raw() - block.style.padding.horizontal().raw()).max(0.0),
@@ -2175,7 +2181,7 @@ fn emit_taffy_node_unsplit_at(
                     replaced.natural_width,
                     replaced.natural_height,
                     replaced.style.object_fit,
-                    replaced.style.object_position,
+                    replaced.style.object_position(),
                 );
                 inner.push(Fragment {
                     rect: draw_rect,
@@ -2218,14 +2224,14 @@ fn resolve_outer_flex_grid_box(
         avail_border_box
     };
 
-    if let Some(max_w) = style.max_width.resolve(container_width) {
+    if let Some(max_w) = style.max_width().resolve(container_width) {
         let cap = match style.box_sizing {
             CssBoxSizing::BorderBox => max_w.raw(),
             CssBoxSizing::ContentBox => max_w.raw() + h_chrome,
         };
         border_box_w = border_box_w.min(cap.max(1.0));
     }
-    if let Some(min_w) = style.min_width.resolve(container_width) {
+    if let Some(min_w) = style.min_width().resolve(container_width) {
         let floor = match style.box_sizing {
             CssBoxSizing::BorderBox => min_w.raw(),
             CssBoxSizing::ContentBox => min_w.raw() + h_chrome,
@@ -2233,9 +2239,9 @@ fn resolve_outer_flex_grid_box(
         border_box_w = border_box_w.max(floor.min(avail_border_box));
     }
 
-    let border_box_x = if style.margin_left_auto && style.margin_right_auto {
+    let border_box_x = if style.margin_left_auto() && style.margin_right_auto() {
         Pt(container_x.raw() + ((container_width.raw() - border_box_w).max(0.0)) * 0.5)
-    } else if style.margin_left_auto {
+    } else if style.margin_left_auto() {
         let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
         Pt((right_edge - border_box_w).max(container_x.raw()))
     } else {
@@ -2272,25 +2278,25 @@ fn apply_grid_area_placement(
     css: &ComputedStyle,
     style: &mut TaffyStyle,
 ) {
-    let Some(area_name) = css.grid_area.as_deref() else {
+    let Some(area_name) = css.grid_area() else {
         return;
     };
     let Some(area) = areas.iter().find(|a| a.name == area_name) else {
         return;
     };
-    if css.grid_row_start == CssGridLinePlacement::Auto {
+    if css.grid_row_start() == CssGridLinePlacement::Auto {
         style.grid_row.start =
             GridPlacement::from_line_index(i16::try_from(area.row_start).unwrap_or(i16::MAX));
     }
-    if css.grid_row_end == CssGridLinePlacement::Auto {
+    if css.grid_row_end() == CssGridLinePlacement::Auto {
         style.grid_row.end =
             GridPlacement::from_line_index(i16::try_from(area.row_end).unwrap_or(i16::MAX));
     }
-    if css.grid_column_start == CssGridLinePlacement::Auto {
+    if css.grid_column_start() == CssGridLinePlacement::Auto {
         style.grid_column.start =
             GridPlacement::from_line_index(i16::try_from(area.column_start).unwrap_or(i16::MAX));
     }
-    if css.grid_column_end == CssGridLinePlacement::Auto {
+    if css.grid_column_end() == CssGridLinePlacement::Auto {
         style.grid_column.end =
             GridPlacement::from_line_index(i16::try_from(area.column_end).unwrap_or(i16::MAX));
     }
@@ -2328,31 +2334,31 @@ fn to_taffy_style(
             height: size_to_dim(&css.height, None),
         },
         min_size: Size {
-            width: size_to_dim(&css.min_width, parent_content_width),
-            height: size_to_dim(&css.min_height, None),
+            width: size_to_dim(css.min_width(), parent_content_width),
+            height: size_to_dim(css.min_height(), None),
         },
         max_size: Size {
-            width: size_to_dim(&css.max_width, parent_content_width),
-            height: size_to_dim(&css.max_height, None),
+            width: size_to_dim(css.max_width(), parent_content_width),
+            height: size_to_dim(css.max_height(), None),
         },
-        aspect_ratio: css.aspect_ratio,
+        aspect_ratio: css.aspect_ratio(),
         margin: tf::Rect {
-            left: if css.margin_left_auto {
+            left: if css.margin_left_auto() {
                 LengthPercentageAuto::AUTO
             } else {
                 LengthPercentageAuto::length(css.margin.left.raw())
             },
-            right: if css.margin_right_auto {
+            right: if css.margin_right_auto() {
                 LengthPercentageAuto::AUTO
             } else {
                 LengthPercentageAuto::length(css.margin.right.raw())
             },
-            top: if css.margin_top_auto {
+            top: if css.margin_top_auto() {
                 LengthPercentageAuto::AUTO
             } else {
                 LengthPercentageAuto::length(css.margin.top.raw())
             },
-            bottom: if css.margin_bottom_auto {
+            bottom: if css.margin_bottom_auto() {
                 LengthPercentageAuto::AUTO
             } else {
                 LengthPercentageAuto::length(css.margin.bottom.raw())
@@ -2371,7 +2377,7 @@ fn to_taffy_style(
             bottom: LengthPercentage::length(bw.bottom.raw().max(0.0)),
         },
         flex_direction: match (
-            css.flex_direction,
+            css.flex_direction(),
             css.direction == pagedom_css::Direction::Rtl,
         ) {
             (CssFlexDirection::Row, false) | (CssFlexDirection::RowReverse, true) => {
@@ -2383,15 +2389,15 @@ fn to_taffy_style(
             (CssFlexDirection::Column, _) => tf::FlexDirection::Column,
             (CssFlexDirection::ColumnReverse, _) => tf::FlexDirection::ColumnReverse,
         },
-        flex_wrap: match css.flex_wrap {
+        flex_wrap: match css.flex_wrap() {
             CssFlexWrap::NoWrap => tf::FlexWrap::NoWrap,
             CssFlexWrap::Wrap => tf::FlexWrap::Wrap,
             CssFlexWrap::WrapReverse => tf::FlexWrap::WrapReverse,
         },
-        flex_grow: css.flex_grow,
-        flex_shrink: css.flex_shrink,
-        flex_basis: size_to_dim(&css.flex_basis, parent_content_width),
-        justify_content: Some(match css.justify_content {
+        flex_grow: css.flex_grow(),
+        flex_shrink: css.flex_shrink(),
+        flex_basis: size_to_dim(css.flex_basis(), parent_content_width),
+        justify_content: Some(match css.justify_content() {
             CssJustifyContent::FlexStart => tf::JustifyContent::FlexStart,
             CssJustifyContent::FlexEnd => tf::JustifyContent::FlexEnd,
             CssJustifyContent::Center => tf::JustifyContent::Center,
@@ -2400,14 +2406,14 @@ fn to_taffy_style(
             CssJustifyContent::SpaceEvenly => tf::JustifyContent::SpaceEvenly,
             CssJustifyContent::Stretch => tf::JustifyContent::Stretch,
         }),
-        align_items: Some(match css.align_items {
+        align_items: Some(match css.align_items() {
             CssAlignItems::Stretch => tf::AlignItems::Stretch,
             CssAlignItems::FlexStart => tf::AlignItems::FlexStart,
             CssAlignItems::FlexEnd => tf::AlignItems::FlexEnd,
             CssAlignItems::Center => tf::AlignItems::Center,
             CssAlignItems::Baseline => tf::AlignItems::Baseline,
         }),
-        align_self: match css.align_self {
+        align_self: match css.align_self() {
             CssAlignSelf::Auto => None,
             CssAlignSelf::Stretch => Some(tf::AlignSelf::Stretch),
             CssAlignSelf::FlexStart => Some(tf::AlignSelf::FlexStart),
@@ -2415,7 +2421,7 @@ fn to_taffy_style(
             CssAlignSelf::Center => Some(tf::AlignSelf::Center),
             CssAlignSelf::Baseline => Some(tf::AlignSelf::Baseline),
         },
-        align_content: Some(match css.align_content {
+        align_content: Some(match css.align_content() {
             CssAlignContent::Stretch => tf::AlignContent::Stretch,
             CssAlignContent::FlexStart => tf::AlignContent::FlexStart,
             CssAlignContent::FlexEnd => tf::AlignContent::FlexEnd,
@@ -2424,13 +2430,13 @@ fn to_taffy_style(
             CssAlignContent::SpaceAround => tf::AlignContent::SpaceAround,
             CssAlignContent::SpaceEvenly => tf::AlignContent::SpaceEvenly,
         }),
-        justify_items: Some(match css.justify_items {
+        justify_items: Some(match css.justify_items() {
             CssJustifyItems::Stretch => tf::AlignItems::Stretch,
             CssJustifyItems::Start => tf::AlignItems::Start,
             CssJustifyItems::End => tf::AlignItems::End,
             CssJustifyItems::Center => tf::AlignItems::Center,
         }),
-        justify_self: match css.justify_self {
+        justify_self: match css.justify_self() {
             CssJustifySelf::Auto => None,
             CssJustifySelf::Start => Some(tf::AlignSelf::Start),
             CssJustifySelf::End => Some(tf::AlignSelf::End),
@@ -2438,44 +2444,44 @@ fn to_taffy_style(
             CssJustifySelf::Stretch => Some(tf::AlignSelf::Stretch),
         },
         gap: Size {
-            width: size_to_lp(&css.column_gap, parent_content_width),
-            height: size_to_lp(&css.row_gap, None),
+            width: size_to_lp(css.column_gap(), parent_content_width),
+            height: size_to_lp(css.row_gap(), None),
         },
         grid_template_columns: css
-            .grid_template_columns
+            .grid_template_columns()
             .iter()
             .map(to_taffy_grid_entry)
             .collect(),
         grid_template_rows: css
-            .grid_template_rows
+            .grid_template_rows()
             .iter()
             .map(to_taffy_grid_entry)
             .collect(),
         grid_auto_columns: css
-            .grid_auto_columns
+            .grid_auto_columns()
             .iter()
             .copied()
             .map(to_taffy_track_size)
             .collect(),
         grid_auto_rows: css
-            .grid_auto_rows
+            .grid_auto_rows()
             .iter()
             .copied()
             .map(to_taffy_track_size)
             .collect(),
-        grid_auto_flow: match css.grid_auto_flow {
+        grid_auto_flow: match css.grid_auto_flow() {
             CssGridAutoFlow::Row => tf::GridAutoFlow::Row,
             CssGridAutoFlow::Column => tf::GridAutoFlow::Column,
             CssGridAutoFlow::RowDense => tf::GridAutoFlow::RowDense,
             CssGridAutoFlow::ColumnDense => tf::GridAutoFlow::ColumnDense,
         },
         grid_column: Line {
-            start: to_taffy_grid_placement(css.grid_column_start),
-            end: to_taffy_grid_placement(css.grid_column_end),
+            start: to_taffy_grid_placement(css.grid_column_start()),
+            end: to_taffy_grid_placement(css.grid_column_end()),
         },
         grid_row: Line {
-            start: to_taffy_grid_placement(css.grid_row_start),
-            end: to_taffy_grid_placement(css.grid_row_end),
+            start: to_taffy_grid_placement(css.grid_row_start()),
+            end: to_taffy_grid_placement(css.grid_row_end()),
         },
         ..TaffyStyle::DEFAULT
     }

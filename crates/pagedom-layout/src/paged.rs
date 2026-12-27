@@ -326,7 +326,7 @@ fn detect_page_counter_style(margin_boxes: &[MarginBoxStyle]) -> pagedom_css::Co
     ];
     for kind in ORDER {
         if let Some(box_style) = margin_boxes.iter().find(|mb| mb.kind == kind)
-            && let ContentValue::Items(items) = &box_style.style.content
+            && let ContentValue::Items(items) = box_style.style.content()
         {
             for item in items {
                 if let ContentItem::Counter {
@@ -617,7 +617,7 @@ fn prepare_margin_box<'a>(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Option<PreparedMarginBox<'a>> {
-    let ContentValue::Items(items) = &mb.style.content else {
+    let ContentValue::Items(items) = mb.style.content() else {
         return None;
     };
 
@@ -649,7 +649,7 @@ fn prepare_margin_box<'a>(
     let text = eval_cx.eval_text_items(items);
     let inline_items = vec![InlineItem::Text {
         text: text.clone(),
-        style: mb.style.clone(),
+        style: std::sync::Arc::new(mb.style.clone()),
         preserve_whitespace: false,
         decorations: ActiveDecorations::default().merge_with(
             mb.style.text_decoration,
@@ -1078,7 +1078,7 @@ fn measure_margin_box_height(
         PreparedMarginContent::Text(text) => {
             let items = vec![InlineItem::Text {
                 text: text.clone(),
-                style: style.clone(),
+                style: std::sync::Arc::new(style.clone()),
                 preserve_whitespace: false,
                 decorations: ActiveDecorations::default().merge_with(
                     style.text_decoration,
@@ -1159,7 +1159,7 @@ fn render_margin_box_into(
                 background_layers: bg_layers,
                 borders: style.borders,
                 border_radius: style.border_radius,
-                box_shadows: style.box_shadows.clone(),
+                box_shadows: style.box_shadows().to_vec(),
             },
             tag: artifact_tag,
         });
@@ -1181,7 +1181,7 @@ fn render_margin_box_into(
             }
             let items = vec![InlineItem::Text {
                 text: text.clone(),
-                style: style.clone(),
+                style: std::sync::Arc::new(style.clone()),
                 preserve_whitespace: false,
                 decorations: ActiveDecorations::default().merge_with(
                     style.text_decoration,

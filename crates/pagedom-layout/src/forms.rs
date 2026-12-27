@@ -10,6 +10,8 @@
 //! tagged as layout artifacts, so they never depend on font glyph coverage and can
 //! never produce a `.notdef` glyph under PDF/UA or PDF/A on any OS font set.
 
+use std::sync::Arc;
+
 use pagedom_css::{
     BorderSide, BorderStyle, Borders, BoxSizing, ClipFillRule, ClipPath, Color, ComputedStyle,
     CornerRadii, Display, InsetValue, LengthOrPercent, Overflow, Position, Pt, SizeValue,
@@ -36,25 +38,26 @@ fn vector_polygon_style(
     color: Color,
     points: &[(f32, f32)],
 ) -> ComputedStyle {
-    ComputedStyle {
+    let mut style = ComputedStyle {
         display: Display::Block,
         width: SizeValue::Length(Pt(width)),
         height: SizeValue::Length(Pt(height)),
         background_color: color,
-        clip_path: ClipPath::Polygon {
-            fill_rule: ClipFillRule::NonZero,
-            points: points
-                .iter()
-                .map(|&(x, y)| {
-                    (
-                        LengthOrPercent::Length(Pt(x * width)),
-                        LengthOrPercent::Length(Pt(y * height)),
-                    )
-                })
-                .collect(),
-        },
         ..ComputedStyle::default()
-    }
+    };
+    style.effects_mut().clip_path = ClipPath::Polygon {
+        fill_rule: ClipFillRule::NonZero,
+        points: points
+            .iter()
+            .map(|&(x, y)| {
+                (
+                    LengthOrPercent::Length(Pt(x * width)),
+                    LengthOrPercent::Length(Pt(y * height)),
+                )
+            })
+            .collect(),
+    };
+    style
 }
 
 const DEFAULT_CONTROL_BORDER: Color = Color::rgb(156, 163, 175); // #9ca3af
@@ -172,9 +175,10 @@ fn make_inline_child(
     tag: FragmentTag,
     preserve_ws: bool,
 ) -> BlockChild {
+    let style = Arc::new(style);
     let item = InlineItem::Text {
         text,
-        style: style.clone(),
+        style: Arc::clone(&style),
         preserve_whitespace: preserve_ws,
         decorations: ActiveDecorations::default(),
         inline_opacity: 1.0,
@@ -198,7 +202,7 @@ fn empty_block(style: ComputedStyle, tag: FragmentTag) -> BlockNode {
     BlockNode {
         id: None,
         tag,
-        style,
+        style: Arc::new(style),
         background_layers: Vec::new(),
         list_marker: None,
         node_id: None,
@@ -314,7 +318,7 @@ fn build_text_input(
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers,
         list_marker: None,
         node_id: None,
@@ -339,9 +343,12 @@ fn build_password_input(
     }
     // A single space keeps the control's line box height identical to a text input.
     let mut node = build_text_input(el, style, background_layers, tag, " ");
-    node.style.position = Position::Relative;
-    node.style.overflow_x = Overflow::Hidden;
-    node.style.overflow_y = Overflow::Hidden;
+    {
+        let ns = Arc::make_mut(&mut node.style);
+        ns.positioning_mut().position = Position::Relative;
+        ns.overflow_x = Overflow::Hidden;
+        ns.overflow_y = Overflow::Hidden;
+    }
 
     let font_size = node.style.font_size.raw().max(1.0);
     let line_h = font_size * node.style.line_height.max(0.0);
@@ -373,17 +380,18 @@ fn build_password_input(
             reason = "i is bounded by MAX_PASSWORD_DOTS"
         )]
         let left = pad.left.raw() + i as f32 * step + (step - dot_d) * 0.5;
-        let dot_style = ComputedStyle {
+        let mut dot_style = ComputedStyle {
             display: Display::Block,
-            position: Position::Absolute,
-            left: InsetValue::Length(Pt(left)),
-            top: InsetValue::Length(Pt(top)),
             width: SizeValue::Length(Pt(dot_d)),
             height: SizeValue::Length(Pt(dot_d)),
             background_color: node.style.color,
             border_radius: CornerRadii::uniform(Pt(dot_d * 0.5)),
             ..ComputedStyle::default()
         };
+        let pos = dot_style.positioning_mut();
+        pos.position = Position::Absolute;
+        pos.left = InsetValue::Length(Pt(left));
+        pos.top = InsetValue::Length(Pt(top));
         node.children
             .push(BlockChild::Block(empty_block(dot_style, DECORATIVE_TAG)));
     }
@@ -449,7 +457,7 @@ fn build_checkbox(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) 
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers: Vec::new(),
         list_marker: None,
         node_id: None,
@@ -505,7 +513,7 @@ fn build_radio(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) -> 
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers: Vec::new(),
         list_marker: None,
         node_id: None,
@@ -561,7 +569,7 @@ fn build_button_node(
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers,
         list_marker: None,
         node_id: None,
@@ -615,7 +623,7 @@ fn build_range(
     let thumb_d = 8.0_f32;
 
     style.display = Display::Block;
-    style.position = Position::Relative;
+    style.positioning_mut().position = Position::Relative;
     style.width = SizeValue::Length(Pt(width));
     style.height = SizeValue::Length(Pt(height));
     style.padding.top = Pt((height - track_h) * 0.5);
@@ -642,10 +650,7 @@ fn build_range(
         .push(BlockChild::Block(empty_block(fill_style, tag)));
 
     let thumb_left = (ratio * (width - thumb_d)).clamp(0.0, width - thumb_d);
-    let thumb_style = ComputedStyle {
-        position: Position::Absolute,
-        left: InsetValue::Length(Pt(thumb_left)),
-        top: InsetValue::Length(Pt((height - thumb_d) * 0.5)),
+    let mut thumb_style = ComputedStyle {
         width: SizeValue::Length(Pt(thumb_d)),
         height: SizeValue::Length(Pt(thumb_d)),
         background_color: DEFAULT_ACCENT,
@@ -653,11 +658,15 @@ fn build_range(
         border_radius: CornerRadii::uniform(Pt(thumb_d * 0.5)),
         ..ComputedStyle::default()
     };
+    let tpos = thumb_style.positioning_mut();
+    tpos.position = Position::Absolute;
+    tpos.left = InsetValue::Length(Pt(thumb_left));
+    tpos.top = InsetValue::Length(Pt((height - thumb_d) * 0.5));
 
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers,
         list_marker: None,
         node_id: None,
@@ -694,12 +703,12 @@ fn build_textarea(
 
     let default_w = (cols * style.font_size.raw() * 0.6).clamp(80.0, 480.0);
     apply_input_box_defaults(&mut style, default_w);
-    if matches!(style.min_height, SizeValue::Auto) && matches!(style.height, SizeValue::Auto) {
+    if matches!(style.min_height(), SizeValue::Auto) && matches!(style.height, SizeValue::Auto) {
         let min_h = (rows * style.font_size.raw() * style.line_height
             + style.padding.vertical().raw()
             + 2.0)
             .clamp(0.0, 10_000.0);
-        style.min_height = SizeValue::Length(Pt(min_h));
+        style.sizing_mut().min_height = SizeValue::Length(Pt(min_h));
     }
 
     let raw_text = doc.text_content(node_id);
@@ -724,7 +733,7 @@ fn build_textarea(
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers,
         list_marker: None,
         node_id: None,
@@ -764,7 +773,7 @@ fn build_select(
     tag: FragmentTag,
 ) -> BlockNode {
     apply_input_box_defaults(&mut style, 140.0);
-    style.position = Position::Relative;
+    style.positioning_mut().position = Position::Relative;
     style.padding.right = Pt(style.padding.right.raw().max(14.0));
 
     let selected = find_selected_option_text(doc, node_id);
@@ -791,12 +800,15 @@ fn build_select(
         DEFAULT_BUTTON_BORDER,
         &[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)],
     );
-    chevron_style.position = Position::Absolute;
-    chevron_style.right = InsetValue::Length(Pt(4.5));
-    chevron_style.top = InsetValue::Length(Pt::ZERO);
-    chevron_style.bottom = InsetValue::Length(Pt::ZERO);
-    chevron_style.margin_top_auto = true;
-    chevron_style.margin_bottom_auto = true;
+    {
+        let cpos = chevron_style.positioning_mut();
+        cpos.position = Position::Absolute;
+        cpos.right = InsetValue::Length(Pt(4.5));
+        cpos.top = InsetValue::Length(Pt::ZERO);
+        cpos.bottom = InsetValue::Length(Pt::ZERO);
+    }
+    chevron_style.set_margin_top_auto(true);
+    chevron_style.set_margin_bottom_auto(true);
     let chevron = empty_block(chevron_style, DECORATIVE_TAG);
 
     BlockNode {
@@ -805,7 +817,7 @@ fn build_select(
             .and_then(|e| e.id())
             .map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers,
         list_marker: None,
         node_id: None,
@@ -863,7 +875,7 @@ fn build_bar_widget(
     BlockNode {
         id: el.id().map(ToString::to_string),
         tag,
-        style,
+        style: Arc::new(style),
         background_layers,
         list_marker: None,
         node_id: None,
@@ -928,6 +940,7 @@ fn build_meter(
 mod tests {
     use super::*;
     use crate::FragmentKind;
+
     use pagedom_css::{PageStyle, Stylesheet, parser::parse_stylesheet_into, resolve_styles};
 
     fn render_html(html: &str, font_cx: &mut crate::FontContext) -> crate::LayoutDocument {
