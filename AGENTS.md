@@ -30,7 +30,7 @@ Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`pagedom` on 
 - **Release preflight:** `python scripts/check_release.py` (when releasing, push `main` first, then push only the single tag `git push origin vX.Y.Z` — never `git push --tags` — to avoid macOS runner contention).
 - **Milestone hygiene:** 1 chat = 1 milestone. When finishing a milestone, run tests/clippy/fmt, record shipped changes in `CHANGELOG.md`, remove completed bullets from the roadmap below (keep this file under ~60 lines), and commit.
 
-## Active Roadmap (`v0.9.0` shipped)
+## Active Roadmap (`v0.10.0` shipped)
 - Living step-by-step plans (pick 1 step per chat; check off items as they land):
   - `docs/refactor-plan.md` — Security hardening, bug fixes, DRY & module decomposition (Steps 1–9).
   - `docs/feature-plan.md` — Closing WeasyPrint gaps & exceeding WeasyPrint (Steps F1–F8).

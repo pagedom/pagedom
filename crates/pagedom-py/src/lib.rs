@@ -544,8 +544,7 @@ fn build_resource_loader(
     Option<Arc<dyn ResourceLoader>>,
     Arc<std::sync::Mutex<Option<PyErr>>>,
 )> {
-    let last_error: Arc<std::sync::Mutex<Option<PyErr>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    let last_error: Arc<std::sync::Mutex<Option<PyErr>>> = Arc::new(std::sync::Mutex::new(None));
     let per_call = if let Some(dict) = resources {
         let mut loader = MemoryResourceLoader::new();
         for (k, v) in dict.iter() {
