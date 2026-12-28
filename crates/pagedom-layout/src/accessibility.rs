@@ -171,7 +171,7 @@ impl StructTree {
         self.nodes.get(id.index())
     }
 
-    fn alloc(&mut self, parent: Option<StructNodeId>, role: StructRole) -> StructNodeId {
+    pub fn alloc(&mut self, parent: Option<StructNodeId>, role: StructRole) -> StructNodeId {
         let id = StructNodeId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
         self.nodes.push(StructNode {
             parent,
@@ -365,12 +365,35 @@ pub(crate) fn build_struct_tree(
     let start = doc.body().unwrap_or_else(|| doc.root());
     map.node_tags[start.index()] = FragmentTag::Struct(root_struct);
 
+    let mut body_lang = doc_lang;
+    if let Some(body_el) = doc.element(start) {
+        if let Some(lang) = body_el
+            .attr("lang")
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            tree.nodes[root_struct.index()].lang = Some(lang.to_owned());
+            body_lang = Some(lang);
+        }
+        if body_el.id().is_some() {
+            tree.nodes[root_struct.index()].id = body_el.id().map(ToOwned::to_owned);
+        }
+        if let Some(label) = body_el
+            .attr("aria-label")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            // `/Alt` labels the document; `/ActualText` would replace its entire text content.
+            tree.nodes[root_struct.index()].alt_text = Some(label.to_owned());
+        }
+    }
+
     let ctx = WalkCtx {
         parent_struct: root_struct,
         active_link: None,
         in_artifact: false,
         in_thead: false,
-        active_lang: doc_lang,
+        active_lang: body_lang,
     };
 
     for child in doc.children(start) {
@@ -488,6 +511,68 @@ fn walk_node<'a>(
             if tag_lower == "br" {
                 map.node_tags[node_id.index()] = FragmentTag::Struct(ctx.parent_struct);
                 map.link_nodes[node_id.index()] = ctx.active_link;
+                return;
+            }
+
+            // Description lists (`<dl>`): group `<dt>`/`<dd>` under `LI` wrappers per PDF/UA (`L -> LI -> Lbl/LBody`).
+            if tag_lower == "dl" {
+                let list_id = tree.alloc(
+                    Some(ctx.parent_struct),
+                    StructRole::List {
+                        numbering: ListNumbering::None,
+                    },
+                );
+                let list_node = &mut tree.nodes[list_id.index()];
+                list_node.lang = elem_lang.map(ToOwned::to_owned);
+                list_node.id = el.id().map(ToOwned::to_owned);
+                map.node_tags[node_id.index()] = FragmentTag::Struct(list_id);
+                map.link_nodes[node_id.index()] = ctx.active_link;
+
+                let mut current_li: Option<StructNodeId> = None;
+                let mut seen_dd_in_li = false;
+                for child in doc.children(node_id) {
+                    let child_tag_owned = doc.element(child).map(|ce| ce.tag.to_ascii_lowercase());
+                    match child_tag_owned.as_deref() {
+                        Some("dt") => {
+                            let li_id = if seen_dd_in_li || current_li.is_none() {
+                                let id = tree.alloc(Some(list_id), StructRole::ListItem);
+                                current_li = Some(id);
+                                seen_dd_in_li = false;
+                                id
+                            } else {
+                                current_li.unwrap_or(list_id)
+                            };
+                            let child_ctx = WalkCtx {
+                                parent_struct: li_id,
+                                active_lang: next_lang,
+                                ..ctx
+                            };
+                            walk_node(doc, style_tree, child, child_ctx, tree, map);
+                        }
+                        Some("dd") => {
+                            let li_id = current_li.unwrap_or_else(|| {
+                                let id = tree.alloc(Some(list_id), StructRole::ListItem);
+                                current_li = Some(id);
+                                id
+                            });
+                            seen_dd_in_li = true;
+                            let child_ctx = WalkCtx {
+                                parent_struct: li_id,
+                                active_lang: next_lang,
+                                ..ctx
+                            };
+                            walk_node(doc, style_tree, child, child_ctx, tree, map);
+                        }
+                        _ => {
+                            let child_ctx = WalkCtx {
+                                parent_struct: current_li.unwrap_or(list_id),
+                                active_lang: next_lang,
+                                ..ctx
+                            };
+                            walk_node(doc, style_tree, child, child_ctx, tree, map);
+                        }
+                    }
+                }
                 return;
             }
 
@@ -1052,7 +1137,8 @@ pub(crate) fn collect_accessibility_diagnostics(
 
     let mut prev_heading_level: Option<u8> = None;
     let start = doc.body().unwrap_or_else(|| doc.root());
-    for node_id in doc.descendants(start) {
+    let mut stack = vec![start];
+    while let Some(node_id) = stack.pop() {
         let Some(el) = doc.element(node_id) else {
             continue;
         };
@@ -1113,6 +1199,12 @@ pub(crate) fn collect_accessibility_diagnostics(
                 ));
             }
             prev_heading_level = Some(level);
+        }
+
+        // Push children in reverse so DFS visits them in document order.
+        let children: Vec<NodeId> = doc.children(node_id).collect();
+        for child in children.into_iter().rev() {
+            stack.push(child);
         }
     }
 }

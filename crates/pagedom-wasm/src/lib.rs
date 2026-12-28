@@ -10,6 +10,8 @@
 //! (`.ttf`, `.otf`, `.ttc`, `.woff`, or `.woff2`) via `registerFont` / `registerFontWithFamily`
 //! or embed `@font-face` `data:` URIs directly in CSS.
 
+#![deny(unsafe_code)]
+
 use std::sync::Arc;
 
 use pagedom::{
@@ -81,28 +83,48 @@ impl CoreWasmEngine {
     }
 
     /// Sets the default physical page dimensions in PDF points (1 in = 72 pt).
-    pub fn set_default_page_size(&mut self, width_pt: f32, height_pt: f32) {
-        if width_pt.is_finite() && height_pt.is_finite() && width_pt > 0.0 && height_pt > 0.0 {
-            self.options.default_page.size = PageSize {
-                width: Pt(width_pt),
-                height: Pt(height_pt),
-            };
+    ///
+    /// # Errors
+    /// Returns an error if either dimension is non-finite or `<= 0`.
+    pub fn set_default_page_size(&mut self, width_pt: f32, height_pt: f32) -> Result<(), String> {
+        if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
+            return Err(format!(
+                "invalid page size ({width_pt}, {height_pt}): dimensions must be finite and > 0"
+            ));
         }
+        self.options.default_page.size = PageSize {
+            width: Pt(width_pt),
+            height: Pt(height_pt),
+        };
+        Ok(())
     }
 
     /// Sets the default page margins in PDF points (top, right, bottom, left).
-    pub fn set_default_margins(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
+    ///
+    /// # Errors
+    /// Returns an error if any margin is non-finite or negative.
+    pub fn set_default_margins(
+        &mut self,
+        top: f32,
+        right: f32,
+        bottom: f32,
+        left: f32,
+    ) -> Result<(), String> {
         if [top, right, bottom, left]
             .iter()
-            .all(|v| v.is_finite() && *v >= 0.0)
+            .any(|v| !v.is_finite() || *v < 0.0)
         {
-            self.options.default_page.margin = Edges {
-                top: Pt(top),
-                right: Pt(right),
-                bottom: Pt(bottom),
-                left: Pt(left),
-            };
+            return Err(format!(
+                "invalid margins ({top}, {right}, {bottom}, {left}): margins must be finite and >= 0"
+            ));
         }
+        self.options.default_page.margin = Edges {
+            top: Pt(top),
+            right: Pt(right),
+            bottom: Pt(bottom),
+            left: Pt(left),
+        };
+        Ok(())
     }
 
     /// Configures hard resource budgets protecting browsers and edge isolates from untrusted HTML.
@@ -190,6 +212,22 @@ impl CoreWasmEngine {
         let opts = self.effective_options(extra_stylesheets);
         self.engine
             .render_html_profiled(html, &opts)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Renders HTML (plus optional extra CSS stylesheets) into deterministic PDF bytes, stats, and
+    /// sorted, deduplicated non-fatal diagnostics in a single pass.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if parsing, layout, or PDF serialization fails.
+    pub fn render_profiled_with_diagnostics(
+        &self,
+        html: &str,
+        extra_stylesheets: Vec<String>,
+    ) -> Result<(Vec<u8>, RenderProfile, Vec<pagedom::Diagnostic>), String> {
+        let opts = self.effective_options(extra_stylesheets);
+        self.engine
+            .render_html_profiled_with_diagnostics(html, &opts)
             .map_err(|err| err.to_string())
     }
 
@@ -463,7 +501,7 @@ mod js_api {
             }
         }
 
-        /// Returns diagnostics from the most recent `renderHtml` call as a JS array of objects.
+        /// Returns diagnostics from the most recent rendering call as a JS array of objects.
         #[wasm_bindgen(js_name = lastDiagnostics)]
         #[must_use]
         pub fn last_diagnostics(&self) -> JsValue {
@@ -499,15 +537,35 @@ mod js_api {
         }
 
         /// Sets the default page size in PDF points (1 inch = 72 pt; A4 = 595.28 x 841.89 pt).
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if dimensions are non-finite or `<= 0`.
         #[wasm_bindgen(js_name = setDefaultPageSize)]
-        pub fn set_default_page_size(&mut self, width_pt: f32, height_pt: f32) {
-            self.inner.set_default_page_size(width_pt, height_pt);
+        pub fn set_default_page_size(
+            &mut self,
+            width_pt: f32,
+            height_pt: f32,
+        ) -> Result<(), JsValue> {
+            self.inner
+                .set_default_page_size(width_pt, height_pt)
+                .map_err(|msg| JsValue::from_str(&msg))
         }
 
         /// Sets the default page margins in PDF points (`top`, `right`, `bottom`, `left`).
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if any margin is non-finite or negative.
         #[wasm_bindgen(js_name = setDefaultMargins)]
-        pub fn set_default_margins(&mut self, top: f32, right: f32, bottom: f32, left: f32) {
-            self.inner.set_default_margins(top, right, bottom, left);
+        pub fn set_default_margins(
+            &mut self,
+            top: f32,
+            right: f32,
+            bottom: f32,
+            left: f32,
+        ) -> Result<(), JsValue> {
+            self.inner
+                .set_default_margins(top, right, bottom, left)
+                .map_err(|msg| JsValue::from_str(&msg))
         }
 
         /// Configures resource limits (`maxDomNodes`, `maxPages`, `maxNestingDepth`).
@@ -625,6 +683,7 @@ mod js_api {
         /// Throws a JS `Error` string if rendering fails or exceeds resource limits.
         #[wasm_bindgen(js_name = renderHtml)]
         pub fn render_html(&mut self, html: &str) -> Result<Vec<u8>, JsValue> {
+            self.last_diagnostics.clear();
             let output = self
                 .inner
                 .render_with_diagnostics(html, Vec::new())
@@ -643,6 +702,7 @@ mod js_api {
             html: &str,
             extra_css: Vec<String>,
         ) -> Result<Vec<u8>, JsValue> {
+            self.last_diagnostics.clear();
             let output = self
                 .inner
                 .render_with_diagnostics(html, extra_css)
@@ -657,14 +717,16 @@ mod js_api {
         /// Throws a JS `Error` string if parsing or layout fails.
         #[wasm_bindgen(js_name = layoutHtml)]
         pub fn layout_html(
-            &self,
+            &mut self,
             html: &str,
             extra_css: Vec<String>,
         ) -> Result<WasmDocument, JsValue> {
+            self.last_diagnostics.clear();
             let inner = self
                 .inner
                 .layout_document(html, extra_css)
                 .map_err(|msg| JsValue::from_str(&msg))?;
+            self.last_diagnostics = inner.diagnostics().to_vec();
             Ok(WasmDocument { inner })
         }
 
@@ -674,14 +736,23 @@ mod js_api {
         /// Throws a JS `Error` string if layout, page indexing, or PDF emission fails.
         #[wasm_bindgen(js_name = renderPages)]
         pub fn render_pages(
-            &self,
+            &mut self,
             html: &str,
             extra_css: Vec<String>,
             page_indices: &[usize],
         ) -> Result<Vec<u8>, JsValue> {
-            self.inner
-                .render_html_pages(html, extra_css, page_indices)
-                .map_err(|msg| JsValue::from_str(&msg))
+            self.last_diagnostics.clear();
+            let doc = self
+                .inner
+                .layout_document(html, extra_css)
+                .map_err(|msg| JsValue::from_str(&msg))?;
+            let sliced = doc
+                .slice_pages(page_indices)
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            self.last_diagnostics = sliced.diagnostics().to_vec();
+            sliced
+                .to_pdf()
+                .map_err(|err| JsValue::from_str(&err.to_string()))
         }
 
         /// Renders and merges multiple HTML documents into a single deterministic PDF.
@@ -691,13 +762,26 @@ mod js_api {
         #[wasm_bindgen(js_name = mergeHtmls)]
         #[allow(clippy::needless_pass_by_value)]
         pub fn merge_htmls(
-            &self,
+            &mut self,
             htmls: Vec<String>,
             extra_css: Vec<String>,
         ) -> Result<Vec<u8>, JsValue> {
-            self.inner
-                .merge_htmls(&htmls, extra_css)
-                .map_err(|msg| JsValue::from_str(&msg))
+            self.last_diagnostics.clear();
+            let mut docs = Vec::with_capacity(htmls.len());
+            for html in &htmls {
+                docs.push(
+                    self.inner
+                        .layout_document(html, extra_css.clone())
+                        .map_err(|msg| JsValue::from_str(&msg))?,
+                );
+            }
+            let doc_refs: Vec<&pagedom::Document> = docs.iter().collect();
+            let merged = pagedom::Document::merge(&doc_refs)
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            self.last_diagnostics = merged.diagnostics().to_vec();
+            merged
+                .to_pdf()
+                .map_err(|err| JsValue::from_str(&err.to_string()))
         }
 
         /// Renders an HTML string (with optional extra CSS) and returns both PDF bytes and stats.
@@ -706,14 +790,16 @@ mod js_api {
         /// Throws a JS `Error` string if rendering fails or exceeds resource limits.
         #[wasm_bindgen(js_name = renderHtmlProfiled)]
         pub fn render_html_profiled(
-            &self,
+            &mut self,
             html: &str,
             extra_css: Vec<String>,
         ) -> Result<WasmRenderResult, JsValue> {
-            let (pdf, profile) = self
+            self.last_diagnostics.clear();
+            let (pdf, profile, diagnostics) = self
                 .inner
-                .render_profiled(html, extra_css)
+                .render_profiled_with_diagnostics(html, extra_css)
                 .map_err(|msg| JsValue::from_str(&msg))?;
+            self.last_diagnostics = diagnostics;
             Ok(WasmRenderResult {
                 pdf,
                 pages: profile.pages,
@@ -819,13 +905,16 @@ mod raw_abi {
         data_ptr: *const u8,
         data_len: usize,
     ) {
-        if engine.is_null() || data_ptr.is_null() || data_len == 0 {
+        if engine.is_null() || data_ptr.is_null() || data_len == 0 || data_len > isize::MAX as usize
+        {
             return;
         }
-        // SAFETY: Validated non-null pointers and non-zero slice length from host.
-        let engine = unsafe { &*engine };
-        let bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
-        engine.register_font(bytes.to_vec());
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Validated non-null pointers and slice length <= isize::MAX from host.
+            let engine = unsafe { &*engine };
+            let bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
+            engine.register_font(bytes.to_vec());
+        }));
     }
 
     /// Registers a font file under an explicit UTF-8 CSS `font-family` alias name.
@@ -840,19 +929,26 @@ mod raw_abi {
         family_ptr: *const u8,
         family_len: usize,
     ) {
-        if engine.is_null() || data_ptr.is_null() || data_len == 0 {
+        if engine.is_null()
+            || data_ptr.is_null()
+            || data_len == 0
+            || data_len > isize::MAX as usize
+            || family_len > isize::MAX as usize
+        {
             return;
         }
-        // SAFETY: Validated non-null pointers and slice bounds from host.
-        let engine = unsafe { &*engine };
-        let bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
-        let family = if family_ptr.is_null() || family_len == 0 {
-            None
-        } else {
-            let fam_bytes = unsafe { slice::from_raw_parts(family_ptr, family_len) };
-            std::str::from_utf8(fam_bytes).ok()
-        };
-        engine.register_font_with_family(bytes.to_vec(), family);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Validated non-null pointers and slice bounds <= isize::MAX from host.
+            let engine = unsafe { &*engine };
+            let bytes = unsafe { slice::from_raw_parts(data_ptr, data_len) };
+            let family = if family_ptr.is_null() || family_len == 0 {
+                None
+            } else {
+                let fam_bytes = unsafe { slice::from_raw_parts(family_ptr, family_len) };
+                std::str::from_utf8(fam_bytes).ok()
+            };
+            engine.register_font_with_family(bytes.to_vec(), family);
+        }));
     }
 
     /// Updates resource limits on a [`CoreWasmEngine`].
@@ -869,14 +965,19 @@ mod raw_abi {
         if engine.is_null() {
             return;
         }
-        // SAFETY: Validated non-null exclusive engine pointer.
-        let engine = unsafe { &mut *engine };
-        engine.set_limits(max_dom_nodes, max_pages, max_nesting_depth);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Validated non-null exclusive engine pointer.
+            let engine = unsafe { &mut *engine };
+            engine.set_limits(max_dom_nodes, max_pages, max_nesting_depth);
+        }));
     }
 
     /// Sets target PDF standard on a [`CoreWasmEngine`]:
     /// `0` = Standard, `1` = Tagged, `2` = PDF/UA-1, `3` = PDF/A-2b, `4` = PDF/A-2a,
-    /// `5` = PDF/A-3b, `6` = PDF/A-3a, `7` = PDF/A-4, `8` = PDF/A-4f, `9` = PDF/A-4e.
+    /// `5` = PDF/A-3b, `6` = PDF/A-3a, `7` = PDF/A-4, `8` = PDF/A-4f, `9` = PDF/A-4e,
+    /// `10` = PDF/A-2a+UA-1, `11` = PDF/A-3a+UA-1.
+    ///
+    /// Returns `1` on success, or `0` if `engine` is null or `standard_code` is invalid.
     ///
     /// # Safety
     /// `engine` must be null or a live engine pointer.
@@ -884,13 +985,12 @@ mod raw_abi {
     pub unsafe extern "C" fn pagedom_engine_set_pdf_standard(
         engine: *mut CoreWasmEngine,
         standard_code: u32,
-    ) {
+    ) -> i32 {
         if engine.is_null() {
-            return;
+            return 0;
         }
-        // SAFETY: Validated non-null exclusive engine pointer.
-        let engine = unsafe { &mut *engine };
         let standard = match standard_code {
+            0 => super::PdfStandard::Standard,
             1 => super::PdfStandard::Tagged,
             2 => super::PdfStandard::PdfUa1,
             3 => super::PdfStandard::PdfA2b,
@@ -902,9 +1002,15 @@ mod raw_abi {
             9 => super::PdfStandard::PdfA4e,
             10 => super::PdfStandard::PdfA2aUa1,
             11 => super::PdfStandard::PdfA3aUa1,
-            _ => super::PdfStandard::Standard,
+            _ => return 0,
         };
-        engine.set_pdf_standard(standard);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Validated non-null exclusive engine pointer.
+            let engine = unsafe { &mut *engine };
+            engine.set_pdf_standard(standard);
+            1
+        }))
+        .unwrap_or(0)
     }
 
     /// Renders a UTF-8 HTML document into an opaque [`RawRenderResult`].
@@ -925,36 +1031,52 @@ mod raw_abi {
                 dom_nodes: 0,
             }));
         }
-        // SAFETY: Validated non-null engine pointer and readable HTML byte slice.
-        let engine = unsafe { &*engine };
-        let html_bytes = if html_ptr.is_null() || html_len == 0 {
-            &[]
-        } else {
-            unsafe { slice::from_raw_parts(html_ptr, html_len) }
-        };
+        if !html_ptr.is_null() && html_len > isize::MAX as usize {
+            return Box::into_raw(Box::new(RawRenderResult {
+                is_ok: false,
+                data: b"HTML input length exceeds isize::MAX".to_vec(),
+                pages: 0,
+                dom_nodes: 0,
+            }));
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: Validated non-null engine pointer and readable HTML byte slice (len <= isize::MAX).
+            let engine = unsafe { &*engine };
+            let html_bytes = if html_ptr.is_null() || html_len == 0 {
+                &[]
+            } else {
+                unsafe { slice::from_raw_parts(html_ptr, html_len) }
+            };
 
-        let result = match std::str::from_utf8(html_bytes) {
-            Ok(html) => match engine.render_profiled(html, Vec::new()) {
-                Ok((pdf, profile)) => RawRenderResult {
-                    is_ok: true,
-                    data: pdf,
-                    pages: profile.pages,
-                    dom_nodes: profile.dom_nodes,
+            match std::str::from_utf8(html_bytes) {
+                Ok(html) => match engine.render_profiled(html, Vec::new()) {
+                    Ok((pdf, profile)) => RawRenderResult {
+                        is_ok: true,
+                        data: pdf,
+                        pages: profile.pages,
+                        dom_nodes: profile.dom_nodes,
+                    },
+                    Err(msg) => RawRenderResult {
+                        is_ok: false,
+                        data: msg.into_bytes(),
+                        pages: 0,
+                        dom_nodes: 0,
+                    },
                 },
-                Err(msg) => RawRenderResult {
+                Err(err) => RawRenderResult {
                     is_ok: false,
-                    data: msg.into_bytes(),
+                    data: format!("invalid UTF-8 HTML: {err}").into_bytes(),
                     pages: 0,
                     dom_nodes: 0,
                 },
-            },
-            Err(err) => RawRenderResult {
-                is_ok: false,
-                data: format!("invalid UTF-8 HTML: {err}").into_bytes(),
-                pages: 0,
-                dom_nodes: 0,
-            },
-        };
+            }
+        }))
+        .unwrap_or_else(|_| RawRenderResult {
+            is_ok: false,
+            data: b"internal panic during PDF rendering".to_vec(),
+            pages: 0,
+            dom_nodes: 0,
+        });
         Box::into_raw(Box::new(result))
     }
 
@@ -1043,8 +1165,8 @@ mod tests {
     #[test]
     fn core_wasm_engine_renders_box_and_enforces_limits() {
         let mut engine = CoreWasmEngine::new();
-        engine.set_default_page_size(595.28, 841.89);
-        engine.set_default_margins(36.0, 36.0, 36.0, 36.0);
+        engine.set_default_page_size(595.28, 841.89).unwrap();
+        engine.set_default_margins(36.0, 36.0, 36.0, 36.0).unwrap();
         let (pdf, profile) = engine
             .render_profiled(
                 "<div style='width:100pt;height:40pt;background:#1d4ed8;'></div>",
@@ -1214,6 +1336,12 @@ mod tests {
         let doc = engine.layout_document(html, Vec::new()).unwrap();
         assert_eq!(out.pdf, doc.to_pdf().unwrap());
         assert_eq!(out.diagnostics, doc.diagnostics());
+        let (profiled_pdf, profile, profiled_diagnostics) = engine
+            .render_profiled_with_diagnostics(html, Vec::new())
+            .unwrap();
+        assert_eq!(profiled_pdf, out.pdf);
+        assert_eq!(profile.pages, 1);
+        assert_eq!(profiled_diagnostics, out.diagnostics);
         assert!(
             out.diagnostics
                 .iter()
@@ -1232,7 +1360,7 @@ mod tests {
     #[cfg(feature = "js")]
     #[test]
     fn wasm_render_result_take_pdf_moves_buffer_once() {
-        let engine = PagedomEngine::new();
+        let mut engine = PagedomEngine::new();
         let mut res = engine
             .render_html_profiled(
                 "<div style='width:60pt;height:20pt;background:#111;'></div>",
@@ -1247,5 +1375,41 @@ mod tests {
         assert_eq!(res.take_pdf().len(), 0);
         assert_eq!(res.pdf().len(), 0);
         assert_eq!(res.pdf_bytes(), expected_len);
+    }
+
+    #[test]
+    fn step4_wasm_validation_and_raw_abi_bounds() {
+        let mut engine = CoreWasmEngine::new();
+        assert!(engine.set_default_page_size(0.0, 100.0).is_err());
+        assert!(engine.set_default_page_size(f32::NAN, 100.0).is_err());
+        assert!(engine.set_default_page_size(100.0, -5.0).is_err());
+        assert!(engine.set_default_margins(-1.0, 0.0, 0.0, 0.0).is_err());
+        assert!(
+            engine
+                .set_default_margins(0.0, f32::INFINITY, 0.0, 0.0)
+                .is_err()
+        );
+
+        #[cfg(feature = "raw-abi")]
+        #[allow(unsafe_code)]
+        {
+            use raw_abi::*;
+            let handle = pagedom_engine_new();
+            assert!(!handle.is_null());
+            // SAFETY: valid handle returned by `pagedom_engine_new`.
+            unsafe {
+                assert_eq!(pagedom_engine_set_pdf_standard(handle, 10), 1);
+                assert_eq!(pagedom_engine_set_pdf_standard(handle, 11), 1);
+                assert_eq!(pagedom_engine_set_pdf_standard(handle, 99), 0);
+
+                // Length exceeding `isize::MAX` must be rejected safely without constructing a slice.
+                let dummy = 0u8;
+                let res = pagedom_engine_render_html(handle, &raw const dummy, usize::MAX);
+                assert_eq!(pagedom_result_is_ok(res), 0);
+                pagedom_result_free(res);
+
+                pagedom_engine_free(handle);
+            }
+        }
     }
 }

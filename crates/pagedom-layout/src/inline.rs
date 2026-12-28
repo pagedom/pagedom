@@ -959,7 +959,10 @@ impl PreparedInline {
                             *link_struct_node,
                         );
                         let transformed = apply_text_transform(text, style.text_transform);
-                        let tab_expanded = if *preserve_whitespace && transformed.contains('\t') {
+                        let tab_expanded = if (*preserve_whitespace
+                            || style.white_space.preserves_spaces())
+                            && transformed.contains('\t')
+                        {
                             Cow::Owned(expand_tabs_with_col(
                                 &transformed,
                                 style.tab_size(),
@@ -1111,7 +1114,7 @@ impl PreparedInline {
                         let call_text = eval_footnote_pseudo_text(
                             fn_item.call_style.content(),
                             fn_item.ordinal,
-                            &pagedom_css::CounterStyleRegistry::default(),
+                            &fn_item.counter_styles,
                         );
                         let text_shadows_id = push_shadows(fn_item.call_style.text_shadows());
                         let families = to_parley_families(&fn_item.call_style.font_family);
@@ -1386,6 +1389,21 @@ impl PreparedInline {
             self.block_hyphens == Hyphens::Auto || !self.soft_hyphen_positions.is_empty();
         let suppress_hyphens = ellipsis_active && !self.block_wraps;
 
+        let mut forced_break_lines: Vec<bool> = if self.block_text_align_last == TextAlignLast::Auto
+        {
+            Vec::new()
+        } else {
+            self.layout
+                .lines()
+                .map(|line| {
+                    let range = line.text_range();
+                    self.text
+                        .get(range.start..range.end)
+                        .is_some_and(|s| s.ends_with('\n'))
+                })
+                .collect()
+        };
+
         if hyphens_enabled && !suppress_hyphens {
             if let Some(hyphen_glyph) = &self.hyphen_glyph {
                 let mode = match self.block_hyphens {
@@ -1395,11 +1413,13 @@ impl PreparedInline {
                 };
                 entries = apply_hyphenation_to_lines(
                     entries,
+                    &mut forced_break_lines,
                     wrap_width,
                     indent,
                     self.block_lang.as_deref(),
                     mode,
                     self.block_text_align,
+                    self.block_direction,
                     self.block_font_size,
                     &self.soft_hyphen_positions,
                     &self.text,
@@ -1418,6 +1438,7 @@ impl PreparedInline {
             let max_n = max_lines as usize;
             if entries.len() > max_n {
                 entries.truncate(max_n);
+                forced_break_lines.truncate(max_n);
                 if let (Some(last), Some(ellipsis_glyph)) =
                     (entries.last_mut(), self.ellipsis_glyph.as_ref())
                 {
@@ -1427,16 +1448,6 @@ impl PreparedInline {
         }
 
         if self.block_text_align_last != TextAlignLast::Auto {
-            let forced_break_lines: Vec<bool> = self
-                .layout
-                .lines()
-                .map(|line| {
-                    let range = line.text_range();
-                    self.text
-                        .get(range.start..range.end)
-                        .is_some_and(|s| s.ends_with('\n'))
-                })
-                .collect();
             apply_text_align_last(
                 &mut entries,
                 &forced_break_lines,
@@ -1769,9 +1780,16 @@ pub(crate) fn shape_inline_entries_with_pseudos(
         );
     };
 
-    // Pass 1: find the character/byte boundary where the first wrapped line ends.
-    let mut probe = PreparedInline::prepare_with_indent(
+    // Pass 1: find the character/byte boundary where the first wrapped line ends using
+    // `::first-line` metrics so font-size / family / spacing changes affect line wrapping.
+    let probe_items = apply_first_line_to_items(
         &base_items,
+        fline_style,
+        usize::MAX,
+        fl_range_bytes.as_ref(),
+    );
+    let mut probe = PreparedInline::prepare_with_indent(
+        &probe_items,
         block_style,
         apply_text_indent,
         font_cx,
@@ -2976,13 +2994,27 @@ fn measure_hyphen_candidate(
     }
 }
 
-fn realign_line_runs(line: &mut ShapedLine, wrap_width: f32, align: TextAlign, indent: f32) {
+fn resolve_physical_align(align: TextAlign, direction: Direction) -> TextAlign {
+    match (align, direction) {
+        (TextAlign::Start, Direction::Rtl) | (TextAlign::End, Direction::Ltr) => TextAlign::Right,
+        (TextAlign::Start, Direction::Ltr) | (TextAlign::End, Direction::Rtl) => TextAlign::Left,
+        (other, _) => other,
+    }
+}
+
+fn realign_line_runs(
+    line: &mut ShapedLine,
+    wrap_width: f32,
+    align: TextAlign,
+    direction: Direction,
+    indent: f32,
+) {
     let total_w = line_content_width(line);
     let slack = (wrap_width - total_w - indent).max(0.0);
-    let mut x = match align {
-        TextAlign::Right | TextAlign::End => slack,
+    let mut x = match resolve_physical_align(align, direction) {
+        TextAlign::Right => indent + slack,
         TextAlign::Center => indent + slack * 0.5,
-        TextAlign::Start | TextAlign::Left | TextAlign::Justify => indent,
+        _ => indent,
     };
     for run in &mut line.runs {
         run.x_offset = Pt(x);
@@ -2994,6 +3026,7 @@ fn realign_line_preserving_gaps(
     line: &mut ShapedLine,
     wrap_width: f32,
     align: TextAlign,
+    direction: Direction,
     indent: f32,
 ) {
     let Some(first) = line.runs.first() else {
@@ -3003,10 +3036,10 @@ fn realign_line_preserving_gaps(
     let max_x = line_right_edge(line);
     let visual_w = (max_x - min_x).max(0.0);
     let slack = (wrap_width - visual_w - indent).max(0.0);
-    let target_start = match align {
-        TextAlign::Right | TextAlign::End => slack,
+    let target_start = match resolve_physical_align(align, direction) {
+        TextAlign::Right => indent + slack,
         TextAlign::Center => indent + slack * 0.5,
-        TextAlign::Start | TextAlign::Left | TextAlign::Justify => indent,
+        _ => indent,
     };
     let delta = target_start - min_x;
     if delta.abs() > 1e-4 {
@@ -3052,7 +3085,7 @@ fn is_already_hyphenated(prefix: &str) -> bool {
     prefix.ends_with('-') || prefix.ends_with('\u{2010}')
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn try_split_overflowing_line(
     entry: &ShapedLineEntry,
     wrap_width: f32,
@@ -3150,17 +3183,59 @@ fn try_split_overflowing_line(
     };
     trim_leading_whitespace_from_line(&mut tail_line);
 
+    let mut head_footnotes = Vec::new();
+    let mut tail_footnotes = Vec::new();
+    if !entry.footnotes.is_empty() {
+        let mut head_search = 0usize;
+        let mut tail_search = 0usize;
+        for fn_item in &entry.footnotes {
+            let call_text = eval_footnote_pseudo_text(
+                fn_item.call_style.content(),
+                fn_item.ordinal,
+                &fn_item.counter_styles,
+            );
+            let call_size = fn_item.call_style.font_size.raw();
+            let found_in_head = if call_text.is_empty() {
+                false
+            } else {
+                head_runs[head_search..]
+                    .iter()
+                    .position(|r| {
+                        r.text == call_text && (r.font_size.raw() - call_size).abs() < 0.25
+                    })
+                    .is_some_and(|rel| {
+                        head_search += rel + 1;
+                        true
+                    })
+            };
+            if found_in_head {
+                head_footnotes.push(fn_item.clone());
+            } else if !call_text.is_empty()
+                && let Some(rel) = tail_line.runs[tail_search..].iter().position(|r| {
+                    r.text == call_text && (r.font_size.raw() - call_size).abs() < 0.25
+                })
+            {
+                tail_search += rel + 1;
+                tail_footnotes.push(fn_item.clone());
+            } else if r_idx + 1 < entry.line.runs.len() {
+                tail_footnotes.push(fn_item.clone());
+            } else {
+                head_footnotes.push(fn_item.clone());
+            }
+        }
+    }
+
     let head = ShapedLineEntry {
         line: ShapedLine {
             height: entry.line.height,
             baseline: entry.line.baseline,
             runs: head_runs,
         },
-        footnotes: entry.footnotes.clone(),
+        footnotes: head_footnotes,
     };
     let tail = ShapedLineEntry {
         line: tail_line,
-        footnotes: Vec::new(),
+        footnotes: tail_footnotes,
     };
     Some((head, tail))
 }
@@ -3174,6 +3249,7 @@ fn try_pull_up_hyphen(
     lang: Option<&str>,
     mode: HyphensMode,
     align: TextAlign,
+    direction: Direction,
     block_font_size: Pt,
     shy_positions: &[usize],
     full_text: &str,
@@ -3270,21 +3346,23 @@ fn try_pull_up_hyphen(
             cur.line.baseline,
         ));
     }
-    realign_line_preserving_gaps(&mut cur.line, wrap_width, align, cur_indent);
+    realign_line_preserving_gaps(&mut cur.line, wrap_width, align, direction, cur_indent);
 
     next.line.runs[0] = right_run;
-    realign_line_runs(&mut next.line, wrap_width, align, 0.0);
+    realign_line_runs(&mut next.line, wrap_width, align, direction, 0.0);
     true
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_hyphenation_to_lines(
     entries: Vec<ShapedLineEntry>,
+    forced_break_lines: &mut Vec<bool>,
     wrap_width: f32,
     first_line_indent: f32,
     lang: Option<&str>,
     mode: HyphensMode,
     align: TextAlign,
+    direction: Direction,
     block_font_size: Pt,
     shy_positions: &[usize],
     full_text: &str,
@@ -3295,9 +3373,16 @@ fn apply_hyphenation_to_lines(
     }
 
     // Step 1: Split any line that still overflows `wrap_width` (bounded iterations).
+    let track_forced = !forced_break_lines.is_empty();
+    let old_forced = if track_forced {
+        std::mem::take(forced_break_lines)
+    } else {
+        Vec::new()
+    };
     let mut out: Vec<ShapedLineEntry> = Vec::with_capacity(entries.len());
     let mut cursor = 0usize;
-    for entry in entries {
+    for (entry_idx, entry) in entries.into_iter().enumerate() {
+        let orig_forced = old_forced.get(entry_idx).copied().unwrap_or(false);
         let mut pending = entry;
         let mut splits = 0usize;
         while splits < 32 {
@@ -3317,16 +3402,22 @@ fn apply_hyphenation_to_lines(
                 hyphen_glyph,
             ) {
                 let mut h = head;
-                realign_line_runs(&mut h.line, wrap_width, align, line_indent);
+                realign_line_runs(&mut h.line, wrap_width, align, direction, line_indent);
                 out.push(h);
+                if track_forced {
+                    forced_break_lines.push(false);
+                }
                 pending = tail;
-                realign_line_runs(&mut pending.line, wrap_width, align, 0.0);
+                realign_line_runs(&mut pending.line, wrap_width, align, direction, 0.0);
                 splits += 1;
             } else {
                 break;
             }
         }
         out.push(pending);
+        if track_forced {
+            forced_break_lines.push(orig_forced);
+        }
     }
 
     // Step 2: Greedy pull-up of hyphenated prefix from line `i + 1` into remaining slack on line `i`.
@@ -3350,6 +3441,7 @@ fn apply_hyphenation_to_lines(
             lang,
             mode,
             align,
+            direction,
             block_font_size,
             shy_positions,
             full_text,
@@ -3728,6 +3820,7 @@ fn count_collapsed_chars_and_split(
     (consumed, None)
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_first_line_to_items(
     items: &[InlineItem],
     first_line_style: &ComputedStyle,
@@ -3827,6 +3920,31 @@ fn apply_first_line_to_items(
                 });
             }
         } else {
+            match item {
+                InlineItem::LineBreak { .. } => {
+                    // Hard line break terminates the first line immediately.
+                    seen_chars = first_line_end_chars;
+                }
+                InlineItem::FootnoteCall(fn_item) if seen_chars < first_line_end_chars => {
+                    let call_text = eval_footnote_pseudo_text(
+                        fn_item.call_style.content(),
+                        fn_item.ordinal,
+                        &fn_item.counter_styles,
+                    );
+                    seen_chars += call_text.chars().count();
+                    prev_was_ws = false;
+                }
+                InlineItem::ListMarker { text, .. } if seen_chars < first_line_end_chars => {
+                    seen_chars += text.chars().count();
+                    prev_was_ws = text.ends_with(char::is_whitespace);
+                }
+                InlineItem::TargetCounter { .. } | InlineItem::Leader { .. }
+                    if seen_chars < first_line_end_chars =>
+                {
+                    prev_was_ws = false;
+                }
+                _ => {}
+            }
             out.push(item.clone());
         }
     }

@@ -13,9 +13,9 @@
 use std::sync::Arc;
 
 use pagedom_css::{
-    BorderSide, BorderStyle, Borders, BoxSizing, ClipFillRule, ClipPath, Color, ComputedStyle,
-    CornerRadii, Display, InsetValue, LengthOrPercent, Overflow, Position, Pt, SizeValue,
-    StyleTree, TextAlign, WhiteSpace,
+    BorderSide, BorderStyle, Borders, BoxSizing, CalcSize, ClipFillRule, ClipPath, Color,
+    ComputedStyle, CornerRadii, Display, InsetValue, LengthOrPercent, Overflow, Position, Pt,
+    SizeValue, StyleTree, TextAlign, WhiteSpace,
 };
 use pagedom_dom::{Document, ElementData, NodeData, NodeId};
 
@@ -355,14 +355,14 @@ fn build_password_input(
     let dot_d = (font_size * 0.42).max(2.0);
     let step = (font_size * 0.62).max(dot_d + 0.5);
     let pad = node.style.padding;
-    let bw = node.style.borders;
-    let border_box_w = node.style.width.resolve(Pt(140.0)).map_or(140.0, Pt::raw);
-    let content_w = (border_box_w
-        - pad.left.raw()
-        - pad.right.raw()
-        - bw.left.width.raw()
-        - bw.right.width.raw())
-    .max(step);
+    let bw = node.style.borders.widths();
+    let border_box_w = match node.style.width {
+        SizeValue::Percent(_) => 140.0,
+        _ => node.style.width.resolve(Pt(140.0)).map_or(140.0, Pt::raw),
+    };
+    let content_w =
+        (border_box_w - pad.left.raw() - pad.right.raw() - bw.left.raw() - bw.right.raw())
+            .max(step);
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -400,13 +400,18 @@ fn build_password_input(
 
 fn build_checkbox(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) -> BlockNode {
     let checked = el.attr("checked").is_some();
-    let size = style
-        .width
-        .resolve(Pt(10.0))
-        .map_or(10.0, |p| p.raw().max(6.0));
+    let size = match style.width {
+        SizeValue::Percent(_) => 10.0,
+        _ => style
+            .width
+            .resolve(Pt(10.0))
+            .map_or(10.0, |p| p.raw().max(6.0)),
+    };
     style.display = Display::Block;
     style.box_sizing = BoxSizing::BorderBox;
-    style.width = SizeValue::Length(Pt(size));
+    if !matches!(style.width, SizeValue::Percent(_)) {
+        style.width = SizeValue::Length(Pt(size));
+    }
     style.height = SizeValue::Length(Pt(size));
     if !has_any_border(&style.borders) {
         style.borders = uniform_border(
@@ -432,8 +437,9 @@ fn build_checkbox(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) 
 
     let children = if checked {
         // Vector checkmark polygon filling the content box (border-box minus borders).
-        let border_w = style.borders.left.width.raw() + style.borders.right.width.raw();
-        let border_h = style.borders.top.width.raw() + style.borders.bottom.width.raw();
+        let bw = style.borders.widths();
+        let border_w = bw.horizontal().raw();
+        let border_h = bw.vertical().raw();
         let inner_w = (size - border_w).max(1.0);
         let inner_h = (size - border_h).max(1.0);
         let check_style = vector_polygon_style(
@@ -470,13 +476,18 @@ fn build_checkbox(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) 
 
 fn build_radio(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) -> BlockNode {
     let checked = el.attr("checked").is_some();
-    let size = style
-        .width
-        .resolve(Pt(10.0))
-        .map_or(10.0, |p| p.raw().max(6.0));
+    let size = match style.width {
+        SizeValue::Percent(_) => 10.0,
+        _ => style
+            .width
+            .resolve(Pt(10.0))
+            .map_or(10.0, |p| p.raw().max(6.0)),
+    };
     style.display = Display::Block;
     style.box_sizing = BoxSizing::BorderBox;
-    style.width = SizeValue::Length(Pt(size));
+    if !matches!(style.width, SizeValue::Percent(_)) {
+        style.width = SizeValue::Length(Pt(size));
+    }
     style.height = SizeValue::Length(Pt(size));
     style.border_radius = CornerRadii::uniform(Pt(size * 0.5));
     if !has_any_border(&style.borders) {
@@ -614,22 +625,33 @@ fn build_range(
         .filter(|v| v.is_finite());
     let ratio = compute_ratio(min, max, raw_val);
 
-    let width = style
-        .width
-        .resolve(Pt(120.0))
-        .map_or(120.0, |p| p.raw().max(24.0));
+    let width_is_pct = matches!(style.width, SizeValue::Percent(_));
+    let width = if width_is_pct {
+        120.0
+    } else {
+        style
+            .width
+            .resolve(Pt(120.0))
+            .map_or(120.0, |p| p.raw().max(24.0))
+    };
     let height = 12.0_f32;
     let track_h = 4.0_f32;
     let thumb_d = 8.0_f32;
 
     style.display = Display::Block;
     style.positioning_mut().position = Position::Relative;
-    style.width = SizeValue::Length(Pt(width));
+    if !width_is_pct {
+        style.width = SizeValue::Length(Pt(width));
+    }
     style.height = SizeValue::Length(Pt(height));
     style.padding.top = Pt((height - track_h) * 0.5);
 
     let track_style = ComputedStyle {
-        width: SizeValue::Length(Pt(width)),
+        width: if width_is_pct {
+            SizeValue::Percent(100.0)
+        } else {
+            SizeValue::Length(Pt(width))
+        },
         height: SizeValue::Length(Pt(track_h)),
         background_color: DEFAULT_TRACK_BG,
         border_radius: CornerRadii::uniform(Pt(track_h * 0.5)),
@@ -638,18 +660,30 @@ fn build_range(
         ..ComputedStyle::default()
     };
     let fill_style = ComputedStyle {
-        width: SizeValue::Length(Pt(width * ratio)),
+        width: if width_is_pct {
+            SizeValue::Percent((ratio.clamp(0.0, 1.0) * 100.0).max(0.0))
+        } else {
+            SizeValue::Length(Pt(width * ratio))
+        },
         height: SizeValue::Length(Pt(track_h)),
         background_color: DEFAULT_ACCENT,
         border_radius: CornerRadii::uniform(Pt(track_h * 0.5)),
         ..ComputedStyle::default()
     };
-    let mut track = empty_block(track_style, tag);
+    let mut track = empty_block(track_style, DECORATIVE_TAG);
     track
         .children
-        .push(BlockChild::Block(empty_block(fill_style, tag)));
+        .push(BlockChild::Block(empty_block(fill_style, DECORATIVE_TAG)));
 
-    let thumb_left = (ratio * (width - thumb_d)).clamp(0.0, width - thumb_d);
+    let thumb_left = if width_is_pct {
+        // `ratio * (100% - thumb_d)`, resolved against the actual laid-out track width.
+        InsetValue::Calc(Arc::new(CalcSize::Linear {
+            percent: ratio * 100.0,
+            length: Pt(-ratio * thumb_d),
+        }))
+    } else {
+        InsetValue::Length(Pt((ratio * (width - thumb_d)).clamp(0.0, width - thumb_d)))
+    };
     let mut thumb_style = ComputedStyle {
         width: SizeValue::Length(Pt(thumb_d)),
         height: SizeValue::Length(Pt(thumb_d)),
@@ -660,7 +694,7 @@ fn build_range(
     };
     let tpos = thumb_style.positioning_mut();
     tpos.position = Position::Absolute;
-    tpos.left = InsetValue::Length(Pt(thumb_left));
+    tpos.left = thumb_left;
     tpos.top = InsetValue::Length(Pt((height - thumb_d) * 0.5));
 
     BlockNode {
@@ -675,7 +709,7 @@ fn build_range(
         bookmark: None,
         children: vec![
             BlockChild::Block(track),
-            BlockChild::Block(empty_block(thumb_style, tag)),
+            BlockChild::Block(empty_block(thumb_style, DECORATIVE_TAG)),
         ],
     }
 }
@@ -838,20 +872,34 @@ fn build_bar_widget(
     ratio: f32,
     fill_color: Color,
 ) -> BlockNode {
-    let width = style
-        .width
-        .resolve(Pt(120.0))
-        .map_or(120.0, |p| p.raw().max(16.0));
-    let height = style
-        .height
-        .resolve(Pt(8.0))
-        .map_or(8.0, |p| p.raw().max(4.0));
+    let width_is_pct = matches!(style.width, SizeValue::Percent(_));
+    let width = if width_is_pct {
+        120.0
+    } else {
+        style
+            .width
+            .resolve(Pt(120.0))
+            .map_or(120.0, |p| p.raw().max(16.0))
+    };
+    let height_is_pct = matches!(style.height, SizeValue::Percent(_));
+    let height = if height_is_pct {
+        8.0
+    } else {
+        style
+            .height
+            .resolve(Pt(8.0))
+            .map_or(8.0, |p| p.raw().max(4.0))
+    };
     let radius = height * 0.5;
 
     style.display = Display::Block;
     style.box_sizing = BoxSizing::BorderBox;
-    style.width = SizeValue::Length(Pt(width));
-    style.height = SizeValue::Length(Pt(height));
+    if !width_is_pct {
+        style.width = SizeValue::Length(Pt(width));
+    }
+    if !height_is_pct {
+        style.height = SizeValue::Length(Pt(height));
+    }
     style.padding = pagedom_css::Edges::default();
     if style.background_color.a == 0 {
         style.background_color = DEFAULT_TRACK_BG;
@@ -862,9 +910,13 @@ fn build_bar_widget(
     style.overflow_x = Overflow::Hidden;
     style.overflow_y = Overflow::Hidden;
 
-    let fill_w = (width * ratio.clamp(0.0, 1.0)).max(0.0);
+    let ratio_clamped = ratio.clamp(0.0, 1.0);
     let fill_style = ComputedStyle {
-        width: SizeValue::Length(Pt(fill_w)),
+        width: if width_is_pct {
+            SizeValue::Percent(ratio_clamped * 100.0)
+        } else {
+            SizeValue::Length(Pt((width * ratio_clamped).max(0.0)))
+        },
         height: SizeValue::Length(Pt(height)),
         background_color: fill_color,
         border_radius: CornerRadii::uniform(Pt(radius)),
@@ -881,8 +933,8 @@ fn build_bar_widget(
         is_hr: false,
         string_sets: Vec::new(),
         bookmark: None,
-        children: if fill_w > 0.0 {
-            vec![BlockChild::Block(empty_block(fill_style, tag))]
+        children: if ratio_clamped > 0.0 {
+            vec![BlockChild::Block(empty_block(fill_style, DECORATIVE_TAG))]
         } else {
             Vec::new()
         },
@@ -912,25 +964,56 @@ fn build_meter(
     tag: FragmentTag,
 ) -> BlockNode {
     let min = parse_attr_f32(el, "min", 0.0);
-    let max = parse_attr_f32(el, "max", 1.0);
+    let max = parse_attr_f32(el, "max", 1.0).max(min);
     let val = parse_attr_f32(el, "value", min);
     let ratio = compute_ratio(min, max, Some(val));
-    let val_clamped = f64::from(val).clamp(f64::from(min), f64::from(max).max(f64::from(min)));
+    let min_f = f64::from(min);
+    let max_f = f64::from(max);
+    let val_clamped = f64::from(val).clamp(min_f, max_f);
     let low = el
         .attr("low")
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite());
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(min_f, max_f));
     let high = el
         .attr("high")
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite());
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(low.unwrap_or(min_f), max_f));
+    let optimum = el
+        .attr("optimum")
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(min_f, max_f));
 
-    let fill_color =
-        if low.is_some_and(|l| val_clamped < l) || high.is_some_and(|h| val_clamped > h) {
-            Color::rgb(217, 119, 6) // #d97706 amber warning
+    let in_low = low.is_some_and(|l| val_clamped < l);
+    let in_high = high.is_some_and(|h| val_clamped > h);
+    let opt_low = optimum.zip(low).is_some_and(|(o, l)| o < l);
+    let opt_high = optimum.zip(high).is_some_and(|(o, h)| o > h);
+
+    // HTML §4.10.14 <meter> region coloring:
+    // green = optimal, amber = suboptimal, red = even less good.
+    let fill_color = if opt_low {
+        if in_low {
+            Color::rgb(22, 163, 74) // #16a34a green
+        } else if in_high {
+            Color::rgb(220, 38, 38) // #dc2626 red
         } else {
-            Color::rgb(22, 163, 74) // #16a34a green optimal
-        };
+            Color::rgb(217, 119, 6) // #d97706 amber
+        }
+    } else if opt_high {
+        if in_high {
+            Color::rgb(22, 163, 74) // #16a34a green
+        } else if in_low {
+            Color::rgb(220, 38, 38) // #dc2626 red
+        } else {
+            Color::rgb(217, 119, 6) // #d97706 amber
+        }
+    } else if in_low || in_high {
+        Color::rgb(217, 119, 6) // #d97706 amber
+    } else {
+        Color::rgb(22, 163, 74) // #16a34a green
+    };
 
     build_bar_widget(el, style, background_layers, tag, ratio, fill_color)
 }

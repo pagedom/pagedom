@@ -230,12 +230,16 @@ enum ParseOutcome {
     Run(Box<CliConfig>),
 }
 
+fn next_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
 #[allow(clippy::too_many_lines)]
 fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
-    if args.iter().any(|a| a == "-V" || a == "--version") {
-        return Ok(ParseOutcome::Version);
-    }
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.is_empty() {
         return Ok(ParseOutcome::Help);
     }
 
@@ -260,6 +264,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut background_html: Option<PathBuf> = None;
     let mut show_diagnostics = false;
     let mut strict_warnings = false;
+    let mut positional_only = false;
 
     let mut i = 0;
     if args.first().map(String::as_str) == Some("watch") {
@@ -268,45 +273,38 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     }
 
     while i < args.len() {
+        if positional_only {
+            inputs.push(PathBuf::from(&args[i]));
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
+            "--" => {
+                positional_only = true;
+            }
+            "-V" | "--version" => {
+                return Ok(ParseOutcome::Version);
+            }
+            "-h" | "--help" => {
+                return Ok(ParseOutcome::Help);
+            }
             "-o" | "--output" => {
-                i += 1;
-                if i < args.len() {
-                    output = Some(PathBuf::from(&args[i]));
-                } else {
-                    return Err("missing value for --output".to_owned());
-                }
+                output = Some(PathBuf::from(next_value(args, &mut i, "--output")?));
             }
             "--out-dir" => {
-                i += 1;
-                if i < args.len() {
-                    out_dir = Some(PathBuf::from(&args[i]));
-                } else {
-                    return Err("missing value for --out-dir".to_owned());
-                }
+                out_dir = Some(PathBuf::from(next_value(args, &mut i, "--out-dir")?));
             }
             "--css" => {
-                i += 1;
-                if i < args.len() {
-                    css_files.push(PathBuf::from(&args[i]));
-                } else {
-                    return Err("missing value for --css".to_owned());
-                }
+                css_files.push(PathBuf::from(next_value(args, &mut i, "--css")?));
             }
             "--watch" => {
                 watch = true;
             }
             "--interval-ms" => {
-                i += 1;
-                if i < args.len() {
-                    match args[i].parse::<u64>() {
-                        Ok(ms) if ms >= 1 => interval_ms = ms,
-                        _ => {
-                            return Err(format!("invalid --interval-ms value: {}", args[i]));
-                        }
-                    }
-                } else {
-                    return Err("missing value for --interval-ms".to_owned());
+                let val = next_value(args, &mut i, "--interval-ms")?;
+                match val.parse::<u64>() {
+                    Ok(ms) if ms >= 1 => interval_ms = ms,
+                    _ => return Err(format!("invalid --interval-ms value: {val}")),
                 }
             }
             "--once" => {
@@ -353,118 +351,81 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                 pdf_standard = pagedom::PdfStandard::PdfA4e;
             }
             "--pdf-standard" => {
-                i += 1;
-                if i < args.len() {
-                    if let Some(std) = pagedom::PdfStandard::parse(&args[i]) {
-                        pdf_standard = std;
-                    } else {
-                        return Err(format!("unknown --pdf-standard value: {}", args[i]));
-                    }
+                let val = next_value(args, &mut i, "--pdf-standard")?;
+                if let Some(std) = pagedom::PdfStandard::parse(val) {
+                    pdf_standard = std;
                 } else {
-                    return Err("missing value for --pdf-standard".to_owned());
+                    return Err(format!("unknown --pdf-standard value: {val}"));
                 }
             }
             "--pages" => {
-                i += 1;
-                if i < args.len() {
-                    pages = Some(parse_page_spec(&args[i])?);
-                } else {
-                    return Err("missing value for --pages".to_owned());
-                }
+                let val = next_value(args, &mut i, "--pages")?;
+                pages = Some(parse_page_spec(val)?);
             }
             "--watermark-html" => {
-                i += 1;
-                if i < args.len() {
-                    watermark_html = Some(PathBuf::from(&args[i]));
-                } else {
-                    return Err("missing value for --watermark-html".to_owned());
-                }
+                watermark_html = Some(PathBuf::from(next_value(args, &mut i, "--watermark-html")?));
             }
             "--background-html" => {
-                i += 1;
-                if i < args.len() {
-                    background_html = Some(PathBuf::from(&args[i]));
-                } else {
-                    return Err("missing value for --background-html".to_owned());
-                }
+                background_html = Some(PathBuf::from(next_value(
+                    args,
+                    &mut i,
+                    "--background-html",
+                )?));
             }
             "--xmp" => {
                 xmp_metadata = true;
             }
             "--title" => {
-                i += 1;
-                if i < args.len() {
-                    meta_overrides.title = Some(args[i].clone());
-                }
+                meta_overrides.title = Some(next_value(args, &mut i, "--title")?.to_owned());
             }
             "--lang" | "--language" => {
-                i += 1;
-                if i < args.len() {
-                    meta_overrides.language = Some(args[i].clone());
-                }
+                meta_overrides.language = Some(next_value(args, &mut i, "--lang")?.to_owned());
             }
             "--author" => {
-                i += 1;
-                if i < args.len() {
-                    meta_overrides.authors.push(args[i].clone());
-                }
+                meta_overrides
+                    .authors
+                    .push(next_value(args, &mut i, "--author")?.to_owned());
             }
             "--description" => {
-                i += 1;
-                if i < args.len() {
-                    meta_overrides.description = Some(args[i].clone());
-                }
+                meta_overrides.description =
+                    Some(next_value(args, &mut i, "--description")?.to_owned());
             }
             "--creation-date" => {
-                i += 1;
-                if i < args.len() {
-                    if let Some(dt) = pagedom::PdfDateTime::parse_iso8601(&args[i]) {
-                        creation_date = Some(dt);
-                    } else {
-                        return Err(format!("invalid ISO 8601 --creation-date: {}", args[i]));
-                    }
+                let val = next_value(args, &mut i, "--creation-date")?;
+                if let Some(dt) = pagedom::PdfDateTime::parse_iso8601(val) {
+                    creation_date = Some(dt);
+                } else {
+                    return Err(format!("invalid ISO 8601 --creation-date: {val}"));
                 }
             }
             "--attach" => {
-                i += 1;
-                if i < args.len() {
-                    attachments.push(AttachmentSpec {
-                        path: PathBuf::from(&args[i]),
-                        factur_x: false,
-                    });
-                }
+                let val = next_value(args, &mut i, "--attach")?;
+                attachments.push(AttachmentSpec {
+                    path: PathBuf::from(val),
+                    factur_x: false,
+                });
             }
             "--attach-factur-x" | "--attach-zugferd" => {
-                i += 1;
-                if i < args.len() {
-                    attachments.push(AttachmentSpec {
-                        path: PathBuf::from(&args[i]),
-                        factur_x: true,
-                    });
-                }
+                let val = next_value(args, &mut i, "--attach-factur-x")?;
+                attachments.push(AttachmentSpec {
+                    path: PathBuf::from(val),
+                    factur_x: true,
+                });
             }
             "--profile" => {
                 show_profile = true;
             }
             "--flamegraph" => {
-                i += 1;
-                if i < args.len() {
-                    flamegraph_path = Some(PathBuf::from(&args[i]));
-                }
+                flamegraph_path = Some(PathBuf::from(next_value(args, &mut i, "--flamegraph")?));
             }
             "--folded" => {
-                i += 1;
-                if i < args.len() {
-                    folded_path = Some(PathBuf::from(&args[i]));
-                }
+                folded_path = Some(PathBuf::from(next_value(args, &mut i, "--folded")?));
             }
             "--runs" => {
-                i += 1;
-                if i < args.len()
-                    && let Ok(parsed) = args[i].parse::<usize>()
-                    && parsed >= 1
-                {
-                    runs = parsed;
+                let val = next_value(args, &mut i, "--runs")?;
+                match val.parse::<usize>() {
+                    Ok(parsed) if parsed >= 1 => runs = parsed,
+                    _ => return Err(format!("invalid --runs value (expected >= 1): {val}")),
                 }
             }
             other if !other.starts_with('-') => {
@@ -714,12 +675,37 @@ fn is_watched_asset_extension(path: &Path) -> bool {
     )
 }
 
+/// Drops `.` components so `./a.svg` and `a.svg` compare equal.
+fn strip_cur_dir(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
+}
+
+/// Returns `true` if both paths name the same file, resolving relative/absolute spellings, `..`,
+/// and symlinked parents on disk when a lexical comparison is inconclusive.
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    if strip_cur_dir(a) == strip_cur_dir(b) {
+        return true;
+    }
+    // Only touch the filesystem for plausible matches; this runs per file on every poll.
+    let same_name = match (a.file_name(), b.file_name()) {
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    };
+    same_name
+        && matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 fn record_file_stamp(snapshot: &mut WatchSnapshot, path: &Path) {
     if let Ok(meta) = fs::metadata(path)
         && meta.is_file()
     {
         snapshot.insert(
-            path.to_path_buf(),
+            strip_cur_dir(path),
             FileStamp {
                 len: meta.len(),
                 modified: meta.modified().ok(),
@@ -728,7 +714,12 @@ fn record_file_stamp(snapshot: &mut WatchSnapshot, path: &Path) {
     }
 }
 
-fn scan_watch_dir(dir: &Path, exclude_output: &Path, depth: usize, snapshot: &mut WatchSnapshot) {
+fn scan_watch_dir(
+    dir: &Path,
+    excluded_outputs: &[&Path],
+    depth: usize,
+    snapshot: &mut WatchSnapshot,
+) {
     if depth > MAX_WATCH_DEPTH || snapshot.len() >= MAX_WATCH_FILES {
         return;
     }
@@ -742,7 +733,7 @@ fn scan_watch_dir(dir: &Path, exclude_output: &Path, depth: usize, snapshot: &mu
         if snapshot.len() >= MAX_WATCH_FILES {
             break;
         }
-        if path == exclude_output {
+        if excluded_outputs.iter().any(|ex| is_same_file(ex, &path)) {
             continue;
         }
         if path
@@ -756,10 +747,10 @@ fn scan_watch_dir(dir: &Path, exclude_output: &Path, depth: usize, snapshot: &mu
             continue;
         };
         if meta.is_dir() {
-            scan_watch_dir(&path, exclude_output, depth + 1, snapshot);
+            scan_watch_dir(&path, excluded_outputs, depth + 1, snapshot);
         } else if meta.is_file() && is_watched_asset_extension(&path) {
             snapshot.insert(
-                path,
+                strip_cur_dir(&path),
                 FileStamp {
                     len: meta.len(),
                     modified: meta.modified().ok(),
@@ -772,7 +763,13 @@ fn scan_watch_dir(dir: &Path, exclude_output: &Path, depth: usize, snapshot: &mu
 fn collect_watch_snapshot(config: &CliConfig) -> WatchSnapshot {
     let mut snapshot = WatchSnapshot::new();
     let input = config.primary_input();
-    let output = config.primary_output();
+    let mut excluded: Vec<&Path> = vec![config.primary_output()];
+    if let Some(fg) = config.flamegraph_path.as_deref() {
+        excluded.push(fg);
+    }
+    if let Some(folded) = config.folded_path.as_deref() {
+        excluded.push(folded);
+    }
 
     if let Some(parent) = input.parent() {
         let dir = if parent.as_os_str().is_empty() {
@@ -780,7 +777,7 @@ fn collect_watch_snapshot(config: &CliConfig) -> WatchSnapshot {
         } else {
             parent
         };
-        scan_watch_dir(dir, output, 0, &mut snapshot);
+        scan_watch_dir(dir, &excluded, 0, &mut snapshot);
     }
 
     // Always include explicitly specified input, stylesheets, attachments, and overlay templates.
@@ -927,16 +924,15 @@ fn render_pdf_with_options(
             diagnostics,
         })
     } else if collect_diagnostics {
-        let start = Instant::now();
-        let output = engine
-            .render_html_with_diagnostics(html, options)
+        let (bytes, profile, diagnostics) = engine
+            .render_html_profiled_with_diagnostics(html, options)
             .map_err(|err| format!("render failed: {err}"))?;
-        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let elapsed_ms = profile.total_us as f64 / 1000.0;
         Ok(CliRenderResult {
-            bytes: output.pdf,
-            profile: None,
+            bytes,
+            profile: Some(profile),
             elapsed_ms,
-            diagnostics: output.diagnostics,
+            diagnostics,
         })
     } else {
         let (bytes, profile) = engine
@@ -966,8 +962,21 @@ fn render_once(
         config.show_diagnostics,
     )?;
     if config.show_diagnostics {
+        let mut has_warning_or_error = false;
         for diag in &rendered.diagnostics {
             eprintln!("{diag}");
+            if matches!(
+                diag.severity,
+                pagedom::DiagnosticSeverity::Warning | pagedom::DiagnosticSeverity::Error
+            ) {
+                has_warning_or_error = true;
+            }
+        }
+        if config.strict_warnings && has_warning_or_error {
+            return Err(format!(
+                "aborting due to --strict-warnings ({} diagnostic(s))",
+                rendered.diagnostics.len()
+            ));
         }
     }
     let bytes = rendered.bytes;
@@ -1360,15 +1369,21 @@ fn main() -> ExitCode {
 
     let total_cold_ms = init_ms + render_times_ms[0];
     if config.runs > 1 {
-        let mut sorted = render_times_ms.clone();
+        let mut sorted = render_times_ms[1..].to_vec();
         sorted.sort_by(f64::total_cmp);
         let median_ms = sorted[sorted.len() / 2];
+        let warm_count = sorted.len();
+        let run_label = if warm_count == 1 {
+            "1 warm run".to_owned()
+        } else {
+            format!("{warm_count} warm runs")
+        };
         eprintln!(
-            "pagedom: wrote {} ({} bytes) | init: {:.2} ms | warm median ({} runs): {:.2} ms",
+            "pagedom: wrote {} ({} bytes) | init: {:.2} ms | cold: {:.2} ms | warm median ({run_label}): {:.2} ms",
             output_path.display(),
             last_pdf.len(),
             init_ms,
-            config.runs,
+            render_times_ms[0],
             median_ms
         );
     } else {
@@ -1784,5 +1799,107 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step4_cli_flag_validation_and_separators() {
+        for flag in [
+            "--title",
+            "--lang",
+            "--author",
+            "--description",
+            "--creation-date",
+            "--attach",
+            "--attach-factur-x",
+            "--flamegraph",
+            "--folded",
+            "--runs",
+        ] {
+            let err = parse_args(&args(&["in.html", flag])).expect_err("missing value must fail");
+            assert!(err.contains("missing value"), "{flag}: {err}");
+        }
+
+        assert!(parse_args(&args(&["in.html", "--runs", "0"])).is_err());
+        assert!(parse_args(&args(&["in.html", "--runs", "abc"])).is_err());
+
+        // `-V` / `-h` as flag values must not trigger version/help.
+        let ParseOutcome::Run(cfg) =
+            parse_args(&args(&["in.html", "--title", "-V", "--author", "-h"]))
+                .expect("values starting with - should parse")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.meta_overrides.title.as_deref(), Some("-V"));
+        assert_eq!(cfg.meta_overrides.authors, vec!["-h".to_owned()]);
+
+        // `--` end-of-options separator accepts filenames beginning with `-`.
+        let ParseOutcome::Run(cfg) =
+            parse_args(&args(&["--", "-weird.html"])).expect("positional after --")
+        else {
+            panic!("expected Run");
+        };
+        assert_eq!(cfg.inputs, vec![PathBuf::from("-weird.html")]);
+
+        // Watch snapshot excludes flamegraph output path.
+        let dir = make_temp_dir("watch_fg");
+        let html = dir.join("doc.html");
+        let fg = dir.join("profile.svg");
+        fs::write(&html, "<p>Hi</p>").expect("write html");
+        fs::write(&fg, "<svg/>").expect("write svg");
+        let ParseOutcome::Run(wcfg) = parse_args(&args(&[
+            "watch",
+            html.to_str().expect("utf8"),
+            "--flamegraph",
+            fg.to_str().expect("utf8"),
+            "--once",
+        ]))
+        .expect("parse watch") else {
+            panic!("expected Run");
+        };
+        let snap = collect_watch_snapshot(&wcfg);
+        assert!(
+            !snap.contains_key(&fg),
+            "flamegraph must be excluded from watch scan"
+        );
+
+        // Differently spelled paths to the same output are excluded too.
+        let dotted = dir.join(".").join("profile.svg");
+        let via_parent = dir.join("sub").join("..").join("profile.svg");
+        fs::create_dir_all(dir.join("sub")).expect("create sub dir");
+        for spelling in [&dotted, &via_parent] {
+            let mut snap = WatchSnapshot::new();
+            scan_watch_dir(&dir, &[spelling.as_path()], 0, &mut snap);
+            assert!(
+                !snap.contains_key(&fg),
+                "{} not excluded",
+                spelling.display()
+            );
+            assert!(snap.contains_key(&html));
+        }
+        // `scan_watch_dir(".")` yields `./profile.svg` for `--flamegraph profile.svg`; neither
+        // exists here, so this must match without touching the filesystem.
+        assert!(is_same_file(
+            Path::new("profile.svg"),
+            Path::new("./profile.svg")
+        ));
+        assert!(!is_same_file(
+            Path::new("profile.svg"),
+            Path::new("./sub/profile.svg")
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // `--diagnostics` works alongside `--profile`.
+        let engine = pagedom::Engine::new();
+        let res = render_pdf_with_options(
+            &engine,
+            "<img src='missing.png'><p>Hi</p>",
+            &pagedom::RenderOptions::default(),
+            None,
+            &OverlayInputs::default(),
+            true,
+        )
+        .expect("render with diag + profile");
+        assert!(res.profile.is_some());
+        assert_ne!(res.diagnostics.len(), 0);
     }
 }

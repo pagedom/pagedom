@@ -165,6 +165,9 @@ struct VirtualColumnResult {
     explicit_links: Vec<(usize, Rect, String, Option<crate::StructNodeId>)>,
     page_layers: Vec<Vec<crate::positioned::LayeredGroup>>,
     container_collector: Option<crate::ContainerSizeCollector>,
+    tracking: crate::paged::PageTrackingState,
+    fixed_elements: Vec<crate::positioned::FixedElement>,
+    deferred_toc: Vec<crate::book::DeferredInlineBlock>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -221,6 +224,9 @@ fn run_virtual_columns(
         explicit_links: col_pag.explicit_links,
         page_layers: col_pag.page_layers,
         container_collector: col_pag.container_collector,
+        tracking: col_pag.tracking,
+        fixed_elements: col_pag.fixed_elements,
+        deferred_toc: col_pag.deferred_toc,
     })
 }
 
@@ -441,6 +447,9 @@ pub(crate) fn layout_multicol_children(
                 ) {
                     dst.extend_from(src);
                 }
+                paginator
+                    .fixed_elements
+                    .extend(std::mem::take(&mut result.fixed_elements));
 
                 // Place virtual columns onto physical pages in bands of `geom.count`.
                 // Pre-bucket per-virtual-column links, anchors, and bookmarks once (O(cols + items)).
@@ -481,6 +490,11 @@ pub(crate) fn layout_multicol_children(
                         buckets
                     };
 
+                let mut toc_entries = std::mem::take(&mut result.deferred_toc);
+                let mut toc_remapped: Vec<Vec<bool>> = toc_entries
+                    .iter()
+                    .map(|e| vec![false; e.placements.len()])
+                    .collect();
                 let mut band_start = 0_usize;
                 while band_start < total_cols {
                     let band_end = (band_start + geom.count).min(total_cols);
@@ -495,6 +509,7 @@ pub(crate) fn layout_multicol_children(
                         let dx = col_x.raw();
                         let dy = band_top_y.raw();
 
+                        let base_frag_idx = paginator.current_page().fragments.len();
                         if let Some(vp) = result.pages.get_mut(vp_idx) {
                             translate_fragments(&mut vp.fragments, dx, dy);
                             paginator
@@ -546,6 +561,49 @@ pub(crate) fn layout_multicol_children(
                                 });
                             }
                         }
+
+                        if let Some(events) = result.tracking.string_events.get_mut(vp_idx) {
+                            for ev in std::mem::take(events) {
+                                paginator.tracking.record_string_set(
+                                    target_page_idx,
+                                    ev.name,
+                                    ev.value,
+                                    ev.at_page_start,
+                                );
+                            }
+                        }
+
+                        if let Some(events) = result.tracking.running_events.get_mut(vp_idx) {
+                            for ev in std::mem::take(events) {
+                                paginator.tracking.record_running(
+                                    target_page_idx,
+                                    ev.name,
+                                    ev.block,
+                                    ev.at_page_start,
+                                );
+                            }
+                        }
+
+                        if let Some(Some(reset_val)) =
+                            result.tracking.page_counter_resets.get(vp_idx).copied()
+                        {
+                            paginator
+                                .tracking
+                                .record_page_counter_reset(target_page_idx, reset_val);
+                        }
+
+                        for (entry_idx, toc) in toc_entries.iter_mut().enumerate() {
+                            for (p_i, (p_idx, frag_idx, line_x, _line_w)) in
+                                toc.placements.iter_mut().enumerate()
+                            {
+                                if !toc_remapped[entry_idx][p_i] && *p_idx == vp_idx {
+                                    *p_idx = target_page_idx;
+                                    *frag_idx += base_frag_idx;
+                                    *line_x = Pt(line_x.raw() + dx);
+                                    toc_remapped[entry_idx][p_i] = true;
+                                }
+                            }
+                        }
                     }
 
                     // Draw vertical `column-rule` centered in each gap between adjacent occupied columns.
@@ -579,6 +637,7 @@ pub(crate) fn layout_multicol_children(
                         paginator.new_page()?;
                     }
                 }
+                paginator.deferred_toc.extend(toc_entries);
             }
         }
     }

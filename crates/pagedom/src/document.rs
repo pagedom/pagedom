@@ -183,6 +183,7 @@ impl Document {
     ///
     /// # Errors
     /// Returns [`PagedomError::Pdf`] if `page_indices` is empty or contains an out-of-range index.
+    #[allow(clippy::too_many_lines)]
     pub fn slice_pages(&self, page_indices: &[usize]) -> Result<Self, PagedomError> {
         if page_indices.is_empty() {
             return Err(PagedomError::Pdf(PdfError::EmptyDocument));
@@ -201,8 +202,17 @@ impl Document {
 
         let mut new_pages = Vec::with_capacity(page_indices.len());
         let mut new_display_lists = Vec::with_capacity(page_indices.len());
+        let mut new_meta = self.pdf_metadata.clone();
+        let mut seen_old_pages: HashSet<usize> = HashSet::with_capacity(page_indices.len());
+        let mut seen_struct_ids: HashSet<String> = new_meta
+            .struct_tree
+            .nodes
+            .iter()
+            .filter_map(|n| n.id.clone())
+            .collect();
 
         for (new_idx, &old_idx) in page_indices.iter().enumerate() {
+            let is_duplicate = !seen_old_pages.insert(old_idx);
             let mut info = self.pages[old_idx].clone();
             info.index = new_idx;
             info.page_number = new_idx + 1;
@@ -210,6 +220,46 @@ impl Document {
 
             let mut dl = self.display_lists[old_idx].clone();
             dl.page_number = new_idx + 1;
+            if is_duplicate && !new_meta.struct_tree.is_empty() {
+                let mut remap: HashMap<pagedom_layout::StructNodeId, pagedom_layout::StructNodeId> =
+                    HashMap::new();
+                for cmd in &mut dl.commands {
+                    let tag = match cmd {
+                        pagedom_paint::DrawCommand::FillRect { tag, .. }
+                        | pagedom_paint::DrawCommand::FillRoundedRect { tag, .. }
+                        | pagedom_paint::DrawCommand::StrokeRoundedRect { tag, .. }
+                        | pagedom_paint::DrawCommand::StrokeLine { tag, .. }
+                        | pagedom_paint::DrawCommand::StrokeWavyLine { tag, .. }
+                        | pagedom_paint::DrawCommand::DrawGlyphRun { tag, .. }
+                        | pagedom_paint::DrawCommand::DrawImage { tag, .. } => Some(tag),
+                        pagedom_paint::DrawCommand::FillLinearGradient(g) => Some(&mut g.tag),
+                        pagedom_paint::DrawCommand::FillRadialGradient(g) => Some(&mut g.tag),
+                        pagedom_paint::DrawCommand::FillConicGradient(g) => Some(&mut g.tag),
+                        pagedom_paint::DrawCommand::FillRoundedRing(r) => Some(&mut r.tag),
+                        _ => None,
+                    };
+                    if let Some(pagedom_layout::FragmentTag::Struct(sid)) = tag
+                        && let Some(new_sid) =
+                            clone_struct_node_for_dup(&mut new_meta.struct_tree, *sid, &mut remap)
+                    {
+                        *sid = new_sid;
+                    }
+                }
+                for link in &mut dl.links {
+                    if let Some(sid) = link.struct_node
+                        && let Some(new_sid) =
+                            clone_struct_node_for_dup(&mut new_meta.struct_tree, sid, &mut remap)
+                    {
+                        link.struct_node = Some(new_sid);
+                    }
+                }
+                disambiguate_cloned_ids(
+                    &mut new_meta.struct_tree,
+                    &remap,
+                    new_idx + 1,
+                    &mut seen_struct_ids,
+                );
+            }
             dl.links.retain_mut(|link| match &mut link.target {
                 LinkTarget::Uri(_) => true,
                 LinkTarget::Internal { page_index, .. } => {
@@ -248,7 +298,6 @@ impl Document {
             })
             .collect();
 
-        let mut new_meta = self.pdf_metadata.clone();
         new_meta.bookmarks = new_bookmarks;
         new_meta.anchors = new_anchors;
 
@@ -349,7 +398,7 @@ impl Document {
 
         let mut seen_anchors: HashSet<String> = HashSet::new();
         let mut seen_struct_ids: HashSet<String> = HashSet::new();
-        let mut seen_attachments: HashMap<String, usize> = HashMap::new();
+        let mut seen_attachments: HashMap<String, Vec<usize>> = HashMap::new();
         let mut seen_attachment_names: HashSet<String> = HashSet::new();
         let mut seen_font_keys: HashSet<(usize, u64)> = HashSet::new();
         let mut seen_alias_keys: HashSet<(String, usize, u64)> = HashSet::new();
@@ -439,17 +488,22 @@ impl Document {
             // Deduplicate identical attachments or disambiguate colliding filenames.
             for att in &doc.pdf_metadata.attachments {
                 let trimmed = att.filename.trim();
-                if let Some(&existing_idx) = seen_attachments.get(trimmed) {
-                    let existing = &merged_attachments[existing_idx];
-                    if (Arc::ptr_eq(&existing.data, &att.data) || existing.data == att.data)
-                        && existing.mime_type == att.mime_type
-                    {
-                        continue;
-                    }
+                let existing_indices = seen_attachments.get(trimmed);
+                if let Some(indices) = existing_indices
+                    && indices.iter().any(|&existing_idx| {
+                        let existing = &merged_attachments[existing_idx];
+                        (Arc::ptr_eq(&existing.data, &att.data) || existing.data == att.data)
+                            && existing.mime_type == att.mime_type
+                    })
+                {
+                    continue;
                 }
                 let final_name = unique_filename(trimmed, &mut seen_attachment_names);
                 let idx = merged_attachments.len();
-                seen_attachments.insert(final_name.clone(), idx);
+                seen_attachments
+                    .entry(trimmed.to_owned())
+                    .or_default()
+                    .push(idx);
                 let mut cloned = att.clone();
                 cloned.filename = final_name;
                 merged_attachments.push(cloned);
@@ -523,6 +577,7 @@ impl Document {
     ///
     /// # Errors
     /// Returns [`PagedomError::Pdf`] if either `self` or `overlay` contains zero pages.
+    #[allow(clippy::too_many_lines)]
     pub fn overlay(&self, overlay: &Self, mode: OverlayMode) -> Result<Self, PagedomError> {
         use pagedom_paint::DrawCommand;
 
@@ -600,6 +655,7 @@ impl Document {
         }
 
         let mut new_meta = self.pdf_metadata.clone();
+        new_meta.svg_disable_system_fonts |= overlay.pdf_metadata.svg_disable_system_fonts;
         if !overlay.pdf_metadata.svg_fonts.is_empty() {
             let mut seen_font_keys: HashSet<(usize, u64)> = new_meta
                 .svg_fonts
@@ -629,12 +685,84 @@ impl Document {
             }
         }
 
+        let mut new_diagnostics = self.diagnostics.clone();
+        if !overlay.diagnostics.is_empty() {
+            new_diagnostics.extend(overlay.diagnostics.iter().cloned());
+            normalize_diagnostics(&mut new_diagnostics);
+        }
+
         Ok(Self {
             pages: self.pages.clone(),
             display_lists: new_display_lists,
             pdf_metadata: new_meta,
-            diagnostics: self.diagnostics.clone(),
+            diagnostics: new_diagnostics,
         })
+    }
+}
+
+fn clone_struct_node_for_dup(
+    tree: &mut pagedom_layout::StructTree,
+    orig_id: pagedom_layout::StructNodeId,
+    remap: &mut HashMap<pagedom_layout::StructNodeId, pagedom_layout::StructNodeId>,
+) -> Option<pagedom_layout::StructNodeId> {
+    if let Some(&existing) = remap.get(&orig_id) {
+        return Some(existing);
+    }
+    let orig = tree.get(orig_id)?.clone();
+    let new_parent = match orig.parent {
+        Some(p) if Some(p) == tree.root() => Some(p),
+        Some(p) => clone_struct_node_for_dup(tree, p, remap),
+        None => return Some(orig_id),
+    };
+    if tree.root() == Some(orig_id) {
+        return Some(orig_id);
+    }
+    let cloned_id = tree.alloc(new_parent, orig.role);
+    let slot = &mut tree.nodes[cloned_id.index()];
+    slot.lang = orig.lang;
+    slot.expanded = orig.expanded;
+    slot.actual_text = orig.actual_text;
+    slot.alt_text = orig.alt_text;
+    slot.id = orig.id;
+    remap.insert(orig_id, cloned_id);
+    Some(cloned_id)
+}
+
+/// Gives every structure node cloned for one duplicated page a unique `/ID`, and points cloned
+/// `TH`/`TD` `headers` at the cloned header cells.
+///
+/// Header references whose target was not cloned (e.g. a `<th>` on another page) keep pointing at
+/// the original node.
+fn disambiguate_cloned_ids(
+    tree: &mut StructTree,
+    remap: &HashMap<StructNodeId, StructNodeId>,
+    page_number: usize,
+    seen_ids: &mut HashSet<String>,
+) {
+    // Arena order, not hash order, keeps the chosen IDs deterministic.
+    let mut cloned: Vec<usize> = remap.values().map(|id| id.index()).collect();
+    cloned.sort_unstable();
+
+    let suffix = format!("p{page_number}");
+    let mut id_remap: HashMap<String, String> = HashMap::new();
+    for &idx in &cloned {
+        let node = &mut tree.nodes[idx];
+        if let Some(raw_id) = node.id.take().filter(|s| !s.is_empty()) {
+            let unique = unique_with_suffix(&raw_id, &suffix, seen_ids);
+            node.id = Some(unique.clone());
+            id_remap.entry(raw_id).or_insert(unique);
+        }
+    }
+    for &idx in &cloned {
+        if let StructRole::TH { headers, .. } | StructRole::TD { headers, .. } =
+            &mut tree.nodes[idx].role
+        {
+            for h in headers {
+                if let Some(remapped) = id_remap.get(h.as_str()) {
+                    h.clone_from(remapped);
+                }
+            }
+        }
     }
 }
 
@@ -651,8 +779,8 @@ const fn merge_pdf_standards(a: PdfStandard, b: PdfStandard) -> PdfStandard {
         | (PdfA3a, PdfA2a | PdfA2b) => PdfA3a,
         (PdfUa1, PdfA2a | PdfA2b)
         | (PdfA2a | PdfA2b, PdfUa1)
-        | (PdfA2aUa1, PdfA2a | PdfA2b | Tagged)
-        | (PdfA2a | PdfA2b | Tagged, PdfA2aUa1) => PdfA2aUa1,
+        | (PdfA2aUa1, PdfA2a | PdfA2b | PdfUa1 | Tagged)
+        | (PdfA2a | PdfA2b | PdfUa1 | Tagged, PdfA2aUa1) => PdfA2aUa1,
         (PdfUa1 | PdfA2aUa1, PdfA3a | PdfA3b)
         | (PdfA3a | PdfA3b, PdfUa1 | PdfA2aUa1)
         | (PdfA3aUa1, PdfA3a | PdfA3b | PdfA2a | PdfA2b | PdfUa1 | Tagged)
@@ -832,16 +960,21 @@ fn rewrite_overlay_commands(
 }
 
 fn unique_suffixed(base: &str, doc_num: usize, seen: &mut HashSet<String>) -> String {
+    unique_with_suffix(base, &format!("doc{doc_num}"), seen)
+}
+
+/// Returns `base`, or the first free of `base-suffix`, `base-suffix-2`, ... if it is taken.
+fn unique_with_suffix(base: &str, suffix: &str, seen: &mut HashSet<String>) -> String {
     if seen.insert(base.to_owned()) {
         return base.to_owned();
     }
-    let candidate = format!("{base}-doc{doc_num}");
+    let candidate = format!("{base}-{suffix}");
     if seen.insert(candidate.clone()) {
         return candidate;
     }
     let mut seq = 2_usize;
     loop {
-        let next = format!("{base}-doc{doc_num}-{seq}");
+        let next = format!("{base}-{suffix}-{seq}");
         if seen.insert(next.clone()) {
             return next;
         }
@@ -882,4 +1015,71 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     }
     hash ^= bytes.len() as u64;
     hash.wrapping_mul(0x0100_0000_01b3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Engine, RenderOptions};
+
+    fn tagged_options() -> RenderOptions {
+        RenderOptions {
+            pdf_standard: PdfStandard::PdfUa1,
+            creation_date: Some(PdfDateTime::EPOCH),
+            ..RenderOptions::default()
+        }
+    }
+
+    #[test]
+    fn slice_pages_disambiguates_cloned_struct_ids_and_headers() {
+        let html = r#"<!doctype html><html lang="en"><head><title>T</title></head><body>
+            <h1 id="title">Title</h1>
+            <table><tr><th id="c1">Head</th></tr><tr><td headers="c1">Cell</td></tr></table>
+        </body></html>"#;
+        let doc = Engine::new()
+            .render_document_with(html, &tagged_options())
+            .expect("render");
+        let dup = doc.slice_pages(&[0, 0, 0]).expect("slice");
+        let nodes = &dup.pdf_metadata.struct_tree.nodes;
+
+        let ids: Vec<&str> = nodes.iter().filter_map(|n| n.id.as_deref()).collect();
+        let unique: HashSet<&str> = ids.iter().copied().collect();
+        assert_eq!(ids.len(), unique.len(), "duplicate struct IDs: {ids:?}");
+        for expected in ["title", "title-p2", "title-p3", "c1", "c1-p2", "c1-p3"] {
+            assert!(unique.contains(expected), "missing {expected} in {ids:?}");
+        }
+
+        // Each copy's data cell refers to the header cell of the same copy.
+        let headers: Vec<&str> = nodes
+            .iter()
+            .filter_map(|n| match &n.role {
+                StructRole::TD { headers, .. } => headers.first().map(String::as_str),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, ["c1", "c1-p2", "c1-p3"]);
+        assert!(dup.to_pdf().expect("emit").starts_with(b"%PDF-"));
+    }
+
+    #[test]
+    #[cfg(feature = "system-fonts")]
+    fn overlay_propagates_svg_disable_system_fonts() {
+        let opts = RenderOptions::default();
+        let html = "<div style='width: 10pt; height: 10pt; background: red'></div>";
+        let system = Engine::new()
+            .render_document_with(html, &opts)
+            .expect("system");
+        let isolated = Engine::new_without_system_fonts()
+            .render_document_with(html, &opts)
+            .expect("isolated");
+        let disabled = |base: &Document, over: &Document| {
+            base.overlay(over, OverlayMode::Foreground)
+                .expect("overlay")
+                .pdf_metadata
+                .svg_disable_system_fonts
+        };
+        assert!(!disabled(&system, &system));
+        assert!(disabled(&system, &isolated));
+        assert!(disabled(&isolated, &system));
+    }
 }

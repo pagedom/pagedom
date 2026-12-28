@@ -60,6 +60,9 @@ pub struct LinearGradientCommand {
 }
 
 /// Payload for [`DrawCommand::FillRadialGradient`].
+///
+/// Stop offsets run from the center (`0.0`) to the `(rx, ry)` ellipse (`1.0`). Repeating gradients
+/// arrive with their cycles already unrolled into `stops`, because PDF radial shadings cannot repeat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadialGradientCommand {
     pub rect: Rect,
@@ -80,7 +83,12 @@ pub struct ConicGradientCommand {
     pub radii: CornerRadii,
     pub cx: Pt,
     pub cy: Pt,
+    /// CSS `from <angle>` rotation (`0deg` = up, clockwise).
     pub start_angle_deg: f32,
+    /// Angle of stop offset `0.0`, relative to `start_angle_deg`.
+    pub sweep_start_deg: f32,
+    /// Angle of stop offset `1.0`; `sweep_end_deg - sweep_start_deg` is the repeat period.
+    pub sweep_end_deg: f32,
     pub stops: Vec<(f32, Color)>,
     pub repeating: bool,
     pub tag: FragmentTag,
@@ -153,6 +161,7 @@ pub enum DrawCommand {
         x2: Pt,
         width: Pt,
         color: Color,
+        cmyk: Option<Box<CmykColor>>,
         tag: FragmentTag,
     },
     /// Shaped OpenType glyph run positioned at its baseline origin `(x, y)`.
@@ -431,11 +440,17 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                         .into_iter()
                         .flatten()
                         {
+                            let dec_cmyk = if line.color == run.color {
+                                run.cmyk_color.as_ref()
+                            } else {
+                                None
+                            };
                             emit_text_decoration_line(
                                 run_x,
                                 base_y,
                                 run.advance,
                                 line,
+                                dec_cmyk,
                                 dec_tag,
                                 &mut commands,
                             );
@@ -534,16 +549,14 @@ fn apply_color_matrix_to_commands(cmds: &mut [DrawCommand], mat: pagedom_css::Co
             DrawCommand::FillRect { color, cmyk, .. }
             | DrawCommand::FillRoundedRect { color, cmyk, .. }
             | DrawCommand::StrokeRoundedRect { color, cmyk, .. }
-            | DrawCommand::StrokeLine { color, cmyk, .. } => {
+            | DrawCommand::StrokeLine { color, cmyk, .. }
+            | DrawCommand::StrokeWavyLine { color, cmyk, .. } => {
                 *color = mat.apply(*color);
                 *cmyk = None;
             }
             DrawCommand::FillRoundedRing(ring) => {
                 ring.color = mat.apply(ring.color);
                 ring.cmyk = None;
-            }
-            DrawCommand::StrokeWavyLine { color, .. } => {
-                *color = mat.apply(*color);
             }
             DrawCommand::FillLinearGradient(g) => {
                 for (_, c) in &mut g.stops {
@@ -943,6 +956,7 @@ fn emit_text_decoration_line(
     baseline_y: Pt,
     advance: Pt,
     dec: RunDecorationLine,
+    cmyk: Option<&CmykColor>,
     tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
@@ -964,7 +978,7 @@ fn emit_text_decoration_line(
                     height: Pt(t),
                 },
                 color: dec.color,
-                cmyk: None,
+                cmyk: cmyk.copied().map(Box::new),
                 tag,
             });
         }
@@ -979,7 +993,7 @@ fn emit_text_decoration_line(
                     height: Pt(line_t),
                 },
                 color: dec.color,
-                cmyk: None,
+                cmyk: cmyk.copied().map(Box::new),
                 tag,
             });
             out.push(DrawCommand::FillRect {
@@ -990,7 +1004,7 @@ fn emit_text_decoration_line(
                     height: Pt(line_t),
                 },
                 color: dec.color,
-                cmyk: None,
+                cmyk: cmyk.copied().map(Box::new),
                 tag,
             });
         }
@@ -1003,7 +1017,7 @@ fn emit_text_decoration_line(
                 width: Pt(t),
                 style: BorderStyle::Dashed,
                 color: dec.color,
-                cmyk: None,
+                cmyk: cmyk.copied().map(Box::new),
                 tag,
             });
         }
@@ -1016,7 +1030,7 @@ fn emit_text_decoration_line(
                 width: Pt(t),
                 style: BorderStyle::Dotted,
                 color: dec.color,
-                cmyk: None,
+                cmyk: cmyk.copied().map(Box::new),
                 tag,
             });
         }
@@ -1027,6 +1041,7 @@ fn emit_text_decoration_line(
                 x2: Pt(x2),
                 width: Pt(t),
                 color: dec.color,
+                cmyk: cmyk.copied().map(Box::new),
                 tag,
             });
         }
@@ -1048,9 +1063,8 @@ fn expand_rect(rect: Rect, delta: f32) -> Rect {
 
 fn adjust_radii(radii: CornerRadii, delta: f32) -> CornerRadii {
     let adj = |r: Pt| {
-        if delta > 0.0 && r.raw() <= 0.0 {
-            Pt(delta.max(0.0))
-        } else if r.raw() <= 0.0 {
+        if r.raw() <= 0.0 {
+            // Keep sharp corners sharp per CSS Backgrounds & Borders §6.1.1 / §7.1.1.
             Pt::ZERO
         } else {
             Pt((r.raw() + delta).max(0.0))
@@ -1339,18 +1353,19 @@ fn emit_background_layer(
             let cy = origin_rect.y.raw() + position.y.resolve(origin_rect.height).raw();
             let (rx, ry) = resolve_radial_radii(origin_rect, cx, cy, *shape, *size);
             let ref_len = rx.max(ry).max(1e-3);
-            let norm_stops = normalize_stops(stops, ref_len);
-            if norm_stops.len() >= 2 && rx > 0.0 && ry > 0.0 {
+            let (norm_stops, scaled_w, scaled_h) =
+                normalize_radial_stops(stops, ref_len, (rx, ry), (cx, cy), paint_rect, *repeating);
+            if norm_stops.len() >= 2 && scaled_w > 0.0 && scaled_h > 0.0 {
                 out.push(DrawCommand::FillRadialGradient(Box::new(
                     RadialGradientCommand {
                         rect: paint_rect,
                         radii,
                         cx: Pt(cx),
                         cy: Pt(cy),
-                        rx: Pt(rx),
-                        ry: Pt(ry),
+                        rx: Pt(scaled_w),
+                        ry: Pt(scaled_h),
                         stops: norm_stops,
-                        repeating: *repeating,
+                        repeating: false,
                         tag,
                     },
                 )));
@@ -1364,7 +1379,8 @@ fn emit_background_layer(
         } => {
             let cx = origin_rect.x.raw() + position.x.resolve(origin_rect.width).raw();
             let cy = origin_rect.y.raw() + position.y.resolve(origin_rect.height).raw();
-            let norm_stops = normalize_stops(stops, 100.0);
+            let (norm_stops, sweep_start_deg, sweep_end_deg) =
+                normalize_conic_stops(stops, *repeating);
             if norm_stops.len() >= 2 {
                 out.push(DrawCommand::FillConicGradient(Box::new(
                     ConicGradientCommand {
@@ -1373,6 +1389,8 @@ fn emit_background_layer(
                         cx: Pt(cx),
                         cy: Pt(cy),
                         start_angle_deg: *from_angle,
+                        sweep_start_deg,
+                        sweep_end_deg,
                         stops: norm_stops,
                         repeating: *repeating,
                         tag,
@@ -1405,6 +1423,79 @@ fn emit_background_layer(
     }
 }
 
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let ch =
+        |x: u8, y: u8| -> u8 { (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8 };
+    Color::rgba(ch(a.r, b.r), ch(a.g, b.g), ch(a.b, b.b), ch(a.a, b.a))
+}
+
+/// Crops/interpolates unclamped gradient stops onto `[0.0, 1.0]` so stops outside
+/// `[0, 1]` accurately interpolate the boundary colors at `0.0` and `1.0`.
+fn interpolate_stops_to_unit_range(raw: Vec<(f32, Color)>) -> Vec<(f32, Color)> {
+    if raw.len() < 2 {
+        return raw
+            .into_iter()
+            .map(|(p, c)| (p.clamp(0.0, 1.0), c))
+            .collect();
+    }
+    if raw.iter().all(|(p, _)| (0.0..=1.0).contains(p)) {
+        return raw;
+    }
+    let last_idx = raw.len() - 1;
+    if raw[last_idx].0 <= 0.0 {
+        let c = raw[last_idx].1;
+        return vec![(0.0, c), (1.0, c)];
+    }
+    if raw[0].0 >= 1.0 {
+        let c = raw[0].1;
+        return vec![(0.0, c), (1.0, c)];
+    }
+
+    let mut out = Vec::with_capacity(raw.len() + 2);
+    for idx in 0..raw.len() {
+        let (p, c) = raw[idx];
+        if p < 0.0 {
+            if idx + 1 < raw.len() && raw[idx + 1].0 >= 0.0 {
+                let (np, nc) = raw[idx + 1];
+                let t = if np - p > 1e-6 { -p / (np - p) } else { 1.0 };
+                let c0 = lerp_color(c, nc, t);
+                out.push((0.0, c0));
+                if np > 1.0 {
+                    let t1 = if np - p > 1e-6 {
+                        (1.0 - p) / (np - p)
+                    } else {
+                        1.0
+                    };
+                    out.push((1.0, lerp_color(c, nc, t1)));
+                    break;
+                }
+            }
+        } else if p <= 1.0 {
+            if out.is_empty() && p > 0.0 {
+                out.push((0.0, c));
+            }
+            out.push((p, c));
+        } else {
+            if idx > 0 && raw[idx - 1].0 < 1.0 {
+                let (pp, pc) = raw[idx - 1];
+                let t = if p - pp > 1e-6 {
+                    (1.0 - pp) / (p - pp)
+                } else {
+                    0.0
+                };
+                out.push((1.0, lerp_color(pc, c, t)));
+            }
+            break;
+        }
+    }
+    if out.len() == 1 {
+        let c = out[0].1;
+        return vec![(0.0, c), (1.0, c)];
+    }
+    out
+}
+
 fn normalize_linear_stops(
     stops: &[GradientStop],
     grad_len: f32,
@@ -1416,21 +1507,13 @@ fn normalize_linear_stops(
 ) -> (Vec<(f32, Color)>, f32, f32, f32, f32) {
     let raw = normalize_stops_unclamped(stops, grad_len);
     if !repeating || raw.len() < 2 {
-        let clamped: Vec<(f32, Color)> = raw
-            .into_iter()
-            .map(|(p, c)| (p.clamp(0.0, 1.0), c))
-            .collect();
-        return (clamped, x1, y1, x2, y2);
+        return (interpolate_stops_to_unit_range(raw), x1, y1, x2, y2);
     }
     let first = raw[0].0;
     let last = raw[raw.len() - 1].0;
     let span = last - first;
     if span <= 1e-4 {
-        let clamped: Vec<(f32, Color)> = raw
-            .into_iter()
-            .map(|(p, c)| (p.clamp(0.0, 1.0), c))
-            .collect();
-        return (clamped, x1, y1, x2, y2);
+        return (interpolate_stops_to_unit_range(raw), x1, y1, x2, y2);
     }
     let dx = x2 - x1;
     let dy = y2 - y1;
@@ -1445,11 +1528,99 @@ fn normalize_linear_stops(
     (rescaled, nx1, ny1, nx2, ny2)
 }
 
-fn normalize_stops(stops: &[GradientStop], ref_len: f32) -> Vec<(f32, Color)> {
-    normalize_stops_unclamped(stops, ref_len)
+/// Maximum number of stops a repeating radial gradient may unroll into.
+const MAX_UNROLLED_RADIAL_STOPS: f32 = 8192.0;
+
+/// Average color of one gradient cycle, weighted by the distance between stops.
+fn average_cycle_color(raw: &[(f32, Color)], span: f32) -> Color {
+    let mut acc = [0.0_f32; 4];
+    for pair in raw.windows(2) {
+        let weight = (pair[1].0 - pair[0].0) / span * 0.5;
+        for c in [pair[0].1, pair[1].1] {
+            for (slot, ch) in acc.iter_mut().zip([c.r, c.g, c.b, c.a]) {
+                *slot += f32::from(ch) * weight;
+            }
+        }
+    }
+    let [r, g, b, a] = acc.map(|v| v.round().clamp(0.0, 255.0) as u8);
+    Color::rgba(r, g, b, a)
+}
+
+/// Resolves radial stops to `[0, 1]` offsets plus the `(rx, ry)` radii that offset `1.0` maps to.
+///
+/// PDF radial shadings only pad, so repeating gradients are unrolled: the `[first, last]` cycle is
+/// tiled in both directions until it covers the center and the farthest corner of `paint_rect`.
+fn normalize_radial_stops(
+    stops: &[GradientStop],
+    ref_len: f32,
+    (rx, ry): (f32, f32),
+    (cx, cy): (f32, f32),
+    paint_rect: Rect,
+    repeating: bool,
+) -> (Vec<(f32, Color)>, f32, f32) {
+    let raw = normalize_stops_unclamped(stops, ref_len);
+    if !repeating || raw.len() < 2 || rx <= 0.0 || ry <= 0.0 {
+        return (interpolate_stops_to_unit_range(raw), rx, ry);
+    }
+    let first = raw[0].0;
+    let span = raw[raw.len() - 1].0 - first;
+    if span <= 1e-4 {
+        return (interpolate_stops_to_unit_range(raw), rx, ry);
+    }
+
+    let (left, top) = (paint_rect.x.raw(), paint_rect.y.raw());
+    let dx = (left - cx)
+        .abs()
+        .max((left + paint_rect.width.raw() - cx).abs());
+    let dy = (top - cy)
+        .abs()
+        .max((top + paint_rect.height.raw() - cy).abs());
+    let outer = (dx / rx).hypot(dy / ry).max(1e-3);
+    let first_cycle = (-first / span).floor();
+    let last_cycle = ((outer - first) / span).ceil();
+    let unrolled = (last_cycle - first_cycle) * raw.len() as f32;
+    if !unrolled.is_finite() || unrolled > MAX_UNROLLED_RADIAL_STOPS {
+        // Cycles too fine to resolve: paint their average color (CSS Images 3 §3.6).
+        let avg = average_cycle_color(&raw, span);
+        return (vec![(0.0, avg), (1.0, avg)], rx * outer, ry * outer);
+    }
+
+    let cycles = (last_cycle - first_cycle).max(1.0) as usize;
+    let mut tiled = Vec::with_capacity(cycles * raw.len());
+    let mut prev = f32::NEG_INFINITY;
+    for cycle in 0..cycles {
+        let shift = (first_cycle + cycle as f32) * span;
+        for &(p, c) in &raw {
+            // Rounding must not let one cycle's end land past the next cycle's start.
+            prev = prev.max((p + shift) / outer);
+            tiled.push((prev, c));
+        }
+    }
+    (
+        interpolate_stops_to_unit_range(tiled),
+        rx * outer,
+        ry * outer,
+    )
+}
+
+/// Resolves conic stops to `[0, 1]` offsets plus the `(start, end)` sweep angles in degrees that
+/// those offsets span. A repeating gradient sweeps exactly one cycle, which the backend repeats.
+fn normalize_conic_stops(stops: &[GradientStop], repeating: bool) -> (Vec<(f32, Color)>, f32, f32) {
+    let raw = normalize_stops_unclamped(stops, 100.0);
+    if !repeating || raw.len() < 2 {
+        return (interpolate_stops_to_unit_range(raw), 0.0, 360.0);
+    }
+    let first = raw[0].0;
+    let last = raw[raw.len() - 1].0;
+    let span = last - first;
+    if span <= 1e-4 {
+        return (interpolate_stops_to_unit_range(raw), 0.0, 360.0);
+    }
+    let rescaled = raw
         .into_iter()
-        .map(|(p, c)| (p.clamp(0.0, 1.0), c))
-        .collect()
+        .map(|(p, c)| (((p - first) / span).clamp(0.0, 1.0), c))
+        .collect();
+    (rescaled, first * 360.0, last * 360.0)
 }
 
 fn normalize_stops_unclamped(stops: &[GradientStop], ref_len: f32) -> Vec<(f32, Color)> {
@@ -1775,6 +1946,35 @@ fn emit_box_borders_with_cmyk(
         let side = borders.top;
         let bw = side.effective_width().raw();
         if bw > 0.0 && side.color.a > 0 && rect.width.raw() > bw && rect.height.raw() > bw {
+            if side.style == BorderStyle::Double && bw >= 2.25 {
+                let stroke_w = (bw / 3.0).max(0.75);
+                let outer_inset = stroke_w * 0.5;
+                let inner_inset = bw - stroke_w * 0.5;
+                for inset in [outer_inset, inner_inset] {
+                    let inset_rect = Rect {
+                        x: Pt(rect.x.raw() + inset),
+                        y: Pt(rect.y.raw() + inset),
+                        width: Pt((rect.width.raw() - inset * 2.0).max(0.0)),
+                        height: Pt((rect.height.raw() - inset * 2.0).max(0.0)),
+                    };
+                    let inset_radii = CornerRadii {
+                        top_left: Pt((radii.top_left.raw() - inset).max(0.0)),
+                        top_right: Pt((radii.top_right.raw() - inset).max(0.0)),
+                        bottom_right: Pt((radii.bottom_right.raw() - inset).max(0.0)),
+                        bottom_left: Pt((radii.bottom_left.raw() - inset).max(0.0)),
+                    };
+                    out.push(DrawCommand::StrokeRoundedRect {
+                        rect: inset_rect,
+                        radii: inset_radii,
+                        width: Pt(stroke_w),
+                        style: BorderStyle::Solid,
+                        color: side.color,
+                        cmyk: cmyk.top.map(Box::new),
+                        tag,
+                    });
+                }
+                return;
+            }
             let half = bw * 0.5;
             let inset_rect = Rect {
                 x: Pt(rect.x.raw() + half),
@@ -2321,5 +2521,174 @@ mod tests {
             assert_eq!(Arc::as_ptr(&g.data), first_ptr);
         }
         assert_eq!(Arc::strong_count(&glyph_cmds[0].data), 10);
+    }
+
+    #[test]
+    fn step4_paint_radii_double_border_gradients_and_cmyk_filter() {
+        // 1. Outset spread preserves sharp corners (radius 0 stays 0).
+        let sharp = adjust_radii(CornerRadii::default(), 10.0);
+        assert!(
+            sharp.is_zero(),
+            "sharp corners must remain radius 0 on outset spread"
+        );
+
+        let rounded = adjust_radii(CornerRadii::uniform(Pt(4.0)), 6.0);
+        assert!((rounded.top_left.raw() - 10.0).abs() < 1e-4);
+
+        // 2. Uniform rounded `border-style: double` emits two concentric strokes.
+        let mut cmds = Vec::new();
+        let side = BorderSide {
+            width: Pt(6.0),
+            style: BorderStyle::Double,
+            color: Color::BLACK,
+        };
+        emit_box_borders_with_cmyk(
+            Rect {
+                x: Pt(0.0),
+                y: Pt(0.0),
+                width: Pt(100.0),
+                height: Pt(60.0),
+            },
+            Borders {
+                top: side,
+                right: side,
+                bottom: side,
+                left: side,
+            },
+            CornerRadii::uniform(Pt(8.0)),
+            BorderCmykColors::default(),
+            FragmentTag::None,
+            &mut cmds,
+        );
+        let stroke_count = cmds
+            .iter()
+            .filter(|c| matches!(c, DrawCommand::StrokeRoundedRect { .. }))
+            .count();
+        assert_eq!(stroke_count, 2, "double rounded border must emit 2 rings");
+
+        // 3. Out-of-range gradient stop interpolation produces exact boundary color at 0.0 / 1.0.
+        let interp = interpolate_stops_to_unit_range(vec![
+            (-0.5, Color::rgb(0, 0, 0)),
+            (0.5, Color::rgb(200, 100, 0)),
+            (1.5, Color::rgb(200, 200, 200)),
+        ]);
+        assert!((interp[0].0 - 0.0).abs() < 1e-5);
+        assert_eq!(interp[0].1, Color::rgb(100, 50, 0));
+        assert!((interp[interp.len() - 1].0 - 1.0).abs() < 1e-5);
+        assert_eq!(interp[interp.len() - 1].1, Color::rgb(200, 150, 100));
+
+        // 4. CSS filter clears CMYK on StrokeWavyLine.
+        let mut wavy_cmds = vec![DrawCommand::StrokeWavyLine {
+            x1: Pt(0.0),
+            y1: Pt(10.0),
+            x2: Pt(50.0),
+            width: Pt(1.0),
+            color: Color::rgb(255, 0, 0),
+            cmyk: Some(Box::new(CmykColor {
+                c: 0.0,
+                m: 1.0,
+                y: 1.0,
+                k: 0.0,
+                a: 1.0,
+            })),
+            tag: FragmentTag::None,
+        }];
+        apply_color_matrix_to_commands(&mut wavy_cmds, pagedom_css::ColorMatrix::grayscale(1.0));
+        match &wavy_cmds[0] {
+            DrawCommand::StrokeWavyLine { cmyk, .. } => assert!(cmyk.is_none()),
+            _ => panic!("expected StrokeWavyLine"),
+        }
+    }
+
+    fn pct_stop(color: Color, pct: f32) -> GradientStop {
+        GradientStop {
+            color,
+            position: Some(pagedom_css::LengthOrPercent::Percent(pct)),
+        }
+    }
+
+    /// Samples piecewise-linear stops at `t`, taking the later stop at hard edges.
+    fn sample(stops: &[(f32, Color)], t: f32) -> Color {
+        let idx = stops.partition_point(|(p, _)| *p <= t);
+        if idx == 0 {
+            return stops[0].1;
+        }
+        if idx == stops.len() {
+            return stops[idx - 1].1;
+        }
+        let ((p0, c0), (p1, c1)) = (stops[idx - 1], stops[idx]);
+        lerp_color(c0, c1, (t - p0) / (p1 - p0))
+    }
+
+    #[test]
+    fn repeating_radial_gradient_unrolls_true_first_to_last_period() {
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 0, 255);
+        let rect = Rect {
+            x: Pt(0.0),
+            y: Pt(0.0),
+            width: Pt(200.0),
+            height: Pt(200.0),
+        };
+        let (stops, rx, ry) = normalize_radial_stops(
+            &[pct_stop(red, 20.0), pct_stop(blue, 40.0)],
+            100.0,
+            (100.0, 100.0),
+            (100.0, 100.0),
+            rect,
+            true,
+        );
+        // Offset 1.0 reaches the farthest corner, so padding never shows.
+        let outer = std::f32::consts::SQRT_2;
+        assert!((rx - 100.0 * outer).abs() < 1e-2 && (ry - rx).abs() < 1e-4);
+        assert!((stops[0].0).abs() < 1e-6);
+        assert!((stops[stops.len() - 1].0 - 1.0).abs() < 1e-6);
+        assert!(stops.windows(2).all(|w| w[0].0 <= w[1].0));
+
+        // Period is 0.2 of the gradient radius, phase-aligned to 0.2: quarter points of
+        // every cycle, including the one between the center and `first`, match.
+        for cycle in 0_u8..7 {
+            let base = f32::from(cycle) * 0.2;
+            for (frac, expected) in [(0.25, (191, 64)), (0.75, (64, 191))] {
+                let c = sample(&stops, (base + 0.2 * frac) / outer);
+                assert!(
+                    c.r.abs_diff(expected.0) <= 1 && c.b.abs_diff(expected.1) <= 1,
+                    "cycle {cycle} at {frac}: {c:?}"
+                );
+            }
+        }
+
+        // A sub-resolution period collapses to the average color instead of exploding.
+        let (fine, _, _) = normalize_radial_stops(
+            &[pct_stop(red, 0.0), pct_stop(blue, 0.02)],
+            100.0,
+            (100.0, 100.0),
+            (100.0, 100.0),
+            rect,
+            true,
+        );
+        assert_eq!(fine.len(), 2);
+        assert_eq!(fine[0].1, Color::rgb(128, 0, 128));
+    }
+
+    #[test]
+    fn repeating_conic_gradient_sweeps_exactly_one_cycle() {
+        let red = Color::rgb(255, 0, 0);
+        let blue = Color::rgb(0, 0, 255);
+        let quarter = [pct_stop(red, 0.0), pct_stop(blue, 25.0)];
+        let (stops, start, end) = normalize_conic_stops(&quarter, true);
+        assert_eq!(stops, vec![(0.0, red), (1.0, blue)]);
+        assert!(start.abs() < 1e-4 && (end - 90.0).abs() < 1e-3);
+
+        // A non-zero first stop offsets the cycle instead of being shifted to 0deg.
+        let (stops, start, end) =
+            normalize_conic_stops(&[pct_stop(red, 12.5), pct_stop(blue, 25.0)], true);
+        assert_eq!(stops, vec![(0.0, red), (1.0, blue)]);
+        assert!((start - 45.0).abs() < 1e-3 && (end - 90.0).abs() < 1e-3);
+
+        // Non-repeating gradients always span the full circle.
+        let (stops, start, end) = normalize_conic_stops(&quarter, false);
+        assert!((stops[1].0 - 0.25).abs() < 1e-6);
+        assert!(start.abs() < 1e-4 && (end - 360.0).abs() < 1e-3);
     }
 }

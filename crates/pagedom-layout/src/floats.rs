@@ -269,11 +269,11 @@ pub(crate) fn layout_float_box(
         max_border.min(avail_border_w).max(min_border).max(1.0)
     };
 
-    if let Some(floor) = resolve_border_w(style.min_width()) {
-        border_box_w = border_box_w.max(floor.max(1.0));
-    }
     if let Some(cap) = resolve_border_w(style.max_width()) {
         border_box_w = border_box_w.min(cap.max(1.0));
+    }
+    if let Some(floor) = resolve_border_w(style.min_width()) {
+        border_box_w = border_box_w.max(floor.max(1.0));
     }
 
     let mut outputs = PositionedOutputs::default();

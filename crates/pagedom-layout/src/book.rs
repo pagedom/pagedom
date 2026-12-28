@@ -439,6 +439,7 @@ pub(crate) struct FootnoteItem {
     pub marker_style: Arc<ComputedStyle>,
     pub body: BlockNode,
     pub struct_node: Option<StructNodeId>,
+    pub counter_styles: Arc<pagedom_css::CounterStyleRegistry>,
 }
 
 /// A laid-out footnote committed to the bottom `@footnote` area of the current page.
@@ -531,7 +532,7 @@ pub(crate) fn layout_footnote_entry(
     let marker_text = eval_footnote_pseudo_text(
         item.marker_style.content(),
         effective_ordinal,
-        &pagedom_css::CounterStyleRegistry::default(),
+        &item.counter_styles,
     );
     if !marker_text.is_empty() {
         let mut marker_style = Arc::clone(&item.marker_style);

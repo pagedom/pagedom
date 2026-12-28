@@ -358,18 +358,15 @@ fn write_styled_svg_node(
 
             if !css_style_prefix.is_empty() || existing_inline_style.is_some() {
                 out.push_str(" style=\"");
-                if let Some(inline_s) = existing_inline_style {
-                    let trimmed = inline_s.trim();
-                    push_svg_xml_attr_escaped(trimmed, out);
-                    if !trimmed.is_empty()
-                        && !trimmed.ends_with(';')
-                        && !css_style_prefix.is_empty()
-                    {
-                        out.push(';');
-                    }
-                }
                 if !css_style_prefix.is_empty() {
                     push_svg_xml_attr_escaped(&css_style_prefix, out);
+                }
+                if let Some(inline_s) = existing_inline_style {
+                    let trimmed = inline_s.trim();
+                    if !trimmed.is_empty() && !css_style_prefix.is_empty() {
+                        out.push(' ');
+                    }
+                    push_svg_xml_attr_escaped(trimmed, out);
                 }
                 out.push('"');
             }
@@ -1040,6 +1037,7 @@ pub(crate) fn resolve_replaced_content_size_with_override(
 
     if let Some(max_h) = match style.max_height() {
         SizeValue::Length(pt) => Some(*pt),
+        SizeValue::Percent(pct) => container_height.map(|ch| Pt(ch.raw() * (*pct / 100.0))),
         SizeValue::Calc(expr) if expr.is_percent_free() => Some(expr.evaluate(Pt::ZERO)),
         SizeValue::Calc(expr) => container_height.map(|ch| expr.evaluate(ch)),
         _ => None,
@@ -1055,6 +1053,7 @@ pub(crate) fn resolve_replaced_content_size_with_override(
     }
     if let Some(min_h) = match style.min_height() {
         SizeValue::Length(pt) => Some(*pt),
+        SizeValue::Percent(pct) => container_height.map(|ch| Pt(ch.raw() * (*pct / 100.0))),
         SizeValue::Calc(expr) if expr.is_percent_free() => Some(expr.evaluate(Pt::ZERO)),
         SizeValue::Calc(expr) => container_height.map(|ch| expr.evaluate(ch)),
         _ => None,

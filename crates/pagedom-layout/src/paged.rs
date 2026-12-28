@@ -437,7 +437,7 @@ pub(crate) fn render_all_page_margin_boxes(
             if let Some(reset_val) = elem_reset.or(resolved.page_counter_reset) {
                 current_display_page = reset_val;
             } else {
-                current_display_page += 1;
+                current_display_page = current_display_page.saturating_add(1);
             }
             page.display_page_number = current_display_page;
             page.page_counter_style = detect_page_counter_style(&resolved.margin_boxes);
@@ -513,7 +513,7 @@ pub(crate) fn render_all_page_margin_boxes(
             if let Some(reset_val) = elem_reset.or(resolved.page_counter_reset) {
                 current_display_page = reset_val;
             } else {
-                current_display_page += 1;
+                current_display_page = current_display_page.saturating_add(1);
             }
             page.display_page_number = current_display_page;
             page.page_counter_style = detect_page_counter_style(&resolved.margin_boxes);
@@ -1274,6 +1274,7 @@ fn vertical_align_offset(align: VerticalAlign, container_h: f32, content_h: f32)
 
 /// Extracts clickable link rectangles from shaped text runs and explicit block/image links,
 /// resolving `#id` fragment targets against `anchor_map` into internal PDF destinations.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn extract_page_links_and_resolve(
     pages: &mut [PageFragment],
     explicit_links: &[(usize, Rect, String, Option<StructNodeId>)],
@@ -1304,6 +1305,7 @@ pub(crate) fn extract_page_links_and_resolve(
                                 if cur.href == href.as_str()
                                     && cur.struct_node == run.link_struct_node =>
                             {
+                                cur.x0 = cur.x0.min(rx0);
                                 cur.x1 = cur.x1.max(rx1);
                                 cur.text.to_mut().push_str(&run.text);
                             }

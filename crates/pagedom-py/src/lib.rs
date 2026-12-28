@@ -203,7 +203,7 @@ impl PyBookmark {
 #[derive(FromPyObject)]
 enum PyPageSelector {
     Page(PyPage),
-    Index(usize),
+    Index(isize),
 }
 
 /// Laid-out multi-page Pagedom document supporting inspection, slicing, merging, and PDF export.
@@ -274,15 +274,33 @@ impl PyDocument {
 
     #[pyo3(signature = (pages = None))]
     fn copy(&self, py: Python<'_>, pages: Option<Vec<PyPageSelector>>) -> PyResult<Self> {
+        let total = self.inner.page_count();
         let indices: Vec<usize> = match pages {
-            None => (0..self.inner.page_count()).collect(),
-            Some(items) => items
-                .into_iter()
-                .map(|item| match item {
-                    PyPageSelector::Page(p) => p.index,
-                    PyPageSelector::Index(i) => i,
-                })
-                .collect(),
+            None => (0..total).collect(),
+            Some(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        PyPageSelector::Page(p) => out.push(p.index),
+                        PyPageSelector::Index(idx) => {
+                            let resolved = if idx < 0 {
+                                total.checked_sub(idx.unsigned_abs())
+                            } else {
+                                usize::try_from(idx).ok()
+                            };
+                            match resolved {
+                                Some(i) if i < total => out.push(i),
+                                _ => {
+                                    return Err(PyValueError::new_err(format!(
+                                        "page index {idx} is out of range (document has {total} pages)"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+                out
+            }
         };
         let doc = Arc::clone(&self.inner);
         let sliced = py
@@ -419,6 +437,7 @@ struct PyCompositeResourceLoader {
     per_call: Option<MemoryResourceLoader>,
     engine: Option<Arc<MemoryResourceLoader>>,
     fetcher: Option<Py<PyAny>>,
+    last_error: Arc<std::sync::Mutex<Option<PyErr>>>,
 }
 
 fn extract_resource_bytes(url: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
@@ -433,46 +452,53 @@ fn extract_resource_bytes(url: &str, obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>
     }
 }
 
-fn extract_py_bytes(obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+fn extract_py_bytes(obj: &Bound<'_, PyAny>) -> PyResult<Option<Vec<u8>>> {
     if obj.is_none() {
-        return None;
+        return Ok(None);
     }
     if let Ok(bytes) = obj.extract::<Vec<u8>>() {
-        return Some(bytes);
+        return Ok(Some(bytes));
     }
     if let Ok(text) = obj.extract::<String>() {
-        return Some(text.into_bytes());
+        return Ok(Some(text.into_bytes()));
     }
     if let Ok(dict) = obj.cast::<PyDict>() {
-        if let Ok(Some(val)) = dict.get_item("string") {
+        if let Some(val) = dict.get_item("string")? {
             if let Ok(bytes) = val.extract::<Vec<u8>>() {
-                return Some(bytes);
+                return Ok(Some(bytes));
             }
             if let Ok(text) = val.extract::<String>() {
-                return Some(text.into_bytes());
+                return Ok(Some(text.into_bytes()));
             }
         }
-        if let Ok(Some(file_obj)) = dict.get_item("file_obj")
-            && let Ok(read_val) = file_obj.call_method0("read")
-        {
+        if let Some(file_obj) = dict.get_item("file_obj")? {
+            let read_val = file_obj.call_method0("read")?;
             if let Ok(bytes) = read_val.extract::<Vec<u8>>() {
-                return Some(bytes);
+                return Ok(Some(bytes));
             }
             if let Ok(text) = read_val.extract::<String>() {
-                return Some(text.into_bytes());
+                return Ok(Some(text.into_bytes()));
             }
         }
-        return None;
+        return Ok(None);
     }
-    if let Ok(read_val) = obj.call_method0("read") {
+    if obj.hasattr("read")? {
+        let read_val = obj.call_method0("read")?;
         if let Ok(bytes) = read_val.extract::<Vec<u8>>() {
-            return Some(bytes);
+            return Ok(Some(bytes));
         }
         if let Ok(text) = read_val.extract::<String>() {
-            return Some(text.into_bytes());
+            return Ok(Some(text.into_bytes()));
         }
     }
-    None
+    Ok(None)
+}
+
+fn take_fetcher_error(err_slot: &Arc<std::sync::Mutex<Option<PyErr>>>) -> Option<PyErr> {
+    err_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 impl ResourceLoader for PyCompositeResourceLoader {
@@ -489,8 +515,22 @@ impl ResourceLoader for PyCompositeResourceLoader {
         }
         let fetcher = self.fetcher.as_ref()?;
         Python::attach(|py| {
-            let result = fetcher.call1(py, (url,)).ok()?;
-            extract_py_bytes(result.bind(py))
+            let outcome = fetcher
+                .call1(py, (url,))
+                .and_then(|res| extract_py_bytes(res.bind(py)));
+            match outcome {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let mut guard = self
+                        .last_error
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.is_none() {
+                        *guard = Some(err);
+                    }
+                    None
+                }
+            }
         })
     }
 }
@@ -500,7 +540,12 @@ fn build_resource_loader(
     engine_resources: Option<Arc<MemoryResourceLoader>>,
     resources: Option<Bound<'_, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
-) -> PyResult<Option<Arc<dyn ResourceLoader>>> {
+) -> PyResult<(
+    Option<Arc<dyn ResourceLoader>>,
+    Arc<std::sync::Mutex<Option<PyErr>>>,
+)> {
+    let last_error: Arc<std::sync::Mutex<Option<PyErr>>> =
+        Arc::new(std::sync::Mutex::new(None));
     let per_call = if let Some(dict) = resources {
         let mut loader = MemoryResourceLoader::new();
         for (k, v) in dict.iter() {
@@ -526,19 +571,21 @@ fn build_resource_loader(
         None
     };
 
-    match (per_call, engine_resources, fetcher) {
-        (None, None, None) => Ok(None),
+    let loader = match (per_call, engine_resources, fetcher) {
+        (None, None, None) => None,
         (None, Some(eng), None) => {
             let loader: Arc<dyn ResourceLoader> = eng;
-            Ok(Some(loader))
+            Some(loader)
         }
-        (Some(mem), None, None) => Ok(Some(Arc::new(mem))),
-        (per_call, engine, fetcher) => Ok(Some(Arc::new(PyCompositeResourceLoader {
+        (Some(mem), None, None) => Some(Arc::new(mem) as Arc<dyn ResourceLoader>),
+        (per_call, engine, fetcher) => Some(Arc::new(PyCompositeResourceLoader {
             per_call,
             engine,
             fetcher,
-        }))),
-    }
+            last_error: Arc::clone(&last_error),
+        }) as Arc<dyn ResourceLoader>),
+    };
+    Ok((loader, last_error))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -560,7 +607,7 @@ fn build_options(
     attachments: Option<Vec<PyAttachment>>,
     resources: Option<Bound<'_, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
-) -> PyResult<RenderOptions> {
+) -> PyResult<(RenderOptions, Arc<std::sync::Mutex<Option<PyErr>>>)> {
     let standard = parse_pdf_standard(pdf_standard.as_deref())?;
     let parsed_date = match creation_date.as_deref() {
         None | Some("") => None,
@@ -568,7 +615,8 @@ fn build_options(
             PyValueError::new_err(format!("invalid ISO 8601 creation_date {raw:?}"))
         })?),
     };
-    let resource_loader = build_resource_loader(py, engine_resources, resources, url_fetcher)?;
+    let (resource_loader, fetcher_err) =
+        build_resource_loader(py, engine_resources, resources, url_fetcher)?;
     let metadata = PdfMetadata {
         title,
         language,
@@ -576,25 +624,28 @@ fn build_options(
         description,
         ..PdfMetadata::default()
     };
-    Ok(RenderOptions {
-        limits: ResourceLimits {
-            max_dom_nodes: max_dom_nodes.unwrap_or(base_limits.max_dom_nodes),
-            max_pages: max_pages.unwrap_or(base_limits.max_pages),
-            max_nesting_depth: max_nesting_depth.unwrap_or(base_limits.max_nesting_depth),
+    Ok((
+        RenderOptions {
+            limits: ResourceLimits {
+                max_dom_nodes: max_dom_nodes.unwrap_or(base_limits.max_dom_nodes),
+                max_pages: max_pages.unwrap_or(base_limits.max_pages),
+                max_nesting_depth: max_nesting_depth.unwrap_or(base_limits.max_nesting_depth),
+            },
+            base_dir: base_dir.map(PathBuf::from),
+            resource_loader,
+            extra_stylesheets: stylesheets.unwrap_or_default(),
+            pdf_standard: standard,
+            metadata,
+            creation_date: parsed_date,
+            attachments: attachments
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| a.inner)
+                .collect(),
+            ..RenderOptions::default()
         },
-        base_dir: base_dir.map(PathBuf::from),
-        resource_loader,
-        extra_stylesheets: stylesheets.unwrap_or_default(),
-        pdf_standard: standard,
-        metadata,
-        creation_date: parsed_date,
-        attachments: attachments
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| a.inner)
-            .collect(),
-        ..RenderOptions::default()
-    })
+        fetcher_err,
+    ))
 }
 
 /// Microsecond-resolution pipeline profile returned by `Engine.render_profiled`.
@@ -792,7 +843,7 @@ impl PyEngine {
         resources: Option<Bound<'py, PyDict>>,
         url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
-        let opts = build_options(
+        let (opts, fetcher_err) = build_options(
             py,
             self.default_limits,
             self.snapshot_resources(),
@@ -812,9 +863,11 @@ impl PyEngine {
             url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
-        let pdf = py
-            .detach(move || engine.render_html_with(html, &opts))
-            .map_err(to_py_err)?;
+        let result = py.detach(move || engine.render_html_with(html, &opts));
+        if let Some(err) = take_fetcher_error(&fetcher_err) {
+            return Err(err);
+        }
+        let pdf = result.map_err(to_py_err)?;
         Ok(PyBytes::new(py, &pdf))
     }
 
@@ -840,7 +893,7 @@ impl PyEngine {
         resources: Option<Bound<'py, PyDict>>,
         url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
-        let opts = build_options(
+        let (opts, fetcher_err) = build_options(
             py,
             self.default_limits,
             self.snapshot_resources(),
@@ -860,9 +913,11 @@ impl PyEngine {
             url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
-        let (pdf, profile) = py
-            .detach(move || engine.render_html_profiled(html, &opts))
-            .map_err(to_py_err)?;
+        let result = py.detach(move || engine.render_html_profiled(html, &opts));
+        if let Some(err) = take_fetcher_error(&fetcher_err) {
+            return Err(err);
+        }
+        let (pdf, profile) = result.map_err(to_py_err)?;
         Ok((PyBytes::new(py, &pdf), PyRenderProfile { inner: profile }))
     }
 
@@ -888,7 +943,7 @@ impl PyEngine {
         resources: Option<Bound<'_, PyDict>>,
         url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<PyDocument> {
-        let opts = build_options(
+        let (opts, fetcher_err) = build_options(
             py,
             self.default_limits,
             self.snapshot_resources(),
@@ -908,9 +963,11 @@ impl PyEngine {
             url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
-        let doc = py
-            .detach(move || engine.render_document_with(html, &opts))
-            .map_err(to_py_err)?;
+        let result = py.detach(move || engine.render_document_with(html, &opts));
+        if let Some(err) = take_fetcher_error(&fetcher_err) {
+            return Err(err);
+        }
+        let doc = result.map_err(to_py_err)?;
         Ok(PyDocument {
             inner: Arc::new(doc),
         })
@@ -938,7 +995,7 @@ impl PyEngine {
         resources: Option<Bound<'py, PyDict>>,
         url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-        let opts = build_options(
+        let (opts, fetcher_err) = build_options(
             py,
             self.default_limits,
             self.snapshot_resources(),
@@ -959,6 +1016,9 @@ impl PyEngine {
         )?;
         let engine = Arc::clone(&self.inner);
         let results = py.detach(move || engine.render_batch(&htmls, &opts));
+        if let Some(err) = take_fetcher_error(&fetcher_err) {
+            return Err(err);
+        }
         let mut out = Vec::with_capacity(results.len());
         for res in results {
             let pdf = res.map_err(to_py_err)?;
@@ -990,7 +1050,7 @@ fn render<'py>(
     resources: Option<Bound<'py, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let opts = build_options(
+    let (opts, fetcher_err) = build_options(
         py,
         ResourceLimits::default(),
         None,
@@ -1009,9 +1069,11 @@ fn render<'py>(
         resources,
         url_fetcher,
     )?;
-    let pdf = py
-        .detach(move || default_engine().render_html_with(html, &opts))
-        .map_err(to_py_err)?;
+    let result = py.detach(move || default_engine().render_html_with(html, &opts));
+    if let Some(err) = take_fetcher_error(&fetcher_err) {
+        return Err(err);
+    }
+    let pdf = result.map_err(to_py_err)?;
     Ok(PyBytes::new(py, &pdf))
 }
 
@@ -1037,7 +1099,7 @@ fn render_document(
     resources: Option<Bound<'_, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<PyDocument> {
-    let opts = build_options(
+    let (opts, fetcher_err) = build_options(
         py,
         ResourceLimits::default(),
         None,
@@ -1056,9 +1118,11 @@ fn render_document(
         resources,
         url_fetcher,
     )?;
-    let doc = py
-        .detach(move || default_engine().render_document_with(html, &opts))
-        .map_err(to_py_err)?;
+    let result = py.detach(move || default_engine().render_document_with(html, &opts));
+    if let Some(err) = take_fetcher_error(&fetcher_err) {
+        return Err(err);
+    }
+    let doc = result.map_err(to_py_err)?;
     Ok(PyDocument {
         inner: Arc::new(doc),
     })
@@ -1086,7 +1150,7 @@ fn render_profiled<'py>(
     resources: Option<Bound<'py, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
-    let opts = build_options(
+    let (opts, fetcher_err) = build_options(
         py,
         ResourceLimits::default(),
         None,
@@ -1105,9 +1169,11 @@ fn render_profiled<'py>(
         resources,
         url_fetcher,
     )?;
-    let (pdf, profile) = py
-        .detach(move || default_engine().render_html_profiled(html, &opts))
-        .map_err(to_py_err)?;
+    let result = py.detach(move || default_engine().render_html_profiled(html, &opts));
+    if let Some(err) = take_fetcher_error(&fetcher_err) {
+        return Err(err);
+    }
+    let (pdf, profile) = result.map_err(to_py_err)?;
     Ok((PyBytes::new(py, &pdf), PyRenderProfile { inner: profile }))
 }
 
@@ -1133,7 +1199,7 @@ fn render_batch<'py>(
     resources: Option<Bound<'py, PyDict>>,
     url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
-    let opts = build_options(
+    let (opts, fetcher_err) = build_options(
         py,
         ResourceLimits::default(),
         None,
@@ -1153,6 +1219,9 @@ fn render_batch<'py>(
         url_fetcher,
     )?;
     let results = py.detach(move || default_engine().render_batch(&htmls, &opts));
+    if let Some(err) = take_fetcher_error(&fetcher_err) {
+        return Err(err);
+    }
     let mut out = Vec::with_capacity(results.len());
     for res in results {
         let pdf = res.map_err(to_py_err)?;

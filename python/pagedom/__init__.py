@@ -22,10 +22,10 @@ from ._pagedom import (
     Page,
     RenderProfile,
     __version__,
-    render,
-    render_batch,
+    render as _render,
+    render_batch as _render_batch,
     render_document as _render_document,
-    render_profiled,
+    render_profiled as _render_profiled,
 )
 
 __all__ = [
@@ -90,7 +90,7 @@ class Engine:
         html: str,
         *,
         base_dir: str | None = None,
-        stylesheets: list[str] | None = None,
+        stylesheets: Iterable[CssInput] | None = None,
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
@@ -100,14 +100,16 @@ class Engine:
         author: str | None = None,
         description: str | None = None,
         creation_date: str | None = None,
-        attachments: list[Attachment] | None = None,
+        attachments: Iterable[Attachment] | None = None,
         resources: ResourceMap | None = None,
         url_fetcher: UrlFetcher | None = None,
     ) -> bytes:
+        extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
         return self._inner.render(
             html,
             base_dir=base_dir,
-            stylesheets=stylesheets,
+            stylesheets=extra_css,
             max_dom_nodes=max_dom_nodes,
             max_pages=max_pages,
             max_nesting_depth=max_nesting_depth,
@@ -117,7 +119,7 @@ class Engine:
             author=author,
             description=description,
             creation_date=creation_date,
-            attachments=attachments,
+            attachments=att_list,
             resources=_normalize_resources(resources),
             url_fetcher=url_fetcher,
         )
@@ -127,7 +129,7 @@ class Engine:
         html: str,
         *,
         base_dir: str | None = None,
-        stylesheets: list[str] | None = None,
+        stylesheets: Iterable[CssInput] | None = None,
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
@@ -137,14 +139,16 @@ class Engine:
         author: str | None = None,
         description: str | None = None,
         creation_date: str | None = None,
-        attachments: list[Attachment] | None = None,
+        attachments: Iterable[Attachment] | None = None,
         resources: ResourceMap | None = None,
         url_fetcher: UrlFetcher | None = None,
     ) -> tuple[bytes, RenderProfile]:
+        extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
         return self._inner.render_profiled(
             html,
             base_dir=base_dir,
-            stylesheets=stylesheets,
+            stylesheets=extra_css,
             max_dom_nodes=max_dom_nodes,
             max_pages=max_pages,
             max_nesting_depth=max_nesting_depth,
@@ -154,7 +158,7 @@ class Engine:
             author=author,
             description=description,
             creation_date=creation_date,
-            attachments=attachments,
+            attachments=att_list,
             resources=_normalize_resources(resources),
             url_fetcher=url_fetcher,
         )
@@ -206,7 +210,7 @@ class Engine:
         htmls: list[str],
         *,
         base_dir: str | None = None,
-        stylesheets: list[str] | None = None,
+        stylesheets: Iterable[CssInput] | None = None,
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
@@ -216,14 +220,16 @@ class Engine:
         author: str | None = None,
         description: str | None = None,
         creation_date: str | None = None,
-        attachments: list[Attachment] | None = None,
+        attachments: Iterable[Attachment] | None = None,
         resources: ResourceMap | None = None,
         url_fetcher: UrlFetcher | None = None,
     ) -> list[bytes]:
+        extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
         return self._inner.render_batch(
             htmls,
             base_dir=base_dir,
-            stylesheets=stylesheets,
+            stylesheets=extra_css,
             max_dom_nodes=max_dom_nodes,
             max_pages=max_pages,
             max_nesting_depth=max_nesting_depth,
@@ -233,7 +239,7 @@ class Engine:
             author=author,
             description=description,
             creation_date=creation_date,
-            attachments=attachments,
+            attachments=att_list,
             resources=_normalize_resources(resources),
             url_fetcher=url_fetcher,
         )
@@ -314,6 +320,126 @@ class Document:
 
     def __repr__(self) -> str:
         return repr(self._inner)
+
+
+def render(
+    html: str,
+    *,
+    base_dir: str | None = None,
+    stylesheets: Iterable[CssInput] | None = None,
+    max_dom_nodes: int | None = None,
+    max_pages: int | None = None,
+    max_nesting_depth: int | None = None,
+    pdf_standard: str | None = None,
+    title: str | None = None,
+    language: str | None = None,
+    author: str | None = None,
+    description: str | None = None,
+    creation_date: str | None = None,
+    attachments: Iterable[Attachment] | None = None,
+    resources: ResourceMap | None = None,
+    url_fetcher: UrlFetcher | None = None,
+) -> bytes:
+    """One-shot HTML-to-PDF rendering with normalized stylesheets, attachments, and resources."""
+    extra_css = _normalize_stylesheets(stylesheets)
+    att_list = list(attachments) if attachments is not None else None
+    return _render(
+        html,
+        base_dir=base_dir,
+        stylesheets=extra_css,
+        max_dom_nodes=max_dom_nodes,
+        max_pages=max_pages,
+        max_nesting_depth=max_nesting_depth,
+        pdf_standard=pdf_standard,
+        title=title,
+        language=language,
+        author=author,
+        description=description,
+        creation_date=creation_date,
+        attachments=att_list,
+        resources=_normalize_resources(resources),
+        url_fetcher=url_fetcher,
+    )
+
+
+def render_profiled(
+    html: str,
+    *,
+    base_dir: str | None = None,
+    stylesheets: Iterable[CssInput] | None = None,
+    max_dom_nodes: int | None = None,
+    max_pages: int | None = None,
+    max_nesting_depth: int | None = None,
+    pdf_standard: str | None = None,
+    title: str | None = None,
+    language: str | None = None,
+    author: str | None = None,
+    description: str | None = None,
+    creation_date: str | None = None,
+    attachments: Iterable[Attachment] | None = None,
+    resources: ResourceMap | None = None,
+    url_fetcher: UrlFetcher | None = None,
+) -> tuple[bytes, RenderProfile]:
+    """One-shot HTML-to-PDF rendering returning ``(pdf_bytes, RenderProfile)``."""
+    extra_css = _normalize_stylesheets(stylesheets)
+    att_list = list(attachments) if attachments is not None else None
+    return _render_profiled(
+        html,
+        base_dir=base_dir,
+        stylesheets=extra_css,
+        max_dom_nodes=max_dom_nodes,
+        max_pages=max_pages,
+        max_nesting_depth=max_nesting_depth,
+        pdf_standard=pdf_standard,
+        title=title,
+        language=language,
+        author=author,
+        description=description,
+        creation_date=creation_date,
+        attachments=att_list,
+        resources=_normalize_resources(resources),
+        url_fetcher=url_fetcher,
+    )
+
+
+def render_batch(
+    htmls: list[str],
+    *,
+    base_dir: str | None = None,
+    stylesheets: Iterable[CssInput] | None = None,
+    max_dom_nodes: int | None = None,
+    max_pages: int | None = None,
+    max_nesting_depth: int | None = None,
+    pdf_standard: str | None = None,
+    title: str | None = None,
+    language: str | None = None,
+    author: str | None = None,
+    description: str | None = None,
+    creation_date: str | None = None,
+    attachments: Iterable[Attachment] | None = None,
+    resources: ResourceMap | None = None,
+    url_fetcher: UrlFetcher | None = None,
+) -> list[bytes]:
+    """Render multiple HTML documents in parallel with normalized options."""
+    extra_css = _normalize_stylesheets(stylesheets)
+    att_list = list(attachments) if attachments is not None else None
+    return _render_batch(
+        htmls,
+        base_dir=base_dir,
+        stylesheets=extra_css,
+        max_dom_nodes=max_dom_nodes,
+        max_pages=max_pages,
+        max_nesting_depth=max_nesting_depth,
+        pdf_standard=pdf_standard,
+        title=title,
+        language=language,
+        author=author,
+        description=description,
+        creation_date=creation_date,
+        attachments=att_list,
+        resources=_normalize_resources(resources),
+        url_fetcher=url_fetcher,
+    )
 
 
 def render_document(
@@ -408,7 +534,8 @@ def _resolve_base_dir(base_url: PathLike | None) -> str | None:
     if base_url is None:
         return None
     raw = os.fspath(base_url)
-    if raw.startswith("file://"):
+    lower = raw.lower()
+    if lower.startswith("file://"):
         from urllib.parse import unquote, urlparse
 
         parsed = urlparse(raw)
@@ -417,6 +544,8 @@ def _resolve_base_dir(base_url: PathLike | None) -> str | None:
         if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
             path_str = path_str[1:]
         p = Path(path_str)
+    elif lower.startswith(("http://", "https://", "ftp://", "data:")):
+        return None
     else:
         p = Path(raw)
     return str(p.parent if p.is_file() else p)
@@ -506,7 +635,7 @@ class HTML:
             doc = engine.render_document(
                 self.html,
                 base_dir=self.base_dir,
-                stylesheets=extra_css,
+                stylesheets=[CSS(string=s) for s in extra_css] if extra_css is not None else None,
                 max_dom_nodes=max_dom_nodes,
                 max_pages=max_pages,
                 max_nesting_depth=max_nesting_depth,

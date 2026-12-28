@@ -88,8 +88,11 @@ pub(crate) const fn is_flex_or_grid(display: CssDisplay) -> bool {
 }
 
 /// Builds a [`FlexGridNode`] from a DOM element with `display: flex | inline-flex | grid | inline-grid`.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::items_after_statements)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::items_after_statements
+)]
 pub(crate) fn build_flex_grid_node(
     doc: &Document,
     style_tree: &StyleTree,
@@ -98,6 +101,7 @@ pub(crate) fn build_flex_grid_node(
     assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
 ) -> FlexGridNode {
     let style = style_tree.get_arc(elem_id);
     let background_layers = resolve_background_layers(&style, assets);
@@ -110,17 +114,10 @@ pub(crate) fn build_flex_grid_node(
     };
     let mut children = Vec::new();
     let mut pending_text: Vec<InlineItem> = Vec::new();
-    let mut pseudo_counters = CounterEnv::default();
 
     if let Some(before) = style_tree.before_style_arc(elem_id)
-        && let Some(block) = build_pseudo_block(
-            doc,
-            elem_id,
-            &before,
-            container_tag,
-            assets,
-            &mut pseudo_counters,
-        )
+        && let Some(block) =
+            build_pseudo_block(doc, elem_id, &before, container_tag, assets, counters)
     {
         children.push(FlexGridItem::Block(block));
     }
@@ -136,6 +133,7 @@ pub(crate) fn build_flex_grid_node(
         assets: AssetContext<'_>,
         next_href: Option<&str>,
         tag_map: &DomTagMap,
+        counters: &mut CounterEnv,
         pending_text: &mut Vec<InlineItem>,
         children: &mut Vec<FlexGridItem>,
         contents_depth: usize,
@@ -165,6 +163,7 @@ pub(crate) fn build_flex_grid_node(
                                 assets,
                                 child_href,
                                 tag_map,
+                                counters,
                                 pending_text,
                                 children,
                                 contents_depth + 1,
@@ -195,6 +194,7 @@ pub(crate) fn build_flex_grid_node(
                             assets,
                             child_href,
                             tag_map,
+                            counters,
                         );
                         children.push(FlexGridItem::FlexGrid(Box::new(nested)));
                     } else if child_style.display == CssDisplay::Table {
@@ -206,6 +206,7 @@ pub(crate) fn build_flex_grid_node(
                             assets,
                             child_href,
                             tag_map,
+                            counters,
                         );
                         children.push(FlexGridItem::Table(table));
                     } else {
@@ -218,6 +219,7 @@ pub(crate) fn build_flex_grid_node(
                             assets,
                             child_href,
                             tag_map,
+                            counters,
                         );
                         children.push(FlexGridItem::Block(block));
                     }
@@ -259,6 +261,7 @@ pub(crate) fn build_flex_grid_node(
         assets,
         next_href,
         tag_map,
+        counters,
         &mut pending_text,
         &mut children,
         0,
@@ -266,14 +269,8 @@ pub(crate) fn build_flex_grid_node(
     flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
 
     if let Some(after) = style_tree.after_style_arc(elem_id)
-        && let Some(block) = build_pseudo_block(
-            doc,
-            elem_id,
-            &after,
-            container_tag,
-            assets,
-            &mut pseudo_counters,
-        )
+        && let Some(block) =
+            build_pseudo_block(doc, elem_id, &after, container_tag, assets, counters)
     {
         children.push(FlexGridItem::Block(block));
     }
@@ -716,12 +713,10 @@ fn measure_taffy_leaf(
         TaffyItemCtx::Block(block) => {
             let (raw_min, raw_max) =
                 measure_block_content_intrinsic_widths_cached(block, session, font_cx, layout_cx);
-            let content_w = if known_dimensions.width.is_some() {
-                match available_space.width {
-                    AvailableSpace::Definite(avail) => avail.max(0.0),
-                    AvailableSpace::MinContent => raw_min,
-                    AvailableSpace::MaxContent => raw_max,
-                }
+            let content_w = if let Some(kw) = known_dimensions.width {
+                let bw = block.style.borders.widths();
+                let h_inset = bw.horizontal().raw() + block.style.padding.horizontal().raw();
+                (kw - h_inset).max(0.0)
             } else {
                 match block.style.width {
                     SizeValue::MinContent => raw_min,
@@ -777,14 +772,15 @@ fn measure_taffy_leaf(
             let min_c = (raw_min - h_chrome).max(0.0);
             let max_c = (raw_max - h_chrome).max(min_c);
 
-            let content_w = match available_space.width {
-                AvailableSpace::MinContent => min_c,
-                AvailableSpace::MaxContent => max_c,
-                AvailableSpace::Definite(avail) => {
-                    let avail = avail.max(1.0);
-                    if known_dimensions.width.is_some() {
-                        avail
-                    } else {
+            let content_w = if let Some(kw) = known_dimensions.width {
+                let t_h_inset = bw.horizontal().raw() + table.style.padding.horizontal().raw();
+                (kw - t_h_inset).max(0.0)
+            } else {
+                match available_space.width {
+                    AvailableSpace::MinContent => min_c,
+                    AvailableSpace::MaxContent => max_c,
+                    AvailableSpace::Definite(avail) => {
+                        let avail = avail.max(1.0);
                         max_c.min(avail).max(min_c.min(avail))
                     }
                 }
@@ -1332,7 +1328,7 @@ fn layout_children_cached(
                         let mut neg_g = Vec::new();
                         let mut pos_g = Vec::new();
                         for (ord, abs_ch) in abs_children {
-                            let (z, frags, _) = crate::positioned::layout_out_of_flow_box(
+                            let (z, frags, _) = crate::positioned::layout_nested_out_of_flow_box(
                                 abs_ch,
                                 pad_box,
                                 inner_x,
@@ -1659,14 +1655,6 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         container_width = paginator.current_page().style.content_width();
     }
 
-    if let Some(id) = &node.id {
-        let (_, origin_y) = paginator.content_origin();
-        paginator.record_anchor(
-            id,
-            container_x,
-            Pt(origin_y.raw() + paginator.cursor_y.raw()),
-        );
-    }
     paginator.record_element_counter_reset(style);
 
     let (mut border_box_w, mut border_box_x) = resolve_outer_flex_grid_box_with_override(
@@ -1754,16 +1742,31 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
     if paginator.page_has_content {
         let margin_gap = paginator.peek_collapsed_margin(eff_margin_top);
         let remaining = paginator.remaining_height();
-        let page_h = paginator.base_page.content_height().raw();
+        let page_h = paginator.current_page().style.content_height().raw();
         if style.break_inside == BreakRule::Avoid
             && margin_gap + total_h > remaining + 0.05
             && total_h <= page_h + 0.05
         {
             paginator.new_page()?;
+            if matches_page_box {
+                let new_x = paginator.current_page().style.margin.left;
+                let dx = new_x.raw() - container_x.raw();
+                border_box_x = Pt(border_box_x.raw() + dx);
+                container_x = new_x;
+            }
         }
     }
 
     paginator.apply_collapsed_margin(eff_margin_top);
+
+    if let Some(id) = &node.id {
+        let (_, origin_y) = paginator.content_origin();
+        paginator.record_anchor(
+            id,
+            border_box_x,
+            Pt(origin_y.raw() + paginator.cursor_y.raw()),
+        );
+    }
 
     // Fast path: the entire Flex/Grid container fits on the current page!
     if total_h <= paginator.remaining_height() + 0.05 || computed.direct_children.is_empty() {
@@ -1800,8 +1803,8 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
         }
         paginator.pending_margin_bottom =
             crate::block::collapse_margins(paginator.pending_margin_bottom, eff_margin_bottom);
-        if style.break_after == BreakRule::Always && paginator.page_has_content {
-            paginator.new_page()?;
+        if style.break_after.is_forced() && paginator.page_has_content {
+            paginator.apply_forced_break(style.break_after)?;
         }
         return Ok(());
     }
@@ -1822,7 +1825,7 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
     }
 
     let bands = group_direct_children_into_bands(&computed);
-    let page_h = paginator.base_page.content_height().raw();
+    let mut page_h = paginator.current_page().style.content_height().raw();
     let mut prev_band_bottom = top_chrome;
 
     for (band_idx, band) in bands.iter().enumerate() {
@@ -1876,7 +1879,18 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
                 forced_new_page = true;
             }
         }
-        let effective_gap = if forced_new_page { 0.0 } else { inter_gap };
+        let effective_gap = if forced_new_page {
+            page_h = paginator.current_page().style.content_height().raw();
+            if matches_page_box {
+                let new_x = paginator.current_page().style.margin.left;
+                let dx = new_x.raw() - container_x.raw();
+                border_box_x = Pt(border_box_x.raw() + dx);
+                container_x = new_x;
+            }
+            0.0
+        } else {
+            inter_gap
+        };
         let band_splittable = !band_avoid_inside
             && band.items.iter().any(|&id| {
                 !matches!(
@@ -1896,13 +1910,22 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
                 &mut session,
             );
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + band_h);
-            paginator.page_has_content = true;
+            if band_h > 0.0 || effective_gap > 0.0 {
+                paginator.page_has_content = true;
+            }
         } else if (!band_splittable || paginator.remaining_height() < min_start_h)
             && band_h <= page_h + 0.05
             && paginator.page_has_content
         {
             // Atomic / avoid band or insufficient room for first line: move whole band to next page.
             paginator.new_page()?;
+            page_h = paginator.current_page().style.content_height().raw();
+            if matches_page_box {
+                let new_x = paginator.current_page().style.margin.left;
+                let dx = new_x.raw() - container_x.raw();
+                border_box_x = Pt(border_box_x.raw() + dx);
+                container_x = new_x;
+            }
             emit_band_unsplit(
                 paginator,
                 &computed.tree,
@@ -1911,11 +1934,20 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
                 &mut session,
             );
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + band_h);
-            paginator.page_has_content = true;
+            if band_h > 0.0 {
+                paginator.page_has_content = true;
+            }
         } else {
             // Tall splittable band (or band taller than a full page): fragment items across pages!
             if paginator.page_has_content && paginator.remaining_height() < min_start_h {
                 paginator.new_page()?;
+                page_h = paginator.current_page().style.content_height().raw();
+                if matches_page_box {
+                    let new_x = paginator.current_page().style.margin.left;
+                    let dx = new_x.raw() - container_x.raw();
+                    border_box_x = Pt(border_box_x.raw() + dx);
+                    container_x = new_x;
+                }
             } else {
                 paginator.cursor_y = Pt(paginator.cursor_y.raw() + effective_gap);
             }
@@ -1925,6 +1957,7 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
             let saved_boxes = std::mem::take(&mut paginator.active_boxes);
             let mut max_end_page = start_page_idx;
             let mut max_end_y = start_cursor_y;
+            let mut any_band_content = paginator.page_has_content;
 
             for &child_taffy_id in &band.items {
                 let Ok(&child_layout) = computed.tree.layout(child_taffy_id) else {
@@ -1937,13 +1970,14 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
                 paginator.set_cursor(
                     start_page_idx,
                     Pt(start_cursor_y.raw() + item_y_offset),
-                    true,
+                    any_band_content,
                 );
 
                 if let Some(ctx) = computed.tree.get_node_context(child_taffy_id) {
                     layout_taffy_item_paginated(paginator, ctx, child_x, child_w)?;
                 }
 
+                any_band_content |= paginator.page_has_content;
                 let end_page = paginator.current_page_index();
                 let end_y = paginator.cursor_y;
                 if end_page > max_end_page
@@ -1955,7 +1989,7 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
             }
 
             paginator.restore_boxes_after_band(saved_boxes, start_page_idx, max_end_page);
-            paginator.set_cursor(max_end_page, max_end_y, true);
+            paginator.set_cursor(max_end_page, max_end_y, any_band_content || band_h > 0.0);
         }
 
         if band_break_after.is_forced() && paginator.page_has_content {
@@ -1983,8 +2017,8 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
 
     paginator.pending_margin_bottom =
         crate::block::collapse_margins(paginator.pending_margin_bottom, eff_margin_bottom);
-    if style.break_after == BreakRule::Always && paginator.page_has_content {
-        paginator.new_page()?;
+    if style.break_after.is_forced() && paginator.page_has_content {
+        paginator.apply_forced_break(style.break_after)?;
     }
 
     Ok(())
@@ -2544,9 +2578,25 @@ fn to_taffy_style(
     };
 
     let bw = css.borders.widths();
+    let position = match *css.position() {
+        pagedom_css::Position::Absolute => tf::Position::Absolute,
+        _ => tf::Position::Relative,
+    };
+    let inset = if position == tf::Position::Absolute {
+        tf::Rect {
+            left: inset_to_lpa(css.left(), parent_content_width),
+            right: inset_to_lpa(css.right(), parent_content_width),
+            top: inset_to_lpa(css.top(), None),
+            bottom: inset_to_lpa(css.bottom(), None),
+        }
+    } else {
+        tf::Rect::auto()
+    };
 
     TaffyStyle {
         display,
+        position,
+        inset,
         item_is_table: is_table,
         item_is_replaced: is_replaced,
         box_sizing: match css.box_sizing {
@@ -2730,6 +2780,23 @@ fn size_to_dim(sz: &SizeValue, reference: Option<Pt>) -> Dimension {
     }
 }
 
+fn inset_to_lpa(iv: &pagedom_css::InsetValue, reference: Option<Pt>) -> LengthPercentageAuto {
+    match iv {
+        pagedom_css::InsetValue::Auto => LengthPercentageAuto::AUTO,
+        pagedom_css::InsetValue::Length(pt) => LengthPercentageAuto::length(pt.raw()),
+        pagedom_css::InsetValue::Percent(pct) => LengthPercentageAuto::percent(*pct / 100.0),
+        pagedom_css::InsetValue::Calc(expr) => {
+            if expr.is_percent_free() {
+                LengthPercentageAuto::length(expr.evaluate(Pt::ZERO).raw())
+            } else if let Some(ref_pt) = reference {
+                LengthPercentageAuto::length(expr.evaluate(ref_pt).raw())
+            } else {
+                LengthPercentageAuto::AUTO
+            }
+        }
+    }
+}
+
 fn size_to_lp(sz: &SizeValue, reference: Option<Pt>) -> LengthPercentage {
     match sz {
         SizeValue::Auto | SizeValue::MinContent | SizeValue::MaxContent | SizeValue::FitContent => {
@@ -2830,6 +2897,7 @@ mod tests {
             if matches!(doc.get(id).data, NodeData::Element(_))
                 && is_flex_or_grid(style_tree.get(id).display)
             {
+                let mut counters = CounterEnv::default();
                 return build_flex_grid_node(
                     &doc,
                     &style_tree,
@@ -2838,6 +2906,7 @@ mod tests {
                     AssetContext::default(),
                     None,
                     &tag_map,
+                    &mut counters,
                 );
             }
             let children: Vec<_> = doc.children(id).collect();

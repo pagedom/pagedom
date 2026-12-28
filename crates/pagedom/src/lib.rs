@@ -386,6 +386,22 @@ impl Engine {
         self.render_html_internal(html, options, None, true)
     }
 
+    /// Renders an HTML+CSS string with explicit [`RenderOptions`] and returns the PDF bytes,
+    /// per-stage [`RenderProfile`], and collected non-fatal [`Diagnostic`]s in a single pass.
+    ///
+    /// # Errors
+    /// Returns [`PagedomError`] on resource limit or pipeline failure.
+    pub fn render_html_profiled_with_diagnostics(
+        &self,
+        html: &str,
+        options: &RenderOptions,
+    ) -> Result<(Vec<u8>, RenderProfile, Vec<Diagnostic>), PagedomError> {
+        let collector = DiagnosticCollector::new();
+        let (pdf, profile) = self.render_html_internal(html, options, Some(&collector), true)?;
+        let diagnostics = collector.finish();
+        Ok((pdf, profile, diagnostics))
+    }
+
     fn render_html_internal(
         &self,
         html: &str,

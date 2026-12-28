@@ -23,6 +23,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def validate_out_dir(out_dir: Path, input_dirs: list[Path]) -> None:
+    resolved_out = out_dir.resolve()
+    cwd = Path.cwd().resolve()
+    if resolved_out == resolved_out.parent:
+        raise ValueError(f"Refusing to delete filesystem root: {resolved_out}")
+    if resolved_out == ROOT.resolve():
+        raise ValueError(f"Refusing to delete repository root: {resolved_out}")
+    if resolved_out == cwd:
+        raise ValueError(f"Refusing to delete current working directory: {resolved_out}")
+    for inp in input_dirs:
+        resolved_inp = inp.resolve()
+        if resolved_out == resolved_inp or resolved_out in resolved_inp.parents:
+            raise ValueError(
+                f"Refusing to delete output directory {resolved_out} containing input {resolved_inp}"
+            )
+
+
 def copy_target_dir(src: Path, dst: Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
@@ -55,6 +72,7 @@ def main() -> int:
     homepage = wasm_cargo.get("homepage", repository)
 
     out_dir: Path = args.out
+    validate_out_dir(out_dir, [args.web, args.bundler, args.nodejs])
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -101,6 +119,9 @@ def main() -> int:
         "exports": {
             ".": {
                 "types": "./web/pagedom_wasm.d.ts",
+                "bundler": "./bundler/pagedom_wasm.js",
+                "workerd": "./bundler/pagedom_wasm.js",
+                "worker": "./bundler/pagedom_wasm.js",
                 "node": {
                     "require": "./nodejs/pagedom_wasm.js",
                     "default": "./nodejs/pagedom_wasm.js",

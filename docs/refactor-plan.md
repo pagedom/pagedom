@@ -21,7 +21,7 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
 - [x] **Step 1:** Consolidate & harden asset, `data:` URI, and WOFF loading (`base_dir` traversal/UNC SSRF)
 - [x] **Step 2:** Crash, hang, DoS, finiteness & `x86_64`/`wasm32` determinism hardening
 - [x] **Step 3:** CSS parser, selector & cascade spec fixes (+ unit tests for `values`/`visual`/`property`)
-- [ ] **Step 4:** Layout, paint, PDF/UA, `Document`, CLI, Python & WASM correctness fixes
+- [x] **Step 4:** Layout, paint, PDF/UA, `Document`, CLI, Python & WASM correctness fixes
 
 ### Wave 2 — DRY Consolidation & Module Decomposition
 - [ ] **Step 5:** Decompose `pagedom-css` into domain submodules & unify property/counter/unit tables
@@ -130,13 +130,13 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
   - Paint & PDF: `crates/pagedom-paint/src/lib.rs`, `crates/pagedom-pdf-backend/src/lib.rs`
   - Facade & Bindings: `crates/pagedom/src/document.rs`, `crates/pagedom-cli/src/main.rs`, `crates/pagedom-py/src/lib.rs`, `python/pagedom/__init__.py`, `crates/pagedom-wasm/src/lib.rs`, `crates/pagedom-wasm/Cargo.toml`, `crates/pagedom-py/Cargo.toml`, `scripts/check_release.py`, `scripts/build_npm_package.py`
 - **Tasks:**
-  - [ ] **Layout:**
+  - [x] **Layout:**
     - Use `translate_fragments` in `emit_table_slice`; honor `box-sizing: border-box` in table/block intrinsic & column solvers; group loose `<td>`s; support `break-before/after: left|right`; record anchors after `break-inside: avoid` & recompute geometry on page-margin changes.
     - Fix `block.rs` `min/max-width` & `min/max-height` precedence, relpos continuation pages (block/table/flex), negative `pending_margin_bottom`, float page-break width reset, `switch_page_name` footnote state, and `layout_replaced` `matches_page_box`.
     - Fix `taffy_layout.rs` `known_dimensions.width` in `measure_taffy_leaf`, empty-page `page_has_content`, and `position: absolute` mapping.
     - Fix `inline.rs` `text-align-last` post-hyphenation, tail footnote attachment, RTL `realign_line_*`, `\t` expansion, and `::first-line` width probing/non-text items.
     - Fix `media.rs` inline SVG inline-vs-stylesheet precedence & `max/min-height: %`; `paged.rs` RTL link `x0.min(rx0)` & `saturating_add` page counter; `accessibility.rs` `<dl>` `LI` wrapper, `<body>` attrs, and subtree pruning in diagnostics; `forms.rs` `%` widths, `<meter optimum>`, `borders.widths()`, decorative tags; `multicol.rs` GCPM/fixed/ToC propagation; `positioned.rs` nested `fixed`/`absolute` & fixed anchors; forward `CounterEnv` + `counter_styles()` into tables/flex/grid/footnotes; respect `PushTransform` in `collect_box_overflow_diagnostics`.
-  - [ ] **Paint & PDF Backend:**
+  - [x] **Paint & PDF Backend:**
     - Emit empty `/Outlines` for all `is_pdf_ua()` standards (`PdfUa1`, `PdfA2aUa1`, `PdfA3aUa1`).
     - Push `empty_clip_path()` on zero-size `PushClip` and `DrawImage::clip_rect`.
     - Clear `run.cmyk_color` under CSS `filter` (and pass CMYK into `StrokeWavyLine`/text decorations).
@@ -144,7 +144,7 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
     - Replace 4 separate state stacks in `pagedom-pdf-backend` with a single unified `Vec<(StateKind, bool)>` stack.
     - Fix `PdfDateTime::parse_iso8601` (reject `+`/`-` in digits, preserve `-00:30`, validate calendar days).
     - Fix PDF/UA edge cases: skip `start_tagged` on failed image decode, attach/guard detached `StructNode`s & cycles, avoid duplicating `/Lang`/`/E`/`/ActualText` on every MCID, fix annotation-only `Link` ordering.
-  - [ ] **Document / CLI / Python / WASM / Scripts:**
+  - [x] **Document / CLI / Python / WASM / Scripts:**
     - `Document`: handle duplicate page indices safely in `slice_pages` (clone/remap `StructNodeId`s), fix 3-doc attachment dedup & `PdfStandard` promotion in `merge`, merge overlay diagnostics & `svg_disable_system_fonts` in `overlay`.
     - CLI: add `next_value` helper fixing all 10 missing-value flags & `--runs 0`/`abc`, fix `-h`/`-V` vs value args + `--` separator, enforce `--strict-warnings` in `watch`, exclude `--flamegraph` output from watch scan, allow `--diagnostics` alongside `--profile`, fix warm-median label.
     - Python: propagate exceptions from `url_fetcher` (instead of `.ok()?`), normalize `stylesheets`/`resources`/`attachments` identically across `Engine.render*` and module-level functions, fix `_resolve_base_dir` for `https://`/`FILE://`, support negative indices in `PyDocument::copy`.

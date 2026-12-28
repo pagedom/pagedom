@@ -119,6 +119,13 @@ impl PdfStandard {
         )
     }
 
+    /// Returns `true` for PDF/UA accessibility profiles
+    /// (`PdfUa1`, `PdfA2aUa1`, or `PdfA3aUa1`).
+    #[must_use]
+    pub const fn is_pdf_ua(self) -> bool {
+        matches!(self, Self::PdfUa1 | Self::PdfA2aUa1 | Self::PdfA3aUa1)
+    }
+
     /// Returns `true` for PDF/A archival profiles (`PdfA2b`, `PdfA2a`, `PdfA3b`, `PdfA3a`,
     /// `PdfA2aUa1`, `PdfA3aUa1`, `PdfA4`, `PdfA4f`, or `PdfA4e`).
     #[must_use]
@@ -258,6 +265,11 @@ pub struct PdfDateTime {
     pub second: Option<u8>,
     pub utc_offset_hour: Option<i8>,
     pub utc_offset_minute: u8,
+    /// Whether the UTC offset is negative, distinguishing `-00:30` from `+00:30`.
+    ///
+    /// Preserved when parsing, but not representable in emitted PDFs for zero-hour offsets:
+    /// `krilla` derives the sign from its integer hour, so `-00:30` is written as `+00'30`.
+    pub utc_offset_negative: bool,
 }
 
 impl PdfDateTime {
@@ -278,6 +290,7 @@ impl PdfDateTime {
             second: None,
             utc_offset_hour: None,
             utc_offset_minute: 0,
+            utc_offset_negative: false,
         }
     }
 
@@ -293,6 +306,7 @@ impl PdfDateTime {
             second: Some(second),
             utc_offset_hour: Some(0),
             utc_offset_minute: 0,
+            utc_offset_negative: false,
         }
     }
 
@@ -335,6 +349,7 @@ impl PdfDateTime {
     #[must_use]
     pub const fn utc_offset_hour(mut self, offset_hour: i8) -> Self {
         self.utc_offset_hour = Some(offset_hour);
+        self.utc_offset_negative = offset_hour < 0;
         self
     }
 
@@ -348,19 +363,38 @@ impl PdfDateTime {
     /// Parses an ISO 8601 / RFC 3339 date-time string such as `"2026-12-22"`,
     /// `"2026-12-22T10:30:00Z"`, or `"2026-12-22T10:30:00+02:00"`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn parse_iso8601(raw: &str) -> Option<Self> {
+        fn parse_ascii_digits(s: &str, len: usize) -> Option<u16> {
+            let slice = s.get(0..len)?;
+            if !slice.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            slice.parse::<u16>().ok()
+        }
+        fn days_in_month(year: u16, month: u8) -> u8 {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            match month {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if is_leap => 29,
+                2 => 28,
+                _ => 0,
+            }
+        }
+
         let s = raw.trim();
         if s.len() < 4 {
             return None;
         }
-        let year = s.get(0..4)?.parse::<u16>().ok()?;
+        let year = parse_ascii_digits(s, 4)?;
         let mut dt = Self::new(year);
         let rest = &s[4..];
         if rest.is_empty() {
             return Some(dt);
         }
         let rest = rest.strip_prefix('-')?;
-        let month = rest.get(0..2)?.parse::<u8>().ok()?;
+        let month = parse_ascii_digits(rest, 2)? as u8;
         if !(1..=12).contains(&month) {
             return None;
         }
@@ -370,8 +404,8 @@ impl PdfDateTime {
             return Some(dt);
         }
         let rest = rest.strip_prefix('-')?;
-        let day = rest.get(0..2)?.parse::<u8>().ok()?;
-        if !(1..=31).contains(&day) {
+        let day = parse_ascii_digits(rest, 2)? as u8;
+        if day < 1 || day > days_in_month(year, month) {
             return None;
         }
         dt.day = Some(day);
@@ -383,28 +417,31 @@ impl PdfDateTime {
             .strip_prefix('T')
             .or_else(|| rest.strip_prefix('t'))
             .or_else(|| rest.strip_prefix(' '))?;
-        let hour = rest.get(0..2)?.parse::<u8>().ok()?;
+        let hour = parse_ascii_digits(rest, 2)? as u8;
         if hour > 23 {
             return None;
         }
         dt.hour = Some(hour);
         let rest = rest.get(2..)?.strip_prefix(':')?;
-        let minute = rest.get(0..2)?.parse::<u8>().ok()?;
+        let minute = parse_ascii_digits(rest, 2)? as u8;
         if minute > 59 {
             return None;
         }
         dt.minute = Some(minute);
         let mut rest = &rest[2..];
         if let Some(after_colon) = rest.strip_prefix(':') {
-            let second = after_colon.get(0..2)?.parse::<u8>().ok()?;
+            let second = parse_ascii_digits(after_colon, 2)? as u8;
             if second > 59 {
                 return None;
             }
             dt.second = Some(second);
             rest = &after_colon[2..];
-            // Skip optional fractional seconds (`.123456`).
+            // Skip optional fractional seconds (`.123456`, requiring >= 1 digit).
             if let Some(after_dot) = rest.strip_prefix('.') {
                 let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+                if digits == 0 {
+                    return None;
+                }
                 rest = &after_dot[digits..];
             }
         }
@@ -414,15 +451,16 @@ impl PdfDateTime {
         if rest.eq_ignore_ascii_case("z") {
             dt.utc_offset_hour = Some(0);
             dt.utc_offset_minute = 0;
+            dt.utc_offset_negative = false;
             return Some(dt);
         }
-        let (sign, tz_rest) = if let Some(r) = rest.strip_prefix('+') {
-            (1_i8, r)
+        let (negative, tz_rest) = if let Some(r) = rest.strip_prefix('+') {
+            (false, r)
         } else {
             let r = rest.strip_prefix('-')?;
-            (-1_i8, r)
+            (true, r)
         };
-        let tz_h = tz_rest.get(0..2)?.parse::<i8>().ok()?;
+        let tz_h = parse_ascii_digits(tz_rest, 2)? as u8;
         if tz_h > 23 {
             return None;
         }
@@ -434,17 +472,24 @@ impl PdfDateTime {
             if m_str.len() != 2 {
                 return None;
             }
-            let m = m_str.parse::<u8>().ok()?;
+            let m = parse_ascii_digits(m_str, 2)? as u8;
             if m > 59 {
                 return None;
             }
             m
         };
-        dt.utc_offset_hour = Some(sign * tz_h);
+        let tz_h_i8 = i8::try_from(tz_h).ok()?;
+        let signed_h = if negative { -tz_h_i8 } else { tz_h_i8 };
+        dt.utc_offset_hour = Some(signed_h);
         dt.utc_offset_minute = tz_m;
+        dt.utc_offset_negative = negative && (tz_h != 0 || tz_m != 0);
         Some(dt)
     }
 
+    /// Converts to `krilla`'s date type.
+    ///
+    /// `krilla::metadata::DateTime` (0.8) takes the offset sign from its `i8` hour and has no
+    /// negative zero, so `utc_offset_negative` cannot be forwarded for `-00:MM` offsets.
     fn to_krilla(self) -> KrillaDateTime {
         let mut dt = KrillaDateTime::new(self.year);
         if let Some(m) = self.month {
@@ -749,6 +794,34 @@ pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
     emit_pdf_with_metadata(pages, &PdfDocumentMetadata::default())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphicsStateKind {
+    Clip,
+    Opacity,
+    BlendMode,
+    Transform,
+}
+
+/// Pops the top of `stack` when it matches `kind`, returning whether `krilla` holds a matching
+/// surface state to pop.
+///
+/// Strictly LIFO: `Surface::pop` always pops its innermost state, so a mismatched pop command is
+/// ignored (its push is unwound at the end of the page) rather than removed from mid-stack.
+fn pop_graphics_state(stack: &mut Vec<(GraphicsStateKind, bool)>, kind: GraphicsStateKind) -> bool {
+    match stack.last() {
+        Some(&(top, pushed)) if top == kind => {
+            stack.pop();
+            pushed
+        }
+        _ => false,
+    }
+}
+
+enum DecodedMedia<'a> {
+    Raster(krilla::image::Image),
+    Svg(&'a usvg::Tree),
+}
+
 /// Serializes per-page display lists along with PDF bookmarks, named destinations,
 /// and document metadata into a deterministic PDF byte buffer using `krilla`.
 ///
@@ -899,10 +972,7 @@ pub fn emit_pdf_with_metadata(
 
         let mut page = document.start_page_with(page_settings);
         let mut surface = page.surface();
-        let mut clip_stack: Vec<bool> = Vec::new();
-        let mut opacity_stack: Vec<bool> = Vec::new();
-        let mut blend_stack: Vec<bool> = Vec::new();
-        let mut transform_stack: Vec<bool> = Vec::new();
+        let mut state_stack: Vec<(GraphicsStateKind, bool)> = Vec::new();
 
         for cmd in &page_dl.commands {
             match cmd {
@@ -1079,6 +1149,9 @@ pub fn emit_pdf_with_metadata(
                         || !g.cx.raw().is_finite()
                         || !g.cy.raw().is_finite()
                         || !g.start_angle_deg.is_finite()
+                        || !g.sweep_start_deg.is_finite()
+                        || !g.sweep_end_deg.is_finite()
+                        || g.sweep_end_deg <= g.sweep_start_deg
                     {
                         continue;
                     }
@@ -1086,8 +1159,8 @@ pub fn emit_pdf_with_metadata(
                         let grad = SweepGradient {
                             cx: g.cx.raw(),
                             cy: g.cy.raw(),
-                            start_angle: 0.0,
-                            end_angle: 360.0,
+                            start_angle: g.sweep_start_deg,
+                            end_angle: g.sweep_end_deg,
                             transform: Transform::from_rotate_at(
                                 g.start_angle_deg - 90.0,
                                 g.cx.raw(),
@@ -1238,6 +1311,7 @@ pub fn emit_pdf_with_metadata(
                     x2,
                     width,
                     color,
+                    cmyk,
                     tag,
                 } => {
                     if color.a == 0
@@ -1256,15 +1330,19 @@ pub fn emit_pdf_with_metadata(
                         if tagging_enabled {
                             surface.start_tagged(make_artifact_content_tag(*tag, None));
                         }
+                        let (paint, opacity) = make_paint_and_opacity(
+                            *color,
+                            cmyk.as_deref().copied(),
+                            allow_device_cmyk,
+                        );
                         surface.set_fill(None);
                         surface.set_stroke(Some(Stroke {
-                            paint: rgb::Color::new(color.r, color.g, color.b).into(),
+                            paint,
                             width: width.raw(),
                             miter_limit: 4.0,
                             line_cap: LineCap::Round,
                             line_join: LineJoin::Round,
-                            opacity: NormalizedF32::new(f32::from(color.a) / 255.0)
-                                .unwrap_or(NormalizedF32::ONE),
+                            opacity,
                             dash: None,
                         }));
                         surface.draw_path(&path);
@@ -1322,8 +1400,10 @@ pub fn emit_pdf_with_metadata(
                                 )));
                             }
                             FragmentTag::Struct(sid) => {
-                                let span_tag = make_span_tag(&metadata.struct_tree, sid);
-                                let ident = surface.start_tagged(ContentTag::Span(span_tag));
+                                // `/Lang`, `/E`, and `/ActualText` are emitted once on the owning
+                                // `TagGroup` in `build_tag_group`; avoid duplicating on every MCID.
+                                let ident =
+                                    surface.start_tagged(ContentTag::Span(SpanTag::empty()));
                                 tag_collector.push_content(Some(sid), ident);
                             }
                             FragmentTag::None => {
@@ -1367,6 +1447,81 @@ pub fn emit_pdf_with_metadata(
                         continue;
                     };
 
+                    // Decode media BEFORE starting a tagged content sequence so failed decodes
+                    // never leave dangling empty `Figure` tags in PDF/UA trees.
+                    let decoded: Option<DecodedMedia<'_>> = match source {
+                        ImageSource::Png(bytes) => {
+                            let key = resolve_image_cache_key(
+                                ImageCacheKind::Png,
+                                bytes,
+                                interpolate_images,
+                                &mut image_ptr_keys,
+                            );
+                            image_cache
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    decode_raster_image(
+                                        ImageCacheKind::Png,
+                                        bytes,
+                                        interpolate_images,
+                                    )
+                                })
+                                .as_ref()
+                                .map(|img| DecodedMedia::Raster(img.clone()))
+                        }
+                        ImageSource::Jpeg(bytes) => {
+                            let key = resolve_image_cache_key(
+                                ImageCacheKind::Jpeg,
+                                bytes,
+                                interpolate_images,
+                                &mut image_ptr_keys,
+                            );
+                            image_cache
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    decode_raster_image(
+                                        ImageCacheKind::Jpeg,
+                                        bytes,
+                                        interpolate_images,
+                                    )
+                                })
+                                .as_ref()
+                                .map(|img| DecodedMedia::Raster(img.clone()))
+                        }
+                        ImageSource::Webp(bytes) => {
+                            let key = resolve_image_cache_key(
+                                ImageCacheKind::Webp,
+                                bytes,
+                                interpolate_images,
+                                &mut image_ptr_keys,
+                            );
+                            image_cache
+                                .entry(key)
+                                .or_insert_with(|| {
+                                    decode_raster_image(
+                                        ImageCacheKind::Webp,
+                                        bytes,
+                                        interpolate_images,
+                                    )
+                                })
+                                .as_ref()
+                                .map(|img| DecodedMedia::Raster(img.clone()))
+                        }
+                        ImageSource::Svg(bytes) => {
+                            let resolved = resolve_svg_fontdb(metadata, &mut custom_svg_fontdb);
+                            let key =
+                                resolve_svg_cache_key(bytes, resolved.identity, &mut svg_ptr_keys);
+                            svg_cache
+                                .entry(key)
+                                .or_insert_with(|| decode_svg_tree(bytes, resolved))
+                                .as_ref()
+                                .map(|tree| DecodedMedia::Svg(tree))
+                        }
+                    };
+                    let Some(media) = decoded else {
+                        continue;
+                    };
+
                     if tagging_enabled {
                         match *tag {
                             FragmentTag::Artifact(kind) => {
@@ -1393,18 +1548,22 @@ pub fn emit_pdf_with_metadata(
                     }
 
                     let mut pushed_clip = false;
-                    if let Some(clip) = clip_rect.as_deref()
-                        && let Some(kclip) = KrillaRect::from_xywh(
+                    if let Some(clip) = clip_rect.as_deref() {
+                        if let Some(kclip) = KrillaRect::from_xywh(
                             clip.x.raw(),
                             clip.y.raw(),
                             clip.width.raw(),
                             clip.height.raw(),
-                        )
-                    {
-                        let mut pb = PathBuilder::new();
-                        pb.push_rect(kclip);
-                        if let Some(clip_path) = pb.finish() {
-                            surface.push_clip_path(&clip_path, &FillRule::NonZero);
+                        ) {
+                            let mut pb = PathBuilder::new();
+                            pb.push_rect(kclip);
+                            if let Some(clip_path) = pb.finish() {
+                                surface.push_clip_path(&clip_path, &FillRule::NonZero);
+                                pushed_clip = true;
+                            }
+                        } else if let Some((path, rule)) = empty_clip_path() {
+                            // Zero-size or invalid clip rect must clip everything out.
+                            surface.push_clip_path(&path, &rule);
                             pushed_clip = true;
                         }
                     }
@@ -1412,59 +1571,12 @@ pub fn emit_pdf_with_metadata(
                     let translate = Transform::from_translate(rect.x.raw(), rect.y.raw());
                     surface.push_transform(&translate);
 
-                    match source {
-                        ImageSource::Png(bytes) => {
-                            let key = resolve_image_cache_key(
-                                ImageCacheKind::Png,
-                                bytes,
-                                interpolate_images,
-                                &mut image_ptr_keys,
-                            );
-                            let cached = image_cache.entry(key).or_insert_with(|| {
-                                decode_raster_image(ImageCacheKind::Png, bytes, interpolate_images)
-                            });
-                            if let Some(image) = cached {
-                                surface.draw_image(image.clone(), size);
-                            }
+                    match media {
+                        DecodedMedia::Raster(image) => {
+                            surface.draw_image(image, size);
                         }
-                        ImageSource::Jpeg(bytes) => {
-                            let key = resolve_image_cache_key(
-                                ImageCacheKind::Jpeg,
-                                bytes,
-                                interpolate_images,
-                                &mut image_ptr_keys,
-                            );
-                            let cached = image_cache.entry(key).or_insert_with(|| {
-                                decode_raster_image(ImageCacheKind::Jpeg, bytes, interpolate_images)
-                            });
-                            if let Some(image) = cached {
-                                surface.draw_image(image.clone(), size);
-                            }
-                        }
-                        ImageSource::Webp(bytes) => {
-                            let key = resolve_image_cache_key(
-                                ImageCacheKind::Webp,
-                                bytes,
-                                interpolate_images,
-                                &mut image_ptr_keys,
-                            );
-                            let cached = image_cache.entry(key).or_insert_with(|| {
-                                decode_raster_image(ImageCacheKind::Webp, bytes, interpolate_images)
-                            });
-                            if let Some(image) = cached {
-                                surface.draw_image(image.clone(), size);
-                            }
-                        }
-                        ImageSource::Svg(bytes) => {
-                            let resolved = resolve_svg_fontdb(metadata, &mut custom_svg_fontdb);
-                            let key =
-                                resolve_svg_cache_key(bytes, resolved.identity, &mut svg_ptr_keys);
-                            let cached = svg_cache
-                                .entry(key)
-                                .or_insert_with(|| decode_svg_tree(bytes, resolved));
-                            if let Some(tree) = cached {
-                                let _ = surface.draw_svg(tree, size, SvgSettings::default());
-                            }
+                        DecodedMedia::Svg(tree) => {
+                            let _ = surface.draw_svg(tree, size, SvgSettings::default());
                         }
                     }
 
@@ -1480,17 +1592,23 @@ pub fn emit_pdf_with_metadata(
                 DrawCommand::PushClip { rect, radii } => {
                     if let Some(path) = build_box_path(*rect, *radii) {
                         surface.push_clip_path(&path, &FillRule::NonZero);
-                        clip_stack.push(true);
+                        state_stack.push((GraphicsStateKind::Clip, true));
+                    } else if let Some((path, rule)) = empty_clip_path() {
+                        surface.push_clip_path(&path, &rule);
+                        state_stack.push((GraphicsStateKind::Clip, true));
                     } else {
-                        clip_stack.push(false);
+                        state_stack.push((GraphicsStateKind::Clip, false));
                     }
                 }
                 DrawCommand::PushClipPath { rect, shape } => {
                     if let Some((path, rule)) = build_clip_path(*rect, shape) {
                         surface.push_clip_path(&path, &rule);
-                        clip_stack.push(true);
+                        state_stack.push((GraphicsStateKind::Clip, true));
+                    } else if let Some((path, rule)) = empty_clip_path() {
+                        surface.push_clip_path(&path, &rule);
+                        state_stack.push((GraphicsStateKind::Clip, true));
                     } else {
-                        clip_stack.push(false);
+                        state_stack.push((GraphicsStateKind::Clip, false));
                     }
                 }
                 DrawCommand::PushClipOut {
@@ -1502,13 +1620,16 @@ pub fn emit_pdf_with_metadata(
                         build_ring_path(*bounds, CornerRadii::default(), *hole_rect, *hole_radii)
                     {
                         surface.push_clip_path(&path, &FillRule::EvenOdd);
-                        clip_stack.push(true);
+                        state_stack.push((GraphicsStateKind::Clip, true));
+                    } else if let Some((path, rule)) = empty_clip_path() {
+                        surface.push_clip_path(&path, &rule);
+                        state_stack.push((GraphicsStateKind::Clip, true));
                     } else {
-                        clip_stack.push(false);
+                        state_stack.push((GraphicsStateKind::Clip, false));
                     }
                 }
                 DrawCommand::PopClip => {
-                    if clip_stack.pop() == Some(true) {
+                    if pop_graphics_state(&mut state_stack, GraphicsStateKind::Clip) {
                         surface.pop();
                     }
                 }
@@ -1521,26 +1642,26 @@ pub fn emit_pdf_with_metadata(
                     if clamped < 1.0 {
                         let norm = NormalizedF32::new(clamped).unwrap_or(NormalizedF32::ONE);
                         surface.push_opacity(norm);
-                        opacity_stack.push(true);
+                        state_stack.push((GraphicsStateKind::Opacity, true));
                     } else {
-                        opacity_stack.push(false);
+                        state_stack.push((GraphicsStateKind::Opacity, false));
                     }
                 }
                 DrawCommand::PopOpacity => {
-                    if opacity_stack.pop() == Some(true) {
+                    if pop_graphics_state(&mut state_stack, GraphicsStateKind::Opacity) {
                         surface.pop();
                     }
                 }
                 DrawCommand::PushBlendMode(mode) => {
                     if *mode == MixBlendMode::Normal {
-                        blend_stack.push(false);
+                        state_stack.push((GraphicsStateKind::BlendMode, false));
                     } else {
                         surface.push_blend_mode(map_blend_mode(*mode));
-                        blend_stack.push(true);
+                        state_stack.push((GraphicsStateKind::BlendMode, true));
                     }
                 }
                 DrawCommand::PopBlendMode => {
-                    if blend_stack.pop() == Some(true) {
+                    if pop_graphics_state(&mut state_stack, GraphicsStateKind::BlendMode) {
                         surface.pop();
                     }
                 }
@@ -1553,44 +1674,29 @@ pub fn emit_pdf_with_metadata(
                             // unwinds cleanly via `surface.pop()`.
                             if let Some((path, rule)) = empty_clip_path() {
                                 surface.push_clip_path(&path, &rule);
-                                transform_stack.push(true);
+                                state_stack.push((GraphicsStateKind::Transform, true));
                             } else {
-                                transform_stack.push(false);
+                                state_stack.push((GraphicsStateKind::Transform, false));
                             }
                         } else {
                             let tf = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
                             surface.push_transform(&tf);
-                            transform_stack.push(true);
+                            state_stack.push((GraphicsStateKind::Transform, true));
                         }
                     } else {
-                        transform_stack.push(false);
+                        state_stack.push((GraphicsStateKind::Transform, false));
                     }
                 }
                 DrawCommand::PopTransform => {
-                    if transform_stack.pop() == Some(true) {
+                    if pop_graphics_state(&mut state_stack, GraphicsStateKind::Transform) {
                         surface.pop();
                     }
                 }
             }
         }
 
-        // Defensively unwind any unmatched state pushes before finishing the surface.
-        while let Some(pushed) = clip_stack.pop() {
-            if pushed {
-                surface.pop();
-            }
-        }
-        while let Some(pushed) = blend_stack.pop() {
-            if pushed {
-                surface.pop();
-            }
-        }
-        while let Some(pushed) = opacity_stack.pop() {
-            if pushed {
-                surface.pop();
-            }
-        }
-        while let Some(pushed) = transform_stack.pop() {
+        // Defensively unwind any unmatched state pushes in strict LIFO order.
+        while let Some((_, pushed)) = state_stack.pop() {
             if pushed {
                 surface.pop();
             }
@@ -1672,7 +1778,7 @@ pub fn emit_pdf_with_metadata(
     // Build hierarchical PDF outline (bookmarks) from document-order heading levels.
     if let Some(outline) = build_pdf_outline(&metadata.bookmarks, pages) {
         document.set_outline(outline);
-    } else if metadata.standard == PdfStandard::PdfUa1 {
+    } else if metadata.standard.is_pdf_ua() {
         document.set_outline(Outline::new());
     }
 
@@ -1924,24 +2030,14 @@ fn make_artifact_content_tag(tag: FragmentTag, bbox: Option<KrillaRect>) -> Cont
     ContentTag::Artifact(artifact)
 }
 
-fn make_span_tag(struct_tree: &StructTree, sid: StructNodeId) -> SpanTag<'_> {
-    let Some(node) = struct_tree.get(sid) else {
-        return SpanTag::empty();
-    };
-    SpanTag::empty()
-        .with_lang(node.lang.as_deref())
-        .with_expanded(node.expanded.as_deref())
-        .with_actual_text(node.actual_text.as_deref())
-}
-
 /// Collects `krilla` content MCID & annotation `Identifier`s emitted across all pages
 /// while preserving exact paint/reading sequence numbers.
 struct TagLeafCollector {
     next_seq: u64,
     content_leaves: Vec<Vec<(u64, Identifier)>>,
-    annot_leaves: Vec<Vec<Identifier>>,
+    annot_leaves: Vec<Vec<(u64, Identifier)>>,
     orphan_content: Vec<(u64, Identifier)>,
-    orphan_annots: Vec<Identifier>,
+    orphan_annots: Vec<(u64, Identifier)>,
 }
 
 impl TagLeafCollector {
@@ -1977,12 +2073,14 @@ impl TagLeafCollector {
     }
 
     fn push_annotation(&mut self, sid: Option<StructNodeId>, ident: Identifier) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
         if let Some(id) = sid
             && let Some(slot) = self.annot_leaves.get_mut(id.index())
         {
-            slot.push(ident);
+            slot.push((seq, ident));
         } else {
-            self.orphan_annots.push(ident);
+            self.orphan_annots.push((seq, ident));
         }
     }
 }
@@ -1993,12 +2091,19 @@ fn build_krilla_tag_tree(
     doc_lang: Option<String>,
 ) -> TagTree {
     let mut tree = TagTree::new().with_lang(doc_lang.filter(|l| !l.is_empty()));
+    let n = struct_tree.nodes.len();
+    let mut reachable = vec![false; n];
 
     if let Some(root_id) = struct_tree.root() {
-        let n = struct_tree.nodes.len();
-        // Pass 1: mark every structure node that has at least one descendant leaf identifier.
+        // Pass 1: mark every reachable structure node that has at least one descendant leaf identifier.
         let mut has_content = vec![false; n];
-        mark_surviving_nodes(struct_tree, collector, root_id, &mut has_content);
+        mark_surviving_nodes(
+            struct_tree,
+            collector,
+            root_id,
+            &mut reachable,
+            &mut has_content,
+        );
 
         // Collect unique surviving element IDs so `TH`/`TD` `headers="..."` only references
         // `TagId`s that actually appear in the serialized tree (and never duplicates an ID).
@@ -2016,6 +2121,7 @@ fn build_krilla_tag_tree(
 
         // Pass 2: assemble root children directly into `TagTree` (krilla already wraps the root
         // in a `Document` structure element).
+        let mut visited_emit = vec![false; n];
         let root_children = build_node_children(
             struct_tree,
             collector,
@@ -2023,22 +2129,37 @@ fn build_krilla_tag_tree(
             &has_content,
             &assign_id,
             &seen_ids,
+            &mut visited_emit,
         );
-        for (_, child) in root_children {
+        for (_, _, child) in root_children {
             tree.push(child);
         }
     }
 
-    // Attach any untagged/orphan content leaves or annotations so every emitted `Identifier`
-    // has exactly one parent in the tag tree.
-    for (_, ident) in &collector.orphan_content {
+    // Attach any untagged, orphan, or detached-node leaves/annotations so every emitted
+    // `Identifier` has exactly one parent in the tag tree (preserving deterministic `seq` order).
+    let mut extra_content: Vec<(u64, Identifier)> = collector.orphan_content.clone();
+    let mut extra_annots: Vec<(u64, Identifier)> = collector.orphan_annots.clone();
+    for (idx, &is_reachable) in reachable.iter().enumerate() {
+        if !is_reachable {
+            if let Some(c) = collector.content_leaves.get(idx) {
+                extra_content.extend_from_slice(c);
+            }
+            if let Some(a) = collector.annot_leaves.get(idx) {
+                extra_annots.extend_from_slice(a);
+            }
+        }
+    }
+    extra_content.sort_by_key(|(seq, _)| *seq);
+    extra_annots.sort_by_key(|(seq, _)| *seq);
+    for (_, ident) in extra_content {
         let mut p = TagGroup::new(KrillaTag::P);
-        p.push(*ident);
+        p.push(ident);
         tree.push(p);
     }
-    for annot_ident in &collector.orphan_annots {
+    for (_, annot_ident) in extra_annots {
         let mut link = TagGroup::new(KrillaTag::Link);
-        link.push(*annot_ident);
+        link.push(annot_ident);
         tree.push(link);
     }
 
@@ -2049,16 +2170,22 @@ fn mark_surviving_nodes(
     struct_tree: &StructTree,
     collector: &TagLeafCollector,
     node_id: StructNodeId,
+    reachable: &mut [bool],
     has_content: &mut [bool],
 ) -> bool {
     let idx = node_id.index();
     let Some(node) = struct_tree.get(node_id) else {
         return false;
     };
+    if reachable[idx] {
+        // Guard against cycles in malformed structure trees.
+        return has_content[idx];
+    }
+    reachable[idx] = true;
     let mut alive =
         !collector.content_leaves[idx].is_empty() || !collector.annot_leaves[idx].is_empty();
     for &child_id in &node.children {
-        if mark_surviving_nodes(struct_tree, collector, child_id, has_content) {
+        if mark_surviving_nodes(struct_tree, collector, child_id, reachable, has_content) {
             alive = true;
         }
     }
@@ -2066,6 +2193,7 @@ fn mark_surviving_nodes(
     alive
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_node_children(
     struct_tree: &StructTree,
     collector: &TagLeafCollector,
@@ -2073,27 +2201,34 @@ fn build_node_children(
     has_content: &[bool],
     assign_id: &[bool],
     valid_ids: &HashSet<&str>,
-) -> Vec<(u64, TagNode)> {
+    visited_emit: &mut [bool],
+) -> Vec<(u64, bool, TagNode)> {
     let idx = node_id.index();
     let Some(node) = struct_tree.get(node_id) else {
         return Vec::new();
     };
+    if visited_emit[idx] {
+        return Vec::new();
+    }
+    visited_emit[idx] = true;
 
-    let mut ordered: Vec<(u64, TagNode)> = Vec::new();
+    let mut ordered: Vec<(u64, bool, TagNode)> = Vec::new();
 
-    // Link annotations go first inside their owning `Link` group per krilla/PDF/UA best practice.
-    for &annot_id in &collector.annot_leaves[idx] {
-        ordered.push((0, TagNode::Leaf(annot_id)));
+    // Link annotations keep their real `seq` for parent ordering while carrying `is_annot = true`
+    // so they appear first inside their owning `Link` group per krilla/PDF/UA best practice.
+    for &(seq, annot_id) in &collector.annot_leaves[idx] {
+        ordered.push((seq, true, TagNode::Leaf(annot_id)));
     }
 
     // Direct content MCIDs owned by this node.
     for &(seq, ident) in &collector.content_leaves[idx] {
-        ordered.push((seq, TagNode::Leaf(ident)));
+        ordered.push((seq, false, TagNode::Leaf(ident)));
     }
 
     // Surviving semantic child groups.
     for &child_id in &node.children {
-        if !has_content[child_id.index()] {
+        let cidx = child_id.index();
+        if cidx >= has_content.len() || !has_content[cidx] || visited_emit[cidx] {
             continue;
         }
         if let Some((min_seq, group)) = build_tag_group(
@@ -2103,15 +2238,17 @@ fn build_node_children(
             has_content,
             assign_id,
             valid_ids,
+            visited_emit,
         ) {
-            ordered.push((min_seq, TagNode::Group(group)));
+            ordered.push((min_seq, false, TagNode::Group(group)));
         }
     }
 
-    ordered.sort_by_key(|(seq, _)| *seq);
+    ordered.sort_by_key(|(seq, is_annot, _)| (!*is_annot, *seq));
     ordered
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_tag_group(
     struct_tree: &StructTree,
     collector: &TagLeafCollector,
@@ -2119,6 +2256,7 @@ fn build_tag_group(
     has_content: &[bool],
     assign_id: &[bool],
     valid_ids: &HashSet<&str>,
+    visited_emit: &mut [bool],
 ) -> Option<(u64, TagGroup)> {
     let idx = node_id.index();
     let node = struct_tree.get(node_id)?;
@@ -2129,19 +2267,15 @@ fn build_tag_group(
         has_content,
         assign_id,
         valid_ids,
+        visited_emit,
     );
     if children.is_empty() {
         return None;
     }
 
-    // Sort key in parent: earliest real content sequence number (ignoring seq=0 annotations if
-    // content exists, so `<a href="...">` sorts at its exact inline reading position).
-    let min_seq = children
-        .iter()
-        .filter(|(seq, _)| *seq > 0)
-        .map(|(seq, _)| *seq)
-        .min()
-        .unwrap_or(0);
+    // Sort key in parent: earliest sequence number among annotations & content (both use `>= 1`
+    // monotonic `seq`, so annotation-only `Link` elements preserve their true reading position).
+    let min_seq = children.iter().map(|(seq, _, _)| *seq).min().unwrap_or(0);
 
     let mut tag_kind = build_krilla_tag_kind(node, valid_ids);
     if assign_id[idx]
@@ -2173,7 +2307,7 @@ fn build_tag_group(
     }
 
     let mut group = TagGroup::new(tag_kind);
-    for (_, child) in children {
+    for (_, _, child) in children {
         group.push(child);
     }
     Some((min_seq, group))
@@ -4065,6 +4199,7 @@ mod tests {
                     x2: Pt(1e8 + 30.0),
                     width: Pt(1.0),
                     color: Color::BLACK,
+                    cmyk: None,
                     tag: FragmentTag::None,
                 },
                 DrawCommand::PopOpacity,
@@ -4074,5 +4209,184 @@ mod tests {
         let pdf2 = emit_pdf(&[page]).expect("pdf 2");
         assert!(pdf1.starts_with(b"%PDF-"));
         assert_eq!(pdf1, pdf2);
+    }
+
+    #[test]
+    fn pdf_datetime_parse_iso8601_edge_cases() {
+        // Valid leap day and normal dates
+        let leap = PdfDateTime::parse_iso8601("2024-02-29T12:30:00Z").expect("leap day valid");
+        assert_eq!(leap.year, 2024);
+        assert_eq!(leap.month, Some(2));
+        assert_eq!(leap.day, Some(29));
+        assert_eq!(leap.utc_offset_hour, Some(0));
+        assert!(!leap.utc_offset_negative);
+
+        // Negative zero-hour offset preserved
+        let neg_zero =
+            PdfDateTime::parse_iso8601("2025-05-10T10:00:00-00:30").expect("-00:30 should parse");
+        assert_eq!(neg_zero.utc_offset_hour, Some(0));
+        assert_eq!(neg_zero.utc_offset_minute, 30);
+        assert!(neg_zero.utc_offset_negative);
+
+        // Reject embedded signs inside numeric fields
+        assert!(PdfDateTime::parse_iso8601("2025-+1-01").is_none());
+        assert!(PdfDateTime::parse_iso8601("2025-01-+1").is_none());
+        assert!(PdfDateTime::parse_iso8601("2025-01-01T00:00:00+-1:00").is_none());
+
+        // Reject invalid calendar days & non-leap Feb 29
+        assert!(PdfDateTime::parse_iso8601("2025-02-29").is_none());
+        assert!(PdfDateTime::parse_iso8601("2025-02-30").is_none());
+        assert!(PdfDateTime::parse_iso8601("2025-04-31").is_none());
+        assert!(PdfDateTime::parse_iso8601("1900-02-29").is_none());
+        assert!(PdfDateTime::parse_iso8601("2000-02-29").is_some());
+
+        // Reject empty fractional seconds
+        assert!(PdfDateTime::parse_iso8601("2025-01-01T00:00:00.Z").is_none());
+    }
+
+    #[test]
+    fn pdf_ua_variants_emit_outlines_when_heading_free() {
+        for std in [
+            PdfStandard::PdfUa1,
+            PdfStandard::PdfA2aUa1,
+            PdfStandard::PdfA3aUa1,
+        ] {
+            assert!(std.is_pdf_ua());
+            let page = PageDisplayList {
+                page_number: 1,
+                display_page_number: 1,
+                page_counter_style: CounterStyle::Decimal,
+                size: PageSize::A4,
+                trim_box: None,
+                bleed_box: None,
+                links: Vec::new(),
+                commands: vec![DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(40.0),
+                        height: Pt(20.0),
+                    },
+                    color: Color::rgb(20, 40, 80),
+                    cmyk: None,
+                    tag: FragmentTag::None,
+                }],
+            };
+            let meta = PdfDocumentMetadata {
+                title: Some("Heading Free".to_owned()),
+                standard: std,
+                document_metadata: DocumentMetadata {
+                    title: Some("Heading Free".to_owned()),
+                    language: Some("en".to_owned()),
+                    ..DocumentMetadata::default()
+                },
+                creation_date: Some(PdfDateTime::EPOCH),
+                ..PdfDocumentMetadata::default()
+            };
+            let pdf = emit_pdf_with_metadata(&[page], &meta).expect("emit pdf/ua");
+            let lossy = String::from_utf8_lossy(&pdf);
+            assert!(
+                lossy.contains("/Outlines"),
+                "{std:?} must emit empty /Outlines when heading-free"
+            );
+        }
+    }
+
+    #[test]
+    fn struct_tree_cycle_and_detached_node_do_not_panic_or_drop_leaves() {
+        let mut tree = StructTree::default();
+        let root = tree.alloc(None, StructRole::Document);
+        let child = tree.alloc(Some(root), StructRole::Paragraph);
+        // Introduce a cycle: child -> root
+        tree.nodes[child.index()].children.push(root);
+        // Create a detached node not reachable from root
+        let detached = tree.alloc(None, StructRole::Paragraph);
+
+        let page = PageDisplayList {
+            page_number: 1,
+            display_page_number: 1,
+            page_counter_style: CounterStyle::Decimal,
+            size: PageSize::A4,
+            trim_box: None,
+            bleed_box: None,
+            links: Vec::new(),
+            commands: vec![
+                DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(20.0),
+                        height: Pt(20.0),
+                    },
+                    color: Color::BLACK,
+                    cmyk: None,
+                    tag: FragmentTag::Struct(child),
+                },
+                DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(40.0),
+                        y: Pt(10.0),
+                        width: Pt(20.0),
+                        height: Pt(20.0),
+                    },
+                    color: Color::rgb(255, 0, 0),
+                    cmyk: None,
+                    tag: FragmentTag::Struct(detached),
+                },
+                // Zero-size PushClip should clip safely without panic
+                DrawCommand::PushClip {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(0.0),
+                        height: Pt(20.0),
+                    },
+                    radii: pagedom_css::CornerRadii::default(),
+                },
+                DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(20.0),
+                        height: Pt(20.0),
+                    },
+                    color: Color::rgb(0, 255, 0),
+                    cmyk: None,
+                    tag: FragmentTag::None,
+                },
+                DrawCommand::PopClip,
+            ],
+        };
+        let meta = PdfDocumentMetadata {
+            title: Some("Cycle Guard".to_owned()),
+            standard: PdfStandard::Tagged,
+            document_metadata: DocumentMetadata {
+                title: Some("Cycle Guard".to_owned()),
+                language: Some("en".to_owned()),
+                ..DocumentMetadata::default()
+            },
+            struct_tree: tree,
+            creation_date: Some(PdfDateTime::EPOCH),
+            ..PdfDocumentMetadata::default()
+        };
+        let pdf = emit_pdf_with_metadata(&[page], &meta).expect("emit tagged pdf");
+        assert!(pdf.starts_with(b"%PDF-"));
+        assert!(String::from_utf8_lossy(&pdf).contains("/StructTreeRoot"));
+    }
+
+    #[test]
+    fn graphics_state_pops_are_strictly_lifo() {
+        use GraphicsStateKind::{Clip, Opacity, Transform};
+
+        let mut stack = vec![(Clip, true), (Opacity, false), (Transform, true)];
+        // A mismatched pop must not reach past the top of the stack.
+        assert!(!pop_graphics_state(&mut stack, Clip));
+        assert_eq!(stack.len(), 3);
+        assert!(pop_graphics_state(&mut stack, Transform));
+        // Matched, but nothing was pushed onto the surface.
+        assert!(!pop_graphics_state(&mut stack, Opacity));
+        assert!(pop_graphics_state(&mut stack, Clip));
+        assert!(!pop_graphics_state(&mut stack, Clip));
+        assert_eq!(stack, []);
     }
 }

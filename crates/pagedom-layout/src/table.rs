@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 use crate::resources::AssetContext;
 
 use pagedom_css::{
-    BorderCollapse, BorderSide, BorderStyle, Borders, BreakRule, CaptionSide, Color, ComputedStyle,
-    CornerRadii, Display, Pt, SizeValue, StyleTree, TableLayout, VerticalAlign,
+    BorderCollapse, BorderSide, BorderStyle, Borders, BoxSizing, BreakRule, CaptionSide, Color,
+    ComputedStyle, CornerRadii, Display, Pt, SizeValue, StyleTree, TableLayout, VerticalAlign,
 };
 use pagedom_dom::{Document, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
@@ -22,7 +22,7 @@ use rayon::prelude::*;
 
 use crate::accessibility::{DomTagMap, mark_fragments_as_artifact};
 use crate::block::{
-    BlockChild, BlockNode, BoxOverride, Paginator, Stopwatch, build_block_element,
+    BlockChild, BlockNode, BoxOverride, CounterEnv, Paginator, Stopwatch, build_block_element,
     collapse_margins, has_visible_box, layout_replaced_unpaginated,
     measure_replaced_intrinsic_widths, resolve_block_target_height, wrap_unpaginated_box,
 };
@@ -107,8 +107,11 @@ struct RawCell {
 }
 
 /// Builds a [`TableNode`] from a `display: table` DOM element.
-#[allow(clippy::too_many_lines)]
-#[allow(clippy::items_after_statements)]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    clippy::items_after_statements
+)]
 pub(crate) fn build_table_node(
     doc: &Document,
     style_tree: &StyleTree,
@@ -117,9 +120,11 @@ pub(crate) fn build_table_node(
     assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
 ) -> TableNode {
     let mut table_style = style_tree.get_arc(table_id);
     apply_html_width_attr(doc, table_id, &mut table_style);
+    let table_counter_scope = counters.enter_element(&table_style);
     let id = doc
         .element(table_id)
         .and_then(|el| el.id())
@@ -132,8 +137,18 @@ pub(crate) fn build_table_node(
     let mut body_sections = Vec::new();
     let mut footer_sections = Vec::new();
     let mut loose_rows: Vec<RawRow> = Vec::new();
+    let mut loose_cells: Vec<RawCell> = Vec::new();
 
     const MAX_CONTENTS_DEPTH: usize = 128;
+
+    fn flush_loose_cells(loose_cells: &mut Vec<RawCell>, loose_rows: &mut Vec<RawRow>) {
+        if !loose_cells.is_empty() {
+            loose_rows.push(RawRow {
+                style: default_style_arc(),
+                cells: std::mem::take(loose_cells),
+            });
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn collect_table_children(
@@ -144,6 +159,7 @@ pub(crate) fn build_table_node(
         assets: AssetContext<'_>,
         active_href: Option<&str>,
         tag_map: &DomTagMap,
+        counters: &mut CounterEnv,
         top_captions: &mut Vec<BlockNode>,
         bottom_captions: &mut Vec<BlockNode>,
         cols: &mut Vec<TableCol>,
@@ -151,6 +167,7 @@ pub(crate) fn build_table_node(
         body_sections: &mut Vec<TableSection>,
         footer_sections: &mut Vec<TableSection>,
         loose_rows: &mut Vec<RawRow>,
+        loose_cells: &mut Vec<RawCell>,
         contents_depth: usize,
     ) {
         for child_id in doc.children(parent_id) {
@@ -175,6 +192,7 @@ pub(crate) fn build_table_node(
                             assets,
                             next_href,
                             tag_map,
+                            counters,
                             top_captions,
                             bottom_captions,
                             cols,
@@ -182,6 +200,7 @@ pub(crate) fn build_table_node(
                             body_sections,
                             footer_sections,
                             loose_rows,
+                            loose_cells,
                             contents_depth + 1,
                         );
                     }
@@ -195,6 +214,7 @@ pub(crate) fn build_table_node(
                         assets,
                         active_href,
                         tag_map,
+                        counters,
                     );
                     match caption.style.caption_side {
                         CaptionSide::Top => top_captions.push(caption),
@@ -208,6 +228,7 @@ pub(crate) fn build_table_node(
                     collect_col(doc, style_tree, child_id, None, cols);
                 }
                 Display::TableHeaderGroup => {
+                    flush_loose_cells(loose_cells, loose_rows);
                     flush_loose_rows(loose_rows, body_sections);
                     let sec = build_section(
                         doc,
@@ -217,12 +238,14 @@ pub(crate) fn build_table_node(
                         assets,
                         active_href,
                         tag_map,
+                        counters,
                     );
                     if !sec.rows.is_empty() {
                         header_sections.push(sec);
                     }
                 }
                 Display::TableFooterGroup => {
+                    flush_loose_cells(loose_cells, loose_rows);
                     flush_loose_rows(loose_rows, body_sections);
                     let sec = build_section(
                         doc,
@@ -232,12 +255,14 @@ pub(crate) fn build_table_node(
                         assets,
                         active_href,
                         tag_map,
+                        counters,
                     );
                     if !sec.rows.is_empty() {
                         footer_sections.push(sec);
                     }
                 }
                 Display::TableRowGroup => {
+                    flush_loose_cells(loose_cells, loose_rows);
                     flush_loose_rows(loose_rows, body_sections);
                     let sec = build_section(
                         doc,
@@ -247,12 +272,14 @@ pub(crate) fn build_table_node(
                         assets,
                         active_href,
                         tag_map,
+                        counters,
                     );
                     if !sec.rows.is_empty() {
                         body_sections.push(sec);
                     }
                 }
                 Display::TableRow => {
+                    flush_loose_cells(loose_cells, loose_rows);
                     loose_rows.push(build_raw_row(
                         doc,
                         style_tree,
@@ -261,6 +288,7 @@ pub(crate) fn build_table_node(
                         assets,
                         active_href,
                         tag_map,
+                        counters,
                     ));
                 }
                 Display::TableCell => {
@@ -272,16 +300,15 @@ pub(crate) fn build_table_node(
                         assets,
                         active_href,
                         tag_map,
+                        counters,
                     );
-                    loose_rows.push(RawRow {
-                        style: default_style_arc(),
-                        cells: vec![cell],
-                    });
+                    loose_cells.push(cell);
                 }
                 _ => {
                     // Fallback: treat direct `tr`-like elements if author overrode display weirdly,
                     // otherwise ignore stray non-table children inside <table>.
                     if el.tag.eq_ignore_ascii_case("tr") {
+                        flush_loose_cells(loose_cells, loose_rows);
                         loose_rows.push(build_raw_row(
                             doc,
                             style_tree,
@@ -290,6 +317,7 @@ pub(crate) fn build_table_node(
                             assets,
                             active_href,
                             tag_map,
+                            counters,
                         ));
                     }
                 }
@@ -305,6 +333,7 @@ pub(crate) fn build_table_node(
         assets,
         active_href,
         tag_map,
+        counters,
         &mut top_captions,
         &mut bottom_captions,
         &mut cols,
@@ -312,9 +341,12 @@ pub(crate) fn build_table_node(
         &mut body_sections,
         &mut footer_sections,
         &mut loose_rows,
+        &mut loose_cells,
         0,
     );
+    flush_loose_cells(&mut loose_cells, &mut loose_rows);
     flush_loose_rows(&mut loose_rows, &mut body_sections);
+    counters.leave_element(table_counter_scope);
 
     let mut num_cols = cols.len();
     for sec in header_sections
@@ -418,7 +450,11 @@ const PARALLEL_ROWS_THRESHOLD: usize = 64;
 #[cfg(feature = "parallel")]
 const PARALLEL_CELLS_THRESHOLD: usize = 32;
 
-#[allow(clippy::items_after_statements, clippy::too_many_lines)]
+#[allow(
+    clippy::items_after_statements,
+    clippy::too_many_lines,
+    clippy::too_many_arguments
+)]
 fn build_section(
     doc: &Document,
     style_tree: &StyleTree,
@@ -427,6 +463,7 @@ fn build_section(
     assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
 ) -> TableSection {
     enum SectionItem<'a> {
         Row(NodeId, Option<&'a str>),
@@ -434,6 +471,7 @@ fn build_section(
     }
 
     let section_style = style_tree.get_arc(section_id);
+    let section_counter_scope = counters.enter_element(&section_style);
 
     fn collect_section_items<'a>(
         doc: &'a Document,
@@ -488,8 +526,13 @@ fn build_section(
         0,
     );
 
+    // Rows are only built in parallel when no node inside the section can mutate
+    // `CounterEnv`: workers each receive a snapshot, so counter side effects would
+    // diverge from the sequential (wasm32) path and break cross-target determinism.
     #[cfg(feature = "parallel")]
-    let use_parallel_rows = !has_loose && items.len() >= PARALLEL_ROWS_THRESHOLD;
+    let use_parallel_rows = !has_loose
+        && items.len() >= PARALLEL_ROWS_THRESHOLD
+        && !section_mutates_counters(doc, style_tree, section_id);
     #[cfg(not(feature = "parallel"))]
     let use_parallel_rows = {
         let _ = has_loose;
@@ -506,9 +549,11 @@ fn build_section(
                     SectionItem::LooseCell(..) => None,
                 })
                 .collect();
+            let snap = counters.snapshot();
             row_ids
                 .par_iter()
                 .map(|&(row_id, row_href)| {
+                    let mut worker_counters = CounterEnv::from_snapshot(&snap);
                     build_raw_row(
                         doc,
                         style_tree,
@@ -517,6 +562,7 @@ fn build_section(
                         assets,
                         row_href,
                         tag_map,
+                        &mut worker_counters,
                     )
                 })
                 .collect()
@@ -545,6 +591,7 @@ fn build_section(
                         assets,
                         row_href,
                         tag_map,
+                        counters,
                     ));
                 }
                 SectionItem::LooseCell(child_id, cell_href) => {
@@ -556,6 +603,7 @@ fn build_section(
                         assets,
                         cell_href,
                         tag_map,
+                        counters,
                     ));
                 }
             }
@@ -568,8 +616,37 @@ fn build_section(
         }
         raw_rows
     };
+    counters.leave_element(section_counter_scope);
 
     assign_section_grid(section_style, raw_rows)
+}
+
+/// Returns `true` when any node in the subtree rooted at `section_id` (or one of its
+/// `::before` / `::after` pseudo-elements) can mutate the [`CounterEnv`]: explicit
+/// `counter-reset` / `counter-increment`, implicit `list-item` counters (`display:
+/// list-item`, `<ol>` / `<ul>` / `<li>`), or GCPM `float: footnote` call numbering.
+#[cfg(feature = "parallel")]
+fn section_mutates_counters(doc: &Document, style_tree: &StyleTree, section_id: NodeId) -> bool {
+    fn style_mutates(style: &ComputedStyle) -> bool {
+        !style.counter_reset().is_empty()
+            || !style.counter_increment().is_empty()
+            || style.display == Display::ListItem
+            || style.float_mode == pagedom_css::FloatMode::Footnote
+    }
+    doc.descendants(section_id).any(|id| {
+        let Some(el) = doc.element(id) else {
+            return false;
+        };
+        if ["ol", "ul", "li", "menu"]
+            .iter()
+            .any(|t| el.tag.eq_ignore_ascii_case(t))
+        {
+            return true;
+        }
+        style_mutates(style_tree.get(id))
+            || style_tree.before_style(id).is_some_and(style_mutates)
+            || style_tree.after_style(id).is_some_and(style_mutates)
+    })
 }
 
 fn flush_loose_rows(loose_rows: &mut Vec<RawRow>, body_sections: &mut Vec<TableSection>) {
@@ -581,6 +658,7 @@ fn flush_loose_rows(loose_rows: &mut Vec<RawRow>, body_sections: &mut Vec<TableS
 }
 
 #[allow(clippy::items_after_statements)]
+#[allow(clippy::too_many_arguments)]
 fn build_raw_row(
     doc: &Document,
     style_tree: &StyleTree,
@@ -589,8 +667,10 @@ fn build_raw_row(
     assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
 ) -> RawRow {
     let style = style_tree.get_arc(row_id);
+    let row_counter_scope = counters.enter_element(&style);
     let mut cells = Vec::new();
     #[allow(clippy::too_many_arguments)]
     fn collect_row_cells(
@@ -601,6 +681,7 @@ fn build_raw_row(
         assets: AssetContext<'_>,
         active_href: Option<&str>,
         tag_map: &DomTagMap,
+        counters: &mut CounterEnv,
         cells: &mut Vec<RawCell>,
         contents_depth: usize,
     ) {
@@ -627,6 +708,7 @@ fn build_raw_row(
                         assets,
                         next_href,
                         tag_map,
+                        counters,
                         cells,
                         contents_depth + 1,
                     );
@@ -641,6 +723,7 @@ fn build_raw_row(
                 assets,
                 active_href,
                 tag_map,
+                counters,
             ));
         }
     }
@@ -653,12 +736,15 @@ fn build_raw_row(
         assets,
         active_href,
         tag_map,
+        counters,
         &mut cells,
         0,
     );
+    counters.leave_element(row_counter_scope);
     RawRow { style, cells }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_raw_cell(
     doc: &Document,
     style_tree: &StyleTree,
@@ -667,6 +753,7 @@ fn build_raw_cell(
     assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
 ) -> RawCell {
     let mut style = style_tree.get_arc(cell_id);
     apply_html_width_attr(doc, cell_id, &mut style);
@@ -693,6 +780,7 @@ fn build_raw_cell(
         assets,
         active_href,
         tag_map,
+        counters,
     );
     RawCell {
         colspan,
@@ -952,12 +1040,16 @@ pub(crate) fn measure_block_intrinsic_widths(
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, f32) {
     let bw = block.style.borders.widths();
-    let chrome = block.style.margin.horizontal().raw()
-        + bw.horizontal().raw()
-        + block.style.padding.horizontal().raw();
+    let h_chrome_no_margin = bw.horizontal().raw() + block.style.padding.horizontal().raw();
+    let margin_h = block.style.margin.horizontal().raw();
+    let chrome = margin_h + h_chrome_no_margin;
 
     if let SizeValue::Length(pt) = block.style.width {
-        let w = pt.raw().max(0.0) + chrome;
+        let border_w = match block.style.box_sizing {
+            BoxSizing::BorderBox => pt.raw().max(h_chrome_no_margin),
+            BoxSizing::ContentBox => pt.raw().max(0.0) + h_chrome_no_margin,
+        };
+        let w = border_w + margin_h;
         return (w, w);
     }
 
@@ -1042,6 +1134,8 @@ struct SpanConstraint {
     min_w: f32,
     max_w: f32,
     spec_width: SizeValue,
+    box_sizing: BoxSizing,
+    chrome: f32,
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
@@ -1150,9 +1244,13 @@ fn compute_auto_column_metrics(
                 let c = cell.col;
                 min_w[c] = min_w[c].max(c_min);
                 max_w[c] = max_w[c].max(c_max);
+                let cell_chrome = cell_horizontal_chrome(cell, is_collapse);
                 match &cell.style.width {
                     SizeValue::Length(pt) => {
-                        let w = pt.raw().max(0.0) + cell_horizontal_chrome(cell, is_collapse);
+                        let w = match cell.style.box_sizing {
+                            BoxSizing::BorderBox => pt.raw().max(cell_chrome),
+                            BoxSizing::ContentBox => pt.raw().max(0.0) + cell_chrome,
+                        };
                         spec_len[c] = Some(spec_len[c].map_or(w, |prev| prev.max(w)));
                     }
                     SizeValue::Percent(pct) => {
@@ -1160,8 +1258,11 @@ fn compute_auto_column_metrics(
                         spec_pct[c] = Some(spec_pct[c].map_or(p, |prev| prev.max(p)));
                     }
                     SizeValue::Calc(expr) if expr.is_percent_free() => {
-                        let w = expr.evaluate(Pt::ZERO).raw().max(0.0)
-                            + cell_horizontal_chrome(cell, is_collapse);
+                        let raw = expr.evaluate(Pt::ZERO).raw().max(0.0);
+                        let w = match cell.style.box_sizing {
+                            BoxSizing::BorderBox => raw.max(cell_chrome),
+                            BoxSizing::ContentBox => raw + cell_chrome,
+                        };
                         spec_len[c] = Some(spec_len[c].map_or(w, |prev| prev.max(w)));
                     }
                     SizeValue::Auto
@@ -1177,6 +1278,8 @@ fn compute_auto_column_metrics(
                     min_w: c_min,
                     max_w: c_max,
                     spec_width: cell.style.width.clone(),
+                    box_sizing: cell.style.box_sizing,
+                    chrome: cell_horizontal_chrome(cell, is_collapse),
                 });
             }
         }
@@ -1201,9 +1304,20 @@ fn compute_auto_column_metrics(
         }
 
         let target_max = match &sc.spec_width {
-            SizeValue::Length(pt) => sc.max_w.max(pt.raw()),
+            SizeValue::Length(pt) => {
+                let spec = match sc.box_sizing {
+                    BoxSizing::BorderBox => pt.raw().max(sc.chrome),
+                    BoxSizing::ContentBox => pt.raw().max(0.0) + sc.chrome,
+                };
+                sc.max_w.max(spec)
+            }
             SizeValue::Calc(expr) if expr.is_percent_free() => {
-                sc.max_w.max(expr.evaluate(Pt::ZERO).raw())
+                let raw = expr.evaluate(Pt::ZERO).raw().max(0.0);
+                let spec = match sc.box_sizing {
+                    BoxSizing::BorderBox => raw.max(sc.chrome),
+                    BoxSizing::ContentBox => raw + sc.chrome,
+                };
+                sc.max_w.max(spec)
             }
             _ => sc.max_w,
         };
@@ -1298,10 +1412,23 @@ fn resolve_table_horizontal_geometry(
     };
 
     let avail_border_box = (container_width.raw() - eff_margin_h).max(1.0);
-    let explicit_table_w = override_box
-        .and_then(|o| o.width)
-        .or_else(|| table.style.width.resolve(container_width))
-        .map(Pt::raw);
+    let table_border_pad_h = if is_collapse {
+        outer_left_half + outer_right_half
+    } else {
+        table.style.borders.widths().horizontal().raw() + table.style.padding.horizontal().raw()
+    };
+    let explicit_table_w = override_box.and_then(|o| o.width).map(Pt::raw).or_else(|| {
+        table.style.width.resolve(container_width).map(|w| {
+            if is_collapse {
+                w.raw() + table_border_pad_h
+            } else {
+                match table.style.box_sizing {
+                    BoxSizing::BorderBox => w.raw().max(table_border_pad_h),
+                    BoxSizing::ContentBox => w.raw() + table_border_pad_h,
+                }
+            }
+        })
+    });
 
     let (col_widths, resolved_table_w) =
         if table.style.table_layout == TableLayout::Fixed && explicit_table_w.is_some() {
@@ -1403,7 +1530,11 @@ fn solve_fixed_columns(
                 continue;
             }
             if let Some(resolved) = cell.style.width.resolve(Pt(target_inner)) {
-                let total_w = resolved.raw() + cell_horizontal_chrome(cell, is_collapse);
+                let cell_chrome = cell_horizontal_chrome(cell, is_collapse);
+                let total_w = match cell.style.box_sizing {
+                    BoxSizing::BorderBox => resolved.raw().max(cell_chrome),
+                    BoxSizing::ContentBox => resolved.raw() + cell_chrome,
+                };
                 if cell.colspan == 1 {
                     if widths[cell.col].is_none() {
                         widths[cell.col] = Some(total_w.max(1.0));
@@ -2000,7 +2131,7 @@ pub(crate) fn layout_unpaginated_children_iter<'a>(
                         let mut neg_g = Vec::new();
                         let mut pos_g = Vec::new();
                         for (ord, abs_ch) in abs_children {
-                            let (z, frags, _) = crate::positioned::layout_out_of_flow_box(
+                            let (z, frags, _) = crate::positioned::layout_nested_out_of_flow_box(
                                 abs_ch,
                                 pad_box,
                                 inner_x,
@@ -3154,24 +3285,19 @@ fn emit_table_slice(
             let content_x = cell_x + inset_left;
             let content_y = cell_y + inset_top + v_offset;
             if can_move_fragments {
-                for mut placed in std::mem::take(&mut laid_cell.fragments) {
-                    placed.rect.x = Pt(placed.rect.x.raw() + content_x);
-                    placed.rect.y = Pt(placed.rect.y.raw() + content_y);
-                    if let Some(art_kind) = repeated_artifact {
-                        mark_fragments_as_artifact(std::slice::from_mut(&mut placed), art_kind);
-                    }
-                    out_fragments.push(placed);
+                let mut moved = std::mem::take(&mut laid_cell.fragments);
+                translate_fragments(&mut moved, content_x, content_y);
+                if let Some(art_kind) = repeated_artifact {
+                    mark_fragments_as_artifact(&mut moved, art_kind);
                 }
+                out_fragments.extend(moved);
             } else {
-                for frag in &laid_cell.fragments {
-                    let mut placed = frag.clone();
-                    placed.rect.x = Pt(placed.rect.x.raw() + content_x);
-                    placed.rect.y = Pt(placed.rect.y.raw() + content_y);
-                    if let Some(art_kind) = repeated_artifact {
-                        mark_fragments_as_artifact(std::slice::from_mut(&mut placed), art_kind);
-                    }
-                    out_fragments.push(placed);
+                let mut cloned = laid_cell.fragments.clone();
+                translate_fragments(&mut cloned, content_x, content_y);
+                if let Some(art_kind) = repeated_artifact {
+                    mark_fragments_as_artifact(&mut cloned, art_kind);
                 }
+                out_fragments.extend(cloned);
             }
         }
     }
@@ -3368,17 +3494,17 @@ pub(crate) fn layout_table_paginated_with_override(
         container_width = paginator.current_page().style.content_width();
     }
 
-    if let Some(id) = &table.id {
-        let (_, origin_y) = paginator.content_origin();
-        paginator.record_anchor(
-            id,
-            container_x,
-            Pt(origin_y.raw() + paginator.cursor_y.raw()),
-        );
-    }
     paginator.record_element_counter_reset(&table.style);
 
     if table.num_cols == 0 {
+        if let Some(id) = &table.id {
+            let (_, origin_y) = paginator.content_origin();
+            paginator.record_anchor(
+                id,
+                container_x,
+                Pt(origin_y.raw() + paginator.cursor_y.raw()),
+            );
+        }
         // Still render captions if present on an empty table.
         for cap in table
             .top_captions
@@ -3394,7 +3520,7 @@ pub(crate) fn layout_table_paginated_with_override(
     let mut cache = PreparedTableCache::new_empty(table);
     let worker_sync = paginator.worker_sync.clone();
     let t_sizing = Stopwatch::start_if(paginator.profile);
-    let geom = resolve_table_horizontal_geometry(
+    let mut geom = resolve_table_horizontal_geometry(
         table,
         container_x,
         container_width,
@@ -3458,7 +3584,7 @@ pub(crate) fn layout_table_paginated_with_override(
         }
     }
 
-    let page_h = paginator.base_page.content_height().raw();
+    let mut page_h = paginator.current_page().style.content_height().raw();
     let table_top_chrome = if is_collapse {
         table.style.borders.top.effective_width().raw() * 0.5
     } else {
@@ -3478,6 +3604,27 @@ pub(crate) fn layout_table_paginated_with_override(
     let repeat_header = !header_rows.is_empty() && (header_h + footer_h < page_h * 0.75);
     let repeat_footer = !footer_rows.is_empty() && (header_h + footer_h < page_h * 0.75);
 
+    let sync_page_geom = |paginator: &Paginator<'_>,
+                          container_x: &mut Pt,
+                          container_width: &mut Pt,
+                          page_h: &mut f32,
+                          geom: &mut TableHorizontalGeometry| {
+        *page_h = paginator.current_page().style.content_height().raw();
+        if matches_page_box {
+            let new_x = paginator.current_page().style.margin.left;
+            let new_w = paginator.current_page().style.content_width();
+            let dx = new_x.raw() - container_x.raw();
+            if dx.abs() > 0.01 {
+                geom.table_x = Pt(geom.table_x.raw() + dx);
+                for cx in &mut geom.col_xs {
+                    *cx += dx;
+                }
+            }
+            *container_x = new_x;
+            *container_width = new_w;
+        }
+    };
+
     // Check `break-inside: avoid` or minimum starting height (never orphan `<thead>` alone).
     if paginator.page_has_content {
         let margin_gap = paginator.peek_collapsed_margin(eff_margin_top);
@@ -3491,16 +3638,33 @@ pub(crate) fn layout_table_paginated_with_override(
             + if repeat_footer { footer_h } else { 0.0 }
             + table_bottom_chrome;
 
-        if table.style.break_inside == BreakRule::Avoid {
-            if margin_gap + full_h > remaining && full_h <= page_h {
-                paginator.new_page()?;
-            }
-        } else if margin_gap + min_start_h > remaining && min_start_h <= page_h {
+        let should_defer = if table.style.break_inside == BreakRule::Avoid {
+            margin_gap + full_h > remaining && full_h <= page_h
+        } else {
+            margin_gap + min_start_h > remaining && min_start_h <= page_h
+        };
+        if should_defer {
             paginator.new_page()?;
+            sync_page_geom(
+                paginator,
+                &mut container_x,
+                &mut container_width,
+                &mut page_h,
+                &mut geom,
+            );
         }
     }
 
     paginator.apply_collapsed_margin(eff_margin_top);
+
+    if let Some(id) = &table.id {
+        let (_, origin_y) = paginator.content_origin();
+        paginator.record_anchor(
+            id,
+            geom.table_x,
+            Pt(origin_y.raw() + paginator.cursor_y.raw()),
+        );
+    }
 
     // Emit top captions once before the table grid.
     for cap in &table.top_captions {
@@ -3559,11 +3723,11 @@ pub(crate) fn layout_table_paginated_with_override(
 
             let mut taken_end = cluster_idx;
             let mut used_body_h = 0.0_f32;
-            let mut forced_break_after = false;
+            let mut forced_break_after = BreakRule::Auto;
 
             while taken_end < body_clusters.len() {
                 let cluster = &body_clusters[taken_end];
-                if taken_end > cluster_idx && cluster.break_before == BreakRule::Always {
+                if taken_end > cluster_idx && cluster.break_before.is_forced() {
                     break;
                 }
                 let gap = if taken_end > cluster_idx {
@@ -3583,8 +3747,8 @@ pub(crate) fn layout_table_paginated_with_override(
                 {
                     used_body_h += gap + cluster.height;
                     taken_end += 1;
-                    if cluster.break_after == BreakRule::Always {
-                        forced_break_after = true;
+                    if cluster.break_after.is_forced() {
+                        forced_break_after = cluster.break_after;
                         break;
                     }
                 } else {
@@ -3595,6 +3759,13 @@ pub(crate) fn layout_table_paginated_with_override(
             if taken_end == cluster_idx {
                 if paginator.page_has_content {
                     paginator.new_page()?;
+                    sync_page_geom(
+                        paginator,
+                        &mut container_x,
+                        &mut container_width,
+                        &mut page_h,
+                        &mut geom,
+                    );
                     continue;
                 }
                 // Empty page and single cluster exceeds page height: force progress by taking
@@ -3643,8 +3814,29 @@ pub(crate) fn layout_table_paginated_with_override(
             cluster_idx = taken_end;
             is_first_slice = false;
 
-            if cluster_idx < body_clusters.len() || forced_break_after {
-                paginator.new_page()?;
+            if forced_break_after.is_forced() {
+                paginator.apply_forced_break(forced_break_after)?;
+                sync_page_geom(
+                    paginator,
+                    &mut container_x,
+                    &mut container_width,
+                    &mut page_h,
+                    &mut geom,
+                );
+            } else if cluster_idx < body_clusters.len() {
+                let next_break = body_clusters[cluster_idx].break_before;
+                if next_break.is_forced() {
+                    paginator.apply_forced_break(next_break)?;
+                } else {
+                    paginator.new_page()?;
+                }
+                sync_page_geom(
+                    paginator,
+                    &mut container_x,
+                    &mut container_width,
+                    &mut page_h,
+                    &mut geom,
+                );
             }
         }
     }
@@ -3656,8 +3848,8 @@ pub(crate) fn layout_table_paginated_with_override(
 
     paginator.pending_margin_bottom =
         collapse_margins(paginator.pending_margin_bottom, eff_margin_bottom);
-    if table.style.break_after == BreakRule::Always && paginator.page_has_content {
-        paginator.new_page()?;
+    if table.style.break_after.is_forced() && paginator.page_has_content {
+        paginator.apply_forced_break(table.style.break_after)?;
     }
     // Single-use body cell fragments were moved out via `std::mem::take` during slice emission,
     // so `laid.body` no longer holds heap fragment buffers to tear down.

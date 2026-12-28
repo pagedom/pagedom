@@ -105,7 +105,8 @@ def check_files_and_changelog(version: str) -> list[str]:
     changelog = ROOT / "CHANGELOG.md"
     if changelog.is_file():
         text = changelog.read_text(encoding="utf-8")
-        if f"## [{version}]" not in text:
+        pattern = rf"^## \[{re.escape(version)}\](?:\s|$)"
+        if not re.search(pattern, text, re.MULTILINE):
             errors.append(f"CHANGELOG.md is missing a heading `## [{version}]`")
 
     return errors
@@ -116,7 +117,7 @@ def check_crate_metadata() -> list[str]:
     root_cargo = load_toml("Cargo.toml")
     ws_pkg = root_cargo.get("workspace", {}).get("package", {})
 
-    for name, rel_path in PUBLISH_ORDER:
+    for name, rel_path in [*PUBLISH_ORDER, ("pagedom-wasm", "crates/pagedom-wasm/Cargo.toml")]:
         data = load_toml(rel_path)
         pkg = data.get("package", {})
         if pkg.get("name") != name:
@@ -152,8 +153,15 @@ def check_crate_metadata() -> list[str]:
 
 def check_cargo_package_lists(allow_dirty: bool) -> list[str]:
     errors: list[str] = []
-    for name, _ in PUBLISH_ORDER:
-        cmd = ["cargo", "package", "-p", name, "--list"]
+    targets = [(name, None) for name, _ in PUBLISH_ORDER] + [
+        ("pagedom-wasm", "crates/pagedom-wasm/Cargo.toml")
+    ]
+    for name, manifest_path in targets:
+        cmd = ["cargo", "package", "--list"]
+        if manifest_path is not None:
+            cmd.extend(["--manifest-path", manifest_path])
+        else:
+            cmd.extend(["-p", name])
         if allow_dirty:
             cmd.append("--allow-dirty")
         proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)

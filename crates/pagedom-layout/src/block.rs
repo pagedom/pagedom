@@ -111,6 +111,14 @@ pub(crate) struct CounterEnv {
     target_text_cache: RefCell<HashMap<NodeId, String>>,
 }
 
+#[cfg(feature = "parallel")]
+pub(crate) struct CounterSnapshot {
+    scopes: Vec<HashMap<String, i32>>,
+    lists: Vec<ListContext>,
+    footnote_ordinal: i32,
+    registry: pagedom_css::CounterStyleRegistry,
+}
+
 impl CounterEnv {
     fn with_registry(registry: pagedom_css::CounterStyleRegistry) -> Self {
         Self {
@@ -118,6 +126,28 @@ impl CounterEnv {
             lists: Vec::new(),
             footnote_ordinal: 0,
             registry,
+            target_id_index: OnceCell::new(),
+            target_text_cache: RefCell::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn snapshot(&self) -> CounterSnapshot {
+        CounterSnapshot {
+            scopes: self.scopes.clone(),
+            lists: self.lists.clone(),
+            footnote_ordinal: self.footnote_ordinal,
+            registry: self.registry.clone(),
+        }
+    }
+
+    #[cfg(feature = "parallel")]
+    pub(crate) fn from_snapshot(snap: &CounterSnapshot) -> Self {
+        Self {
+            scopes: snap.scopes.clone(),
+            lists: snap.lists.clone(),
+            footnote_ordinal: snap.footnote_ordinal,
+            registry: snap.registry.clone(),
             target_id_index: OnceCell::new(),
             target_text_cache: RefCell::new(HashMap::new()),
         }
@@ -186,6 +216,26 @@ impl CounterEnv {
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+    }
+
+    /// Applies an element's own `counter-reset` / `counter-increment` on entry, returning
+    /// whether a scope was pushed (to be handed back to [`Self::leave_element`]).
+    pub(crate) fn enter_element(&mut self, style: &ComputedStyle) -> bool {
+        let pushed = !style.counter_reset().is_empty();
+        if pushed {
+            self.push_scope(style.counter_reset());
+        }
+        if !style.counter_increment().is_empty() {
+            self.apply_increments(style.counter_increment());
+        }
+        pushed
+    }
+
+    /// Closes the scope opened by a matching [`Self::enter_element`] call.
+    pub(crate) fn leave_element(&mut self, pushed: bool) {
+        if pushed {
+            self.pop_scope();
+        }
     }
 
     fn apply_increments(&mut self, incs: &[(String, i32)]) {
@@ -895,6 +945,7 @@ fn push_footnote_call(
         marker_style,
         body,
         struct_node,
+        counter_styles: Arc::new(style_tree.counter_styles().clone()),
     })));
 }
 
@@ -982,6 +1033,7 @@ fn push_flex_grid_child(
     assets: AssetContext<'_>,
     next_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
     out: &mut Vec<BlockChild>,
 ) {
     let fg = build_flex_grid_node(
@@ -992,6 +1044,7 @@ fn push_flex_grid_child(
         assets,
         next_href,
         tag_map,
+        counters,
     );
     out.push(BlockChild::FlexGrid(Box::new(fg)));
 }
@@ -1006,6 +1059,7 @@ fn push_table_child(
     assets: AssetContext<'_>,
     next_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
     out: &mut Vec<BlockChild>,
 ) {
     let table = build_table_node(
@@ -1016,6 +1070,7 @@ fn push_table_child(
         assets,
         next_href,
         tag_map,
+        counters,
     );
     out.push(BlockChild::Table(table));
 }
@@ -1316,6 +1371,7 @@ fn collect_node(
                         assets,
                         next_href,
                         tag_map,
+                        counters,
                         out_children,
                     );
                 } else if style.display == Display::Table {
@@ -1327,6 +1383,7 @@ fn collect_node(
                         assets,
                         next_href,
                         tag_map,
+                        counters,
                         out_children,
                     );
                 } else {
@@ -1469,6 +1526,7 @@ fn collect_inline_subtree(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_block_element(
     doc: &Document,
     style_tree: &StyleTree,
@@ -1477,8 +1535,8 @@ pub(crate) fn build_block_element(
     assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
 ) -> BlockNode {
-    let mut counters = CounterEnv::with_registry(style_tree.counter_styles().clone());
     build_block_element_with_ctx(
         doc,
         style_tree,
@@ -1488,7 +1546,7 @@ pub(crate) fn build_block_element(
         assets,
         active_href,
         tag_map,
-        &mut counters,
+        counters,
     )
 }
 
@@ -2470,10 +2528,18 @@ impl<'a> Paginator<'a> {
             self.new_page()?;
         } else {
             let page_num = self.pages[self.current_page_idx].page_number;
-            let resolved = self.style_tree.resolve_page(page_num, target, false).page;
-            self.pages[self.current_page_idx].page_name = self.current_page_name.clone();
+            let resolved_next = self.style_tree.resolve_page(page_num, target, false);
+            let resolved = resolved_next.page;
+            self.pages[self.current_page_idx]
+                .page_name
+                .clone_from(&self.current_page_name);
             self.pages[self.current_page_idx].style = resolved;
             self.base_page = resolved;
+            self.footnote_area_style = Arc::new(resolved_next.footnote_area);
+            self.footnote_counter_reset = resolved_next.footnote_counter_reset;
+            if let Some(reset_val) = resolved_next.footnote_counter_reset {
+                self.page_footnote_ordinal = reset_val;
+            }
         }
         Ok(true)
     }
@@ -3094,11 +3160,11 @@ impl<'a> Paginator<'a> {
         } else {
             avail_border_box
         };
-        if !is_root && let Some(floor) = resolve_border_w(style.min_width()) {
-            border_box_w = border_box_w.max(floor.max(1.0));
-        }
         if !is_root && let Some(cap) = resolve_border_w(style.max_width()) {
             border_box_w = border_box_w.min(cap.max(1.0));
+        }
+        if !is_root && let Some(floor) = resolve_border_w(style.min_width()) {
+            border_box_w = border_box_w.max(floor.max(1.0));
         }
         let border_box_width = Pt(border_box_w);
         let border_box_x = if !is_root && eff_margin_left_auto && eff_margin_right_auto {
@@ -3223,8 +3289,14 @@ impl<'a> Paginator<'a> {
 
         // Flush any trailing child margin inside a box that has bottom padding or border.
         if bottom_chrome > 0.0 {
-            if self.pending_margin_bottom.raw() > 0.0 {
-                self.cursor_y = Pt(self.cursor_y.raw() + self.pending_margin_bottom.raw());
+            if self.pending_margin_bottom.raw() != 0.0 {
+                let floor_y = if self.current_page_idx == block_start_page {
+                    block_start_y.raw()
+                } else {
+                    0.0
+                };
+                self.cursor_y =
+                    Pt((self.cursor_y.raw() + self.pending_margin_bottom.raw()).max(floor_y));
                 self.pending_margin_bottom = Pt::ZERO;
             }
             self.cursor_y = Pt(self.cursor_y.raw() + bottom_chrome);
@@ -3339,6 +3411,16 @@ impl<'a> Paginator<'a> {
                     for (rect, href, sn) in outputs.explicit_links {
                         self.explicit_links.push((target_page, rect, href, sn));
                     }
+                    self.fixed_elements
+                        .extend(
+                            outputs
+                                .fixed_children
+                                .into_iter()
+                                .map(|child| FixedElement {
+                                    child,
+                                    dom_order: pending.dom_order,
+                                }),
+                        );
                     resolved_layers.push((
                         target_page,
                         LayeredGroup {
@@ -3672,8 +3754,16 @@ impl<'a> Paginator<'a> {
         } else {
             style.margin.bottom
         };
-        if self.switch_page_name(style.page())? || style.break_before.is_forced() {
+        let initial_ox = self.current_page().style.margin.left;
+        let initial_cw = self.current_page().style.content_width();
+        let matches_page_box = (container_x.raw() - initial_ox.raw()).abs() < 0.05
+            && (container_width.raw() - initial_cw.raw()).abs() < 0.05;
+        let switched = self.switch_page_name(style.page())?;
+        let forced_before = style.break_before.is_forced();
+        if forced_before {
             self.apply_forced_break(style.break_before)?;
+        }
+        if (switched || forced_before) && matches_page_box {
             container_x = self.current_page().style.margin.left;
             container_width = self.current_page().style.content_width();
         }
@@ -3690,6 +3780,16 @@ impl<'a> Paginator<'a> {
             let page_h = self.current_page().style.content_height().raw();
             if margin_gap + total_h > self.remaining_height() + 0.05 && total_h <= page_h + 0.05 {
                 self.new_page()?;
+                if matches_page_box {
+                    let new_x = self.current_page().style.margin.left;
+                    let new_w = self.current_page().style.content_width();
+                    let dx = new_x.raw() - container_x.raw();
+                    if dx.abs() > 0.01 {
+                        crate::table::translate_fragments(&mut frags, dx, 0.0);
+                    }
+                    container_x = new_x;
+                    container_width = new_w;
+                }
             }
         }
 
@@ -3805,6 +3905,12 @@ impl<'a> Paginator<'a> {
                             for (rect, href, sn) in outputs.explicit_links {
                                 self.explicit_links.push((page_idx, rect, href, sn));
                             }
+                            self.fixed_elements.extend(
+                                outputs
+                                    .fixed_children
+                                    .into_iter()
+                                    .map(|child| FixedElement { child, dom_order }),
+                            );
                             self.push_layer(
                                 page_idx,
                                 LayeredGroup {
@@ -3936,6 +4042,7 @@ impl<'a> Paginator<'a> {
                     let is_rel = *fg_node.style.position() == Position::Relative;
                     let start_p = self.current_page_idx;
                     let start_f = self.current_page().fragments.len();
+                    let start_link_idx = self.explicit_links.len();
                     let dom_ord = self.alloc_dom_order();
                     layout_flex_grid_paginated(self, fg_node, cur_x, cur_w)?;
                     if is_rel {
@@ -3950,6 +4057,17 @@ impl<'a> Paginator<'a> {
                                 dx,
                                 dy,
                             );
+                            for p in (start_p + 1)..=self.current_page_idx {
+                                crate::table::translate_fragments(
+                                    &mut self.pages[p].fragments,
+                                    dx,
+                                    dy,
+                                );
+                            }
+                            for (_, link_rect, _, _) in &mut self.explicit_links[start_link_idx..] {
+                                link_rect.x = Pt(link_rect.x.raw() + dx);
+                                link_rect.y = Pt(link_rect.y.raw() + dy);
+                            }
                         }
                         if let ZIndex::Integer(z) = fg_node.style.z_index()
                             && self.current_page_idx == start_p
@@ -3971,6 +4089,7 @@ impl<'a> Paginator<'a> {
                     let is_rel = *table_node.style.position() == Position::Relative;
                     let start_p = self.current_page_idx;
                     let start_f = self.current_page().fragments.len();
+                    let start_link_idx = self.explicit_links.len();
                     let dom_ord = self.alloc_dom_order();
                     layout_table_paginated(self, table_node, cur_x, cur_w)?;
                     if is_rel {
@@ -3985,6 +4104,17 @@ impl<'a> Paginator<'a> {
                                 dx,
                                 dy,
                             );
+                            for p in (start_p + 1)..=self.current_page_idx {
+                                crate::table::translate_fragments(
+                                    &mut self.pages[p].fragments,
+                                    dx,
+                                    dy,
+                                );
+                            }
+                            for (_, link_rect, _, _) in &mut self.explicit_links[start_link_idx..] {
+                                link_rect.x = Pt(link_rect.x.raw() + dx);
+                                link_rect.y = Pt(link_rect.y.raw() + dy);
+                            }
                         }
                         if let ZIndex::Integer(z) = table_node.style.z_index()
                             && self.current_page_idx == start_p
@@ -4048,7 +4178,7 @@ impl<'a> Paginator<'a> {
             return Ok(());
         };
         let start_y = if self.page_has_content {
-            self.cursor_y.raw() + self.pending_margin_bottom.raw().max(0.0)
+            (self.cursor_y.raw() + self.pending_margin_bottom.raw()).max(0.0)
         } else {
             self.cursor_y.raw()
         };
@@ -4194,8 +4324,8 @@ impl<'a> Paginator<'a> {
         }
 
         // Flush any preceding block's bottom margin before placing inline lines.
-        if self.pending_margin_bottom.raw() > 0.0 && self.page_has_content {
-            self.cursor_y = Pt(self.cursor_y.raw() + self.pending_margin_bottom.raw());
+        if self.pending_margin_bottom.raw() != 0.0 && self.page_has_content {
+            self.cursor_y = Pt((self.cursor_y.raw() + self.pending_margin_bottom.raw()).max(0.0));
             self.pending_margin_bottom = Pt::ZERO;
         }
 
@@ -4403,12 +4533,12 @@ impl<'a> Paginator<'a> {
                         let old_text = eval_footnote_pseudo_text(
                             fn_item.call_style.content(),
                             fn_item.ordinal,
-                            &pagedom_css::CounterStyleRegistry::default(),
+                            self.style_tree.counter_styles(),
                         );
                         let new_text = eval_footnote_pseudo_text(
                             fn_item.call_style.content(),
                             eff_ord,
-                            &pagedom_css::CounterStyleRegistry::default(),
+                            self.style_tree.counter_styles(),
                         );
                         if !old_text.is_empty() && old_text != new_text {
                             patch_footnote_call_run(
@@ -4510,8 +4640,8 @@ impl<'a> Paginator<'a> {
         content_x: Pt,
         content_width: Pt,
     ) -> Result<(), LayoutError> {
-        if self.pending_margin_bottom.raw() > 0.0 && self.page_has_content {
-            self.cursor_y = Pt(self.cursor_y.raw() + self.pending_margin_bottom.raw());
+        if self.pending_margin_bottom.raw() != 0.0 && self.page_has_content {
+            self.cursor_y = Pt((self.cursor_y.raw() + self.pending_margin_bottom.raw()).max(0.0));
             self.pending_margin_bottom = Pt::ZERO;
         }
 
@@ -4608,6 +4738,11 @@ impl<'a> Paginator<'a> {
                             content_width,
                         );
                     }
+                    for rem in &mut wrapped[idx..] {
+                        rem.band_x = content_x;
+                        rem.band_w = content_width;
+                        rem.extra_y_drop = 0.0;
+                    }
                     continue;
                 }
                 fit_count.max(1)
@@ -4630,6 +4765,11 @@ impl<'a> Paginator<'a> {
                                 content_x,
                                 content_width,
                             );
+                        }
+                        for rem in &mut wrapped[idx..] {
+                            rem.band_x = content_x;
+                            rem.band_w = content_width;
+                            rem.extra_y_drop = 0.0;
                         }
                         continue;
                     } else {
@@ -4677,6 +4817,11 @@ impl<'a> Paginator<'a> {
             idx += take;
             if idx < wrapped.len() {
                 self.new_page()?;
+                for rem in &mut wrapped[idx..] {
+                    rem.band_x = content_x;
+                    rem.band_w = content_width;
+                    rem.extra_y_drop = 0.0;
+                }
             }
         }
 
@@ -5053,14 +5198,27 @@ pub(crate) fn layout_tree(
     }
 
     // Emit `position: fixed` elements onto every non-blank page and composite `z-index` layers.
+    let mut fixed_anchors = Vec::new();
     emit_fixed_elements(
         &paginator.pages,
         &paginator.fixed_elements,
         &mut paginator.page_layers,
         &mut paginator.explicit_links,
+        &mut fixed_anchors,
         paginator.font_cx,
         &mut paginator.layout_cx,
     );
+    for (p_idx, name, x, y) in fixed_anchors {
+        paginator.anchor_map.entry(name.clone()).or_insert_with(|| {
+            paginator.anchors.push(crate::NamedAnchor {
+                name,
+                page_index: p_idx,
+                x,
+                y,
+            });
+            (p_idx, x, y)
+        });
+    }
     let page_layers = std::mem::take(&mut paginator.page_layers);
     composite_page_layers(&mut paginator.pages, page_layers);
 
@@ -5458,11 +5616,11 @@ pub(crate) fn resolve_block_target_height(
     };
 
     let mut h = resolve_abs_h(&style.height).unwrap_or(natural_border_box_h);
-    if let Some(min_h) = resolve_abs_h(style.min_height()) {
-        h = h.max(min_h);
-    }
     if let Some(max_h) = resolve_abs_h(style.max_height()) {
         h = h.min(max_h);
+    }
+    if let Some(min_h) = resolve_abs_h(style.min_height()) {
+        h = h.max(min_h);
     }
     h.max(0.0)
 }

@@ -20,12 +20,13 @@ use crate::block::{
 use crate::inline::TextBrush;
 use crate::media::resolve_replaced_content_size;
 use crate::table::{
-    layout_unpaginated_children, layout_unpaginated_children_iter,
+    TableNode, layout_unpaginated_children, layout_unpaginated_children_iter,
     layout_unpaginated_table_with_override, measure_block_intrinsic_widths,
     measure_table_intrinsic_widths, translate_fragments,
 };
 use crate::taffy_layout::{
-    layout_unpaginated_flex_grid_with_override, measure_flex_grid_intrinsic_widths,
+    FlexGridItem, FlexGridNode, layout_unpaginated_flex_grid_with_override,
+    measure_flex_grid_intrinsic_widths,
 };
 use crate::{ArtifactKind, Fragment, FragmentKind, PageFragment, Rect, StructNodeId};
 
@@ -71,6 +72,72 @@ pub(crate) struct ContainingBlockScope {
 pub(crate) struct PositionedOutputs {
     pub anchors: Vec<(String, Pt, Pt)>,
     pub explicit_links: Vec<(Rect, String, Option<StructNodeId>)>,
+    /// `position: fixed` descendants skipped by the box's own layout; the caller must emit
+    /// them on every page. Filled only for the outermost out-of-flow box.
+    pub fixed_children: Vec<BlockChild>,
+}
+
+/// Upper bound on fixed-inside-fixed nesting drained by [`emit_fixed_elements`].
+const MAX_FIXED_NESTING_PASSES: usize = 128;
+
+/// Collects the `position: fixed` descendants of out-of-flow box `child` that its unpaginated
+/// layout skips. Does not descend into a collected fixed box: [`emit_fixed_elements`] drains those.
+fn collect_skipped_fixed(child: &BlockChild, out: &mut Vec<BlockChild>) {
+    match child {
+        BlockChild::Block(b) => collect_skipped_fixed_in_block(b, true, out),
+        BlockChild::Table(t) => collect_skipped_fixed_in_table(t, out),
+        BlockChild::FlexGrid(fg) => collect_skipped_fixed_in_flex_grid(fg, out),
+        BlockChild::Replaced(_) | BlockChild::RunningElement { .. } | BlockChild::Inline { .. } => {
+        }
+    }
+}
+
+/// `positioned` marks blocks laid out by [`layout_positioned_block`], which skips every kind of
+/// fixed child; ordinary unpaginated flow skips only fixed `Block` children and still renders
+/// fixed tables, flex containers, and replaced boxes in place.
+fn collect_skipped_fixed_in_block(block: &BlockNode, positioned: bool, out: &mut Vec<BlockChild>) {
+    for ch in &block.children {
+        let position = child_style(ch).map(ComputedStyle::position);
+        if position == Some(&Position::Fixed) && (positioned || matches!(ch, BlockChild::Block(_)))
+        {
+            out.push(ch.clone());
+            continue;
+        }
+        match ch {
+            BlockChild::Block(b) => {
+                collect_skipped_fixed_in_block(b, position == Some(&Position::Absolute), out);
+            }
+            other => collect_skipped_fixed(other, out),
+        }
+    }
+}
+
+fn collect_skipped_fixed_in_table(table: &TableNode, out: &mut Vec<BlockChild>) {
+    let sections = table
+        .header_sections
+        .iter()
+        .chain(&table.body_sections)
+        .chain(&table.footer_sections);
+    let cells = sections.flat_map(|sec| sec.cells.iter().map(|cell| &cell.content));
+    for block in table
+        .top_captions
+        .iter()
+        .chain(cells)
+        .chain(&table.bottom_captions)
+    {
+        collect_skipped_fixed_in_block(block, false, out);
+    }
+}
+
+fn collect_skipped_fixed_in_flex_grid(node: &FlexGridNode, out: &mut Vec<BlockChild>) {
+    for item in &node.children {
+        match item {
+            FlexGridItem::FlexGrid(fg) => collect_skipped_fixed_in_flex_grid(fg, out),
+            FlexGridItem::Block(b) => collect_skipped_fixed_in_block(b, false, out),
+            FlexGridItem::Table(t) => collect_skipped_fixed_in_table(t, out),
+            FlexGridItem::Replaced(_) => {}
+        }
+    }
 }
 
 /// Extracts the [`ComputedStyle`] of a [`BlockChild`], if it is an element box.
@@ -138,9 +205,27 @@ fn resolve_vertical_size(
 /// Lays out an out-of-flow `position: absolute` or `position: fixed` element against
 /// containing block `cb` (in page-absolute coordinates) and static fallback `(static_x, static_y)`.
 ///
-/// Returns `(effective_z_index, fragments, outputs)`.
-#[allow(clippy::too_many_lines)]
+/// Returns `(effective_z_index, fragments, outputs)`, with any nested `position: fixed`
+/// descendants in `outputs.fixed_children`.
 pub(crate) fn layout_out_of_flow_box(
+    child: &BlockChild,
+    cb: Rect,
+    static_x: Pt,
+    static_y: Pt,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+    collector: Option<&mut crate::ContainerSizeCollector>,
+) -> (i32, Vec<Fragment>, PositionedOutputs) {
+    let (z_index, frags, mut outputs) =
+        layout_nested_out_of_flow_box(child, cb, static_x, static_y, font_cx, layout_cx, collector);
+    collect_skipped_fixed(child, &mut outputs.fixed_children);
+    (z_index, frags, outputs)
+}
+
+/// [`layout_out_of_flow_box`] without collecting `fixed_children`, for boxes nested inside another
+/// out-of-flow or unpaginated box whose outermost ancestor already collects the whole subtree.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn layout_nested_out_of_flow_box(
     child: &BlockChild,
     cb: Rect,
     static_x: Pt,
@@ -220,11 +305,11 @@ pub(crate) fn layout_out_of_flow_box(
         max_border.min(avail_w).max(min_border).max(1.0)
     };
 
-    if let Some(floor) = resolve_border_w(style.min_width()) {
-        border_box_w = border_box_w.max(floor.max(1.0));
-    }
     if let Some(cap) = resolve_border_w(style.max_width()) {
         border_box_w = border_box_w.min(cap.max(1.0));
+    }
+    if let Some(floor) = resolve_border_w(style.min_width()) {
+        border_box_w = border_box_w.max(floor.max(1.0));
     }
 
     // 2. Resolve horizontal border-box X coordinate.
@@ -359,15 +444,15 @@ pub(crate) fn layout_out_of_flow_box(
     } else {
         natural_h
     };
-    if let Some(min_h) =
-        resolve_vertical_size(style.min_height(), cb.height, style.box_sizing, v_chrome)
-    {
-        border_box_h = border_box_h.max(min_h);
-    }
     if let Some(max_h) =
         resolve_vertical_size(style.max_height(), cb.height, style.box_sizing, v_chrome)
     {
         border_box_h = border_box_h.min(max_h);
+    }
+    if let Some(min_h) =
+        resolve_vertical_size(style.min_height(), cb.height, style.box_sizing, v_chrome)
+    {
+        border_box_h = border_box_h.max(min_h);
     }
     border_box_h = border_box_h.max(0.0);
 
@@ -441,7 +526,7 @@ fn layout_positioned_block(
                     has_out_of_flow = true;
                 }
                 Position::Fixed => {
-                    // Nested fixed elements are handled at document level.
+                    // Collected by `collect_skipped_fixed` and emitted on every page.
                     has_out_of_flow = true;
                 }
                 Position::Static | Position::Relative | Position::Running(_) => {}
@@ -483,13 +568,13 @@ fn layout_positioned_block(
         } else {
             resolve_block_target_height(style, natural_h, v_chrome)
         };
-    if let Some(min_h) = resolve_vertical_size(style.min_height(), cb_h, style.box_sizing, v_chrome)
-    {
-        box_h = box_h.max(min_h);
-    }
     if let Some(max_h) = resolve_vertical_size(style.max_height(), cb_h, style.box_sizing, v_chrome)
     {
         box_h = box_h.min(max_h);
+    }
+    if let Some(min_h) = resolve_vertical_size(style.min_height(), cb_h, style.box_sizing, v_chrome)
+    {
+        box_h = box_h.max(min_h);
     }
     box_h = box_h.max(0.0);
 
@@ -506,7 +591,7 @@ fn layout_positioned_block(
         let mut neg_layers: Vec<LayeredGroup> = Vec::new();
         let mut pos_layers: Vec<LayeredGroup> = Vec::new();
         for (dom_order, abs_child) in nested_absolutes {
-            let (z, abs_frags, abs_out) = layout_out_of_flow_box(
+            let (z, abs_frags, abs_out) = layout_nested_out_of_flow_box(
                 abs_child,
                 padding_box,
                 content_x,
@@ -558,12 +643,43 @@ fn layout_positioned_block(
     (box_h, out)
 }
 
+/// Drains fixed boxes nested inside other fixed boxes, one nesting level per pass. Children reuse
+/// their ancestor's `dom_order`, so the stable layer sort paints them right after it.
+fn drain_nested_fixed(fixed_elements: &[FixedElement]) -> Vec<FixedElement> {
+    let mut nested: Vec<FixedElement> = Vec::new();
+    let mut level_start = 0;
+    for pass in 0..MAX_FIXED_NESTING_PASSES {
+        let level = if pass == 0 {
+            fixed_elements
+        } else {
+            &nested[level_start..]
+        };
+        let mut found = Vec::new();
+        for fixed in level {
+            let mut children = Vec::new();
+            collect_skipped_fixed(&fixed.child, &mut children);
+            found.extend(children.into_iter().map(|child| FixedElement {
+                child,
+                dom_order: fixed.dom_order,
+            }));
+        }
+        if found.is_empty() {
+            break;
+        }
+        level_start = nested.len();
+        nested.extend(found);
+    }
+    nested
+}
+
 /// Emits all captured `position: fixed` elements onto every non-blank page into `page_layers`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fixed_elements(
     pages: &[PageFragment],
     fixed_elements: &[FixedElement],
     page_layers: &mut [Vec<LayeredGroup>],
     explicit_links: &mut Vec<(usize, Rect, String, Option<StructNodeId>)>,
+    out_anchors: &mut Vec<(usize, String, Pt, Pt)>,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) {
@@ -587,6 +703,7 @@ pub(crate) fn emit_fixed_elements(
         return;
     }
 
+    let nested = drain_nested_fixed(fixed_elements);
     let cache_enabled = pages.len() > 1;
     let mut cache: std::collections::HashMap<FixedCacheKey, FixedCacheVal> =
         std::collections::HashMap::new();
@@ -608,7 +725,7 @@ pub(crate) fn emit_fixed_elements(
             bits(cb.width.raw()),
             bits(cb.height.raw()),
         );
-        for (fixed_idx, fixed) in fixed_elements.iter().enumerate() {
+        for (fixed_idx, fixed) in fixed_elements.iter().chain(&nested).enumerate() {
             let key = (
                 fixed_idx,
                 cb_key_base.0,
@@ -616,39 +733,49 @@ pub(crate) fn emit_fixed_elements(
                 cb_key_base.2,
                 cb_key_base.3,
             );
-            let (z_index, frags) = if rendered_first
-                && let Some((z, cached_frags, cached_links)) = cache.get(&key)
-            {
-                for (rect, href, sn) in cached_links {
-                    explicit_links.push((page_idx, *rect, href.clone(), *sn));
-                }
-                (*z, cached_frags.clone())
-            } else {
-                let (z_index, mut frags, outputs) =
-                    layout_out_of_flow_box(&fixed.child, cb, cb.x, cb.y, font_cx, layout_cx, None);
-                // On repeated pages after the first, tag fixed fragments as pagination artifacts for PDF/UA.
-                if rendered_first {
-                    mark_fragments_as_artifact(&mut frags, ArtifactKind::PaginationOther);
-                }
-                if cache_enabled {
-                    let mut artifact_frags = frags.clone();
-                    if !rendered_first {
-                        mark_fragments_as_artifact(
-                            &mut artifact_frags,
-                            ArtifactKind::PaginationOther,
-                        );
-                    }
-                    for (rect, href, sn) in &outputs.explicit_links {
+            let (z_index, frags) =
+                if rendered_first && let Some((z, cached_frags, cached_links)) = cache.get(&key) {
+                    for (rect, href, sn) in cached_links {
                         explicit_links.push((page_idx, *rect, href.clone(), *sn));
                     }
-                    cache.insert(key, (z_index, artifact_frags, outputs.explicit_links));
+                    (*z, cached_frags.clone())
                 } else {
-                    for (rect, href, sn) in outputs.explicit_links {
-                        explicit_links.push((page_idx, rect, href, sn));
+                    let (z_index, mut frags, outputs) = layout_nested_out_of_flow_box(
+                        &fixed.child,
+                        cb,
+                        cb.x,
+                        cb.y,
+                        font_cx,
+                        layout_cx,
+                        None,
+                    );
+                    // On repeated pages after the first, tag fixed fragments as pagination artifacts for PDF/UA.
+                    if rendered_first {
+                        mark_fragments_as_artifact(&mut frags, ArtifactKind::PaginationOther);
+                    } else {
+                        for (name, ax, ay) in outputs.anchors {
+                            out_anchors.push((page_idx, name, ax, ay));
+                        }
                     }
-                }
-                (z_index, frags)
-            };
+                    if cache_enabled {
+                        let mut artifact_frags = frags.clone();
+                        if !rendered_first {
+                            mark_fragments_as_artifact(
+                                &mut artifact_frags,
+                                ArtifactKind::PaginationOther,
+                            );
+                        }
+                        for (rect, href, sn) in &outputs.explicit_links {
+                            explicit_links.push((page_idx, *rect, href.clone(), *sn));
+                        }
+                        cache.insert(key, (z_index, artifact_frags, outputs.explicit_links));
+                    } else {
+                        for (rect, href, sn) in outputs.explicit_links {
+                            explicit_links.push((page_idx, rect, href, sn));
+                        }
+                    }
+                    (z_index, frags)
+                };
             if let Some(slot) = page_layers.get_mut(page_idx) {
                 slot.push(LayeredGroup {
                     z_index,

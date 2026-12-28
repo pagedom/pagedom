@@ -1239,6 +1239,7 @@ fn collect_missing_font_family_diagnostics(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn collect_box_overflow_diagnostics(layout: &LayoutDocument, collector: &DiagnosticCollector) {
     const OVERFLOW_EPSILON_PT: f32 = 1.0;
 
@@ -1246,8 +1247,26 @@ fn collect_box_overflow_diagnostics(layout: &LayoutDocument, collector: &Diagnos
         let content_right = page.style.size.width.raw() - page.style.margin.right.raw();
         let content_bottom = page.style.size.height.raw() - page.style.margin.bottom.raw();
         let mut clip_depth = 0usize;
+        let mut transform_stack: Vec<[f32; 6]> = Vec::new();
         let mut overflow_x = false;
         let mut overflow_y = false;
+
+        let apply_transform = |mat: [f32; 6], x: f32, y: f32| -> (f32, f32) {
+            (
+                mat[0] * x + mat[2] * y + mat[4],
+                mat[1] * x + mat[3] * y + mat[5],
+            )
+        };
+        let mul_mat = |a: [f32; 6], b: [f32; 6]| -> [f32; 6] {
+            [
+                a[0] * b[0] + a[2] * b[1],
+                a[1] * b[0] + a[3] * b[1],
+                a[0] * b[2] + a[2] * b[3],
+                a[1] * b[2] + a[3] * b[3],
+                a[0] * b[4] + a[2] * b[5] + a[4],
+                a[1] * b[4] + a[3] * b[5] + a[5],
+            ]
+        };
 
         for frag in &page.fragments {
             match &frag.kind {
@@ -1257,6 +1276,18 @@ fn collect_box_overflow_diagnostics(layout: &LayoutDocument, collector: &Diagnos
                 }
                 FragmentKind::PopClip => {
                     clip_depth = clip_depth.saturating_sub(1);
+                    continue;
+                }
+                FragmentKind::PushTransform(m) => {
+                    let combined = match transform_stack.last().copied() {
+                        Some(top) => mul_mat(top, *m),
+                        None => *m,
+                    };
+                    transform_stack.push(combined);
+                    continue;
+                }
+                FragmentKind::PopTransform => {
+                    transform_stack.pop();
                     continue;
                 }
                 FragmentKind::TextLine { .. } | FragmentKind::Image { .. } => {}
@@ -1282,24 +1313,50 @@ fn collect_box_overflow_diagnostics(layout: &LayoutDocument, collector: &Diagnos
                     .fold(frag.rect.width.raw(), f32::max),
                 _ => frag.rect.width.raw(),
             };
+            let (fx0, fy0, fx1, fy1) = if let Some(&m) = transform_stack.last() {
+                let x0 = frag.rect.x.raw();
+                let y0 = frag.rect.y.raw();
+                let x1 = x0 + effective_width;
+                let y1 = y0 + frag.rect.height.raw();
+                let corners = [
+                    apply_transform(m, x0, y0),
+                    apply_transform(m, x1, y0),
+                    apply_transform(m, x0, y1),
+                    apply_transform(m, x1, y1),
+                ];
+                let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+                let max_x = corners
+                    .iter()
+                    .map(|c| c.0)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+                let max_y = corners
+                    .iter()
+                    .map(|c| c.1)
+                    .fold(f32::NEG_INFINITY, f32::max);
+                (min_x, min_y, max_x, max_y)
+            } else {
+                (
+                    frag.rect.x.raw(),
+                    frag.rect.y.raw(),
+                    frag.rect.x.raw() + effective_width,
+                    frag.rect.y.raw() + frag.rect.height.raw(),
+                )
+            };
             // Ignore margin-box fragments that naturally sit outside the printable area.
             let content_left = page.style.margin.left.raw();
             let content_top = page.style.margin.top.raw();
-            if frag.rect.y.raw() < content_top - OVERFLOW_EPSILON_PT
-                || frag.rect.y.raw() > content_bottom + OVERFLOW_EPSILON_PT
+            if fy0 < content_top - OVERFLOW_EPSILON_PT || fy0 > content_bottom + OVERFLOW_EPSILON_PT
             {
                 continue;
             }
-            if frag.rect.x.raw() < content_left - OVERFLOW_EPSILON_PT
-                && frag.rect.x.raw() + effective_width <= content_left + OVERFLOW_EPSILON_PT
+            if fx0 < content_left - OVERFLOW_EPSILON_PT && fx1 <= content_left + OVERFLOW_EPSILON_PT
             {
                 continue;
             }
 
-            if !overflow_x
-                && frag.rect.x.raw() + effective_width > content_right + OVERFLOW_EPSILON_PT
-            {
-                let excess = frag.rect.x.raw() + effective_width - content_right;
+            if !overflow_x && fx1 > content_right + OVERFLOW_EPSILON_PT {
+                let excess = fx1 - content_right;
                 collector.push(Diagnostic::new(
                     DiagnosticSeverity::Warning,
                     DiagnosticCode::BoxOverflow,
@@ -1312,10 +1369,8 @@ fn collect_box_overflow_diagnostics(layout: &LayoutDocument, collector: &Diagnos
                 ));
                 overflow_x = true;
             }
-            if !overflow_y
-                && frag.rect.y.raw() + frag.rect.height.raw() > content_bottom + OVERFLOW_EPSILON_PT
-            {
-                let excess = frag.rect.y.raw() + frag.rect.height.raw() - content_bottom;
+            if !overflow_y && fy1 > content_bottom + OVERFLOW_EPSILON_PT {
+                let excess = fy1 - content_bottom;
                 collector.push(Diagnostic::new(
                     DiagnosticSeverity::Warning,
                     DiagnosticCode::BoxOverflow,
