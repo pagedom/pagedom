@@ -200,10 +200,13 @@ impl AttrSelector {
                 }
             }
             AttrOperator::Includes => {
-                if expected.is_empty() || expected.chars().any(char::is_whitespace) {
+                if expected.is_empty() || expected.chars().any(|c| c.is_ascii_whitespace()) {
                     return false;
                 }
-                actual.split_whitespace().any(|word| {
+                actual.split(|c: char| c.is_ascii_whitespace()).any(|word| {
+                    if word.is_empty() {
+                        return false;
+                    }
                     if ci {
                         word.eq_ignore_ascii_case(expected)
                     } else {
@@ -369,7 +372,7 @@ impl DomIndex {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompoundSelector {
     pub tag: Option<String>,
-    pub id: Option<String>,
+    pub ids: Vec<String>,
     pub classes: Vec<String>,
     pub attrs: Vec<AttrSelector>,
     pub pseudos: Vec<PseudoClass>,
@@ -379,7 +382,7 @@ impl CompoundSelector {
     fn is_empty(&self, saw_universal: bool) -> bool {
         !saw_universal
             && self.tag.is_none()
-            && self.id.is_none()
+            && self.ids.is_empty()
             && self.classes.is_empty()
             && self.attrs.is_empty()
             && self.pseudos.is_empty()
@@ -388,7 +391,7 @@ impl CompoundSelector {
     #[must_use]
     pub fn specificity(&self) -> Specificity {
         let mut spec = Specificity(
-            u16::from(self.id.is_some()),
+            self.ids.len().try_into().unwrap_or(u16::MAX),
             (self.classes.len() + self.attrs.len())
                 .try_into()
                 .unwrap_or(u16::MAX),
@@ -433,9 +436,7 @@ impl CompoundSelector {
         {
             return false;
         }
-        if let Some(id) = &self.id
-            && el.id() != Some(id.as_str())
-        {
+        if !self.ids.iter().all(|id| el.id() == Some(id.as_str())) {
             return false;
         }
         if !self.classes.iter().all(|c| el.has_class(c)) {
@@ -634,8 +635,8 @@ impl Selector {
     #[must_use]
     pub(crate) fn bucket_key(&self) -> BucketKey<'_> {
         let compound = self.rest.last().map_or(&self.first, |(_, c)| c);
-        if let Some(id) = compound.id.as_deref() {
-            BucketKey::Id(id)
+        if let Some(id) = compound.ids.first() {
+            BucketKey::Id(id.as_str())
         } else if let Some(cls) = compound.classes.first() {
             BucketKey::Class(cls.as_str())
         } else if let Some(tag) = compound.tag.as_deref() {
@@ -1270,19 +1271,31 @@ fn parse_compound_selector(
                 break;
             }
             Token::Delim('*') => {
-                if saw_universal || compound.tag.is_some() {
+                if saw_universal
+                    || compound.tag.is_some()
+                    || !compound.ids.is_empty()
+                    || !compound.classes.is_empty()
+                    || !compound.attrs.is_empty()
+                    || !compound.pseudos.is_empty()
+                {
                     return Err(CssParseError);
                 }
                 saw_universal = true;
             }
             Token::Ident(tag) => {
-                if saw_universal || compound.tag.is_some() {
+                if saw_universal
+                    || compound.tag.is_some()
+                    || !compound.ids.is_empty()
+                    || !compound.classes.is_empty()
+                    || !compound.attrs.is_empty()
+                    || !compound.pseudos.is_empty()
+                {
                     return Err(CssParseError);
                 }
                 compound.tag = Some(tag.to_ascii_lowercase());
             }
             Token::IDHash(id) => {
-                compound.id = Some(id.to_string());
+                compound.ids.push(id.to_string());
             }
             Token::Delim('.') => {
                 let Ok(Token::Ident(class_name)) = input.next_including_whitespace() else {
@@ -1761,5 +1774,46 @@ mod tests {
         assert!(!parse(r#"a[href$=""]"#)[0].matches(&doc, a1));
         assert!(!parse(r#"a[href*=""]"#)[0].matches(&doc, a1));
         assert!(!parse(r#"a[data-tags~=""]"#)[0].matches(&doc, a1));
+    }
+
+    #[test]
+    fn multiple_ids_specificity_grammar_and_ascii_whitespace() {
+        let doc = pagedom_dom::parse_html(
+            r#"<div id="b" data-tags="alpha&#xA0;beta">x</div><div id="hero">y</div>"#,
+        )
+        .unwrap();
+        let divs: Vec<_> = doc
+            .descendants(doc.root())
+            .filter(|&n| doc.element(n).is_some_and(|e| e.tag == "div"))
+            .collect();
+        let (div_b, div_hero) = (divs[0], divs[1]);
+
+        let try_parse = |s: &str| {
+            let mut input = ParserInput::new(s);
+            let mut parser = Parser::new(&mut input);
+            parse_selector_list(&mut parser)
+        };
+
+        // `#a#b` never matches an element whose id is only `b`.
+        let ab = parse("#a#b");
+        assert!(!ab[0].matches(&doc, div_b));
+        assert_eq!(ab[0].specificity, Specificity(2, 0, 0));
+
+        // `#hero#hero` matches `id="hero"` with specificity `(2, 0, 0)`.
+        let hh = parse("#hero#hero");
+        assert!(hh[0].matches(&doc, div_hero));
+        assert_eq!(hh[0].specificity, Specificity(2, 0, 0));
+
+        // Type/universal selectors are invalid after class/ID/attr/pseudo.
+        assert!(try_parse(".foo*").is_err());
+        assert!(try_parse("#a*").is_err());
+        assert!(try_parse("[a]div").is_err());
+        assert!(try_parse(":first-child*").is_err());
+        assert!(try_parse(".foo div").is_ok());
+
+        // NBSP (U+00A0) is NOT ASCII whitespace, so `~=` must not split on it.
+        assert!(!parse(r#"div[data-tags~="alpha"]"#)[0].matches(&doc, div_b));
+        assert!(!parse(r#"div[data-tags~="beta"]"#)[0].matches(&doc, div_b));
+        assert!(parse("div[data-tags~=\"alpha\u{00A0}beta\"]")[0].matches(&doc, div_b));
     }
 }

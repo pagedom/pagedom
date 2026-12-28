@@ -20,7 +20,7 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
 ### Wave 1 — Security, Stability & Correctness
 - [x] **Step 1:** Consolidate & harden asset, `data:` URI, and WOFF loading (`base_dir` traversal/UNC SSRF)
 - [x] **Step 2:** Crash, hang, DoS, finiteness & `x86_64`/`wasm32` determinism hardening
-- [ ] **Step 3:** CSS parser, selector & cascade spec fixes (+ unit tests for `values`/`visual`/`property`)
+- [x] **Step 3:** CSS parser, selector & cascade spec fixes (+ unit tests for `values`/`visual`/`property`)
 - [ ] **Step 4:** Layout, paint, PDF/UA, `Document`, CLI, Python & WASM correctness fixes
 
 ### Wave 2 — DRY Consolidation & Module Decomposition
@@ -103,11 +103,11 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
   - `crates/pagedom-css/src/parser.rs`, `selector.rs`, `cascade.rs`, `vars.rs`, `counter_style.rs`, `values.rs`, `visual.rs`, `modern.rs`, `property.rs`, `calc.rs`
   - `crates/pagedom-dom/src/lib.rs`, `crates/pagedom-dom/src/parser.rs`
 - **Tasks:**
-  - [ ] Fix `!important` across all 25+ affected properties by stripping trailing `!important` in `StyleDeclarationParser` before dispatching to `parse_property` (or stopping loops before `!`).
-  - [ ] Change `CompoundSelector.id: Option<String>` to `ids: Vec<String>` (fixing `#a#b` matching and `#hero#hero` specificity) and disallow type/universal selectors after class/ID/attr.
-  - [ ] Fix `parse_media_matches_print` for compound feature queries (`@media (min-width: ...) and (...)`) and `@import ... layer;`.
-  - [ ] Pass computed `layer_ranks` into `CounterStyleRegistry::from_rules` so nested `@layer a.b` ranks below `@layer a`.
-  - [ ] Fix cascade & variable bugs:
+  - [x] Fix `!important` across all 25+ affected properties by stripping trailing `!important` in `StyleDeclarationParser` before dispatching to `parse_property` (or stopping loops before `!`).
+  - [x] Change `CompoundSelector.id: Option<String>` to `ids: Vec<String>` (fixing `#a#b` matching and `#hero#hero` specificity) and disallow type/universal selectors after class/ID/attr.
+  - [x] Fix `parse_media_matches_print` for compound feature queries (`@media (min-width: ...) and (...)`) and `@import ... layer;`.
+  - [x] Pass computed `layer_ranks` into `CounterStyleRegistry::from_rules` so nested `@layer a.b` ranks below `@layer a`.
+  - [x] Fix cascade & variable bugs:
     - Update `root_font_size`/`root_line_height` before resolving `rem`/`rlh` on `<html>`.
     - Preserve absolute `line-height` length inheritance (`LineHeight::Number(f32) | LineHeight::Length(Pt)`) and handle `font-size: 0`.
     - Make cyclic CSS custom properties guaranteed-invalid even when a fallback exists (`vars.rs`).
@@ -115,7 +115,7 @@ Each step is scoped as **1 self-contained chat / PR** with clear boundaries, acc
     - Reset `background-clip`/`background-origin` in `background` shorthand (and fix multi-layer `repeat`), reset `line` in `text-decoration` shorthand.
     - Fix `CounterSystem::Additive` negative formatting, strictly decreasing weights (`w >= p`), reversed `pad`, and trailing garbage checks.
     - Fix dirty outer-state mutation inside failed `try_parse` in radial/conic gradients, trailing tokens in `minmax`/`repeat`/gradients, negative blur in `box-shadow`, negative `drop-shadow` unit variants, `calc` percentages in `bleed`/`column-width`, unary `+/-` before parens/fns in `calc`, `@property` comment/`!important` handling, `target-counters` separator, duplicate `page` size/orientation, and ASCII whitespace in `classes()`/`AttrOperator::Includes` + XML namespace preservation in `add_attrs_if_missing`.
-  - [ ] Add unit test suites (`#[cfg(test)]`) to `values.rs`, `visual.rs`, and `property.rs`.
+  - [x] Add unit test suites (`#[cfg(test)]`) to `values.rs`, `visual.rs`, and `property.rs`.
 - **Acceptance Criteria:**
   - Parameterized test verifying `!important` works across every supported CSS property.
   - All new unit tests pass under `cargo test --offline`.

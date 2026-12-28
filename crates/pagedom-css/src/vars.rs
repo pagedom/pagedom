@@ -118,47 +118,72 @@ fn scan_parser_for_var(input: &mut Parser<'_, '_>, depth: usize) -> bool {
     found
 }
 
-/// Consumes the remainder of a CSS declaration value, returning `(raw_value, important)`.
+/// Consumes the remainder of a CSS declaration value as a borrowed slice, returning
+/// `(raw_value, important)`.
 ///
 /// Strips a trailing top-level `!important` flag if present while preserving all
 /// original tokens, comments/whitespace structure, and nested blocks.
 #[must_use]
-pub(crate) fn consume_raw_value_with_important(input: &mut Parser<'_, '_>) -> (String, bool) {
+pub(crate) fn slice_raw_value_with_important<'i>(input: &mut Parser<'i, '_>) -> (&'i str, bool) {
     input.skip_whitespace();
     let start = input.position();
     let mut last_bang_pos: Option<cssparser::SourcePosition> = None;
     let mut is_important = false;
 
     loop {
+        input.skip_whitespace();
         let before = input.position();
         let Ok(token) = input.next().cloned() else {
             break;
         };
-        if matches!(token, Token::Delim('!')) {
-            let after_bang = input.state();
-            if input
-                .try_parse(|p| {
-                    p.expect_ident_matching("important")?;
-                    p.skip_whitespace();
-                    if p.is_exhausted() {
-                        Ok(())
-                    } else {
-                        Err(p.new_custom_error::<_, ()>(()))
-                    }
-                })
-                .is_ok()
-            {
-                last_bang_pos = Some(before);
-                is_important = true;
-                break;
+        match token {
+            Token::Delim('!') => {
+                let after_bang = input.state();
+                if input
+                    .try_parse(|p| {
+                        p.expect_ident_matching("important")?;
+                        p.skip_whitespace();
+                        if p.is_exhausted() {
+                            Ok(())
+                        } else {
+                            Err(p.new_custom_error::<_, ()>(()))
+                        }
+                    })
+                    .is_ok()
+                {
+                    last_bang_pos = Some(before);
+                    is_important = true;
+                    break;
+                }
+                input.reset(&after_bang);
             }
-            input.reset(&after_bang);
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                // Consume the balanced block so the next iteration's `before`
+                // points past the closing delimiter rather than inside the block.
+                let _ = input.parse_nested_block(|nested| {
+                    while nested.next().is_ok() {}
+                    Ok::<(), cssparser::ParseError<'_, ()>>(())
+                });
+            }
+            _ => {}
         }
     }
 
     let end = last_bang_pos.unwrap_or_else(|| input.position());
-    let raw = input.slice(start..end).trim().to_string();
-    (raw, is_important)
+    (input.slice(start..end).trim(), is_important)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpandError {
+    /// Non-cyclic failure (undefined variable, malformed `var()`, depth/size limit).
+    Invalid,
+    /// Active cycle hitting `visiting[root_idx]`. Frames strictly inside the cycle
+    /// (`my_idx > root_idx`) must NOT evaluate their own fallbacks and must propagate
+    /// `Cycle(root_idx)` up to the cycle root, making every cyclic variable guaranteed-invalid.
+    Cycle(usize),
 }
 
 /// Substitutes all `var(--name [, fallback])` references in `raw` using `vars`.
@@ -173,7 +198,7 @@ pub(crate) fn substitute_vars(raw: &str, vars: &HashMap<String, String>) -> Opti
     }
     let mut visiting = Vec::new();
     let mut out = String::with_capacity(raw.len());
-    expand_slice(raw, vars, &mut visiting, 0, &mut out)?;
+    expand_slice(raw, vars, &mut visiting, 0, &mut out).ok()?;
     Some(out)
 }
 
@@ -183,12 +208,12 @@ fn expand_slice(
     visiting: &mut Vec<String>,
     depth: usize,
     out: &mut String,
-) -> Option<()> {
+) -> Result<(), ExpandError> {
     if depth >= MAX_VAR_DEPTH {
-        return None;
+        return Err(ExpandError::Invalid);
     }
     if !slice_might_contain_var(raw) {
-        return push_bounded(out, raw);
+        return push_bounded(out, raw).ok_or(ExpandError::Invalid);
     }
 
     let mut input = ParserInput::new(raw);
@@ -204,7 +229,8 @@ fn expand_slice(
         match token {
             Token::Function(ref name) if name.eq_ignore_ascii_case("var") => {
                 // Flush everything before this `var(...)`.
-                push_bounded(out, parser.slice(copied_until..before))?;
+                push_bounded(out, parser.slice(copied_until..before))
+                    .ok_or(ExpandError::Invalid)?;
 
                 let var_result: Result<(String, Option<&str>), cssparser::ParseError<'_, ()>> =
                     parser.parse_nested_block(|args| {
@@ -226,7 +252,7 @@ fn expand_slice(
                         Ok((prop_name, fallback))
                     });
 
-                let (prop_name, fallback) = var_result.ok()?;
+                let (prop_name, fallback) = var_result.map_err(|_| ExpandError::Invalid)?;
                 expand_var_call(&prop_name, fallback, vars, visiting, depth, out)?;
                 copied_until = parser.position();
             }
@@ -243,10 +269,12 @@ fn expand_slice(
                 if let Some(inner_raw) = inner_opt
                     && slice_might_contain_var(inner_raw)
                 {
-                    push_bounded(out, parser.slice(copied_until..before))?;
-                    push_bounded(out, parser.slice(before..after_open))?;
+                    push_bounded(out, parser.slice(copied_until..before))
+                        .ok_or(ExpandError::Invalid)?;
+                    push_bounded(out, parser.slice(before..after_open))
+                        .ok_or(ExpandError::Invalid)?;
                     expand_slice(inner_raw, vars, visiting, depth + 1, out)?;
-                    push_bounded(out, ")")?;
+                    push_bounded(out, ")").ok_or(ExpandError::Invalid)?;
                     copied_until = parser.position();
                 }
             }
@@ -267,10 +295,11 @@ fn expand_slice(
                 if let Some(inner_raw) = inner_opt
                     && slice_might_contain_var(inner_raw)
                 {
-                    push_bounded(out, parser.slice(copied_until..before))?;
-                    push_bounded(out, open_ch)?;
+                    push_bounded(out, parser.slice(copied_until..before))
+                        .ok_or(ExpandError::Invalid)?;
+                    push_bounded(out, open_ch).ok_or(ExpandError::Invalid)?;
                     expand_slice(inner_raw, vars, visiting, depth + 1, out)?;
-                    push_bounded(out, close_ch)?;
+                    push_bounded(out, close_ch).ok_or(ExpandError::Invalid)?;
                     copied_until = parser.position();
                 }
             }
@@ -278,8 +307,7 @@ fn expand_slice(
         }
     }
 
-    push_bounded(out, parser.slice_from(copied_until))?;
-    Some(())
+    push_bounded(out, parser.slice_from(copied_until)).ok_or(ExpandError::Invalid)
 }
 
 fn expand_var_call(
@@ -289,26 +317,41 @@ fn expand_var_call(
     visiting: &mut Vec<String>,
     depth: usize,
     out: &mut String,
-) -> Option<()> {
-    if let Some(value) = vars.get(prop_name)
-        && !visiting.iter().any(|v| v == prop_name)
-    {
+) -> Result<(), ExpandError> {
+    if let Some(cycle_idx) = visiting.iter().position(|v| v == prop_name) {
+        return Err(ExpandError::Cycle(cycle_idx));
+    }
+
+    if let Some(value) = vars.get(prop_name) {
+        let my_idx = visiting.len();
         visiting.push(prop_name.to_string());
         let checkpoint = out.len();
-        let ok = expand_slice(value, vars, visiting, depth + 1, out).is_some();
+        let res = expand_slice(value, vars, visiting, depth + 1, out);
         visiting.pop();
-        if ok {
-            return Some(());
+        match res {
+            Ok(()) => return Ok(()),
+            Err(ExpandError::Cycle(root_idx)) => {
+                out.truncate(checkpoint);
+                if root_idx < my_idx {
+                    // Strictly inside the cycle: do NOT fall back; propagate so every
+                    // variable participating in the cycle becomes guaranteed-invalid.
+                    return Err(ExpandError::Cycle(root_idx));
+                }
+                // `root_idx == my_idx`: this cyclic variable itself is guaranteed-invalid;
+                // a non-cyclic caller may still use its own fallback.
+            }
+            Err(ExpandError::Invalid) => {
+                // Referenced variable failed non-cyclically (e.g. undefined nested var);
+                // roll back partial output and try fallback.
+                out.truncate(checkpoint);
+            }
         }
-        // Referenced variable failed (e.g., indirect cycle or undefined nested var);
-        // roll back partial output and try fallback.
-        out.truncate(checkpoint);
     }
 
     if let Some(fb) = fallback {
         expand_slice(fb.trim(), vars, visiting, depth + 1, out)
     } else {
-        None
+        Err(ExpandError::Invalid)
     }
 }
 
@@ -363,6 +406,32 @@ mod tests {
         assert_eq!(
             substitute_vars("var(--a, 12pt)", &cyclic).as_deref(),
             Some("12pt")
+        );
+
+        // Indirect cycle with fallbacks inside the cycle: both `--a` and `--b`
+        // are guaranteed-invalid (inner fallbacks MUST NOT break the cycle).
+        let mut cyclic_fb = HashMap::new();
+        cyclic_fb.insert("--a".to_string(), "var(--b, 1pt)".to_string());
+        cyclic_fb.insert("--b".to_string(), "var(--a, 2pt)".to_string());
+        cyclic_fb.insert("--c".to_string(), "var(--a, 12pt)".to_string());
+        assert!(substitute_vars("var(--a)", &cyclic_fb).is_none());
+        assert!(substitute_vars("var(--b)", &cyclic_fb).is_none());
+        assert_eq!(
+            substitute_vars("var(--a, 12pt)", &cyclic_fb).as_deref(),
+            Some("12pt")
+        );
+        assert_eq!(
+            substitute_vars("var(--c)", &cyclic_fb).as_deref(),
+            Some("12pt")
+        );
+
+        // Direct self-cycle with inner fallback.
+        let mut self_cycle = HashMap::new();
+        self_cycle.insert("--self".to_string(), "var(--self, 99pt)".to_string());
+        assert!(substitute_vars("var(--self)", &self_cycle).is_none());
+        assert_eq!(
+            substitute_vars("var(--self, 5pt)", &self_cycle).as_deref(),
+            Some("5pt")
         );
 
         let mut bomb = HashMap::new();

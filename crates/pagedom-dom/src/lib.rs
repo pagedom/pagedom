@@ -71,11 +71,12 @@ impl ElementData {
         self.attr("style")
     }
 
-    /// Returns an iterator over whitespace-separated CSS class names.
+    /// Returns an iterator over ASCII whitespace-separated CSS class names.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
-        self.attr("class")
-            .into_iter()
-            .flat_map(str::split_whitespace)
+        self.attr("class").into_iter().flat_map(|s| {
+            s.split(|c: char| c.is_ascii_whitespace())
+                .filter(|cls| !cls.is_empty())
+        })
     }
 
     /// Returns `true` if the element carries the exact CSS class name.
@@ -928,5 +929,32 @@ mod tests {
         let xml = doc.serialize_svg(svg, None);
         assert!(xml.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg"><g>"#));
         assert!(xml.ends_with("</g></svg>"));
+    }
+
+    #[test]
+    fn classes_splits_only_on_ascii_whitespace() {
+        let el = ElementData {
+            tag: "div".to_string(),
+            attrs: vec![Attribute {
+                name: "class".to_string(),
+                value: "foo\u{00A0}bar\tbaz\nqux".to_string(),
+            }],
+        };
+        let classes: Vec<&str> = el.classes().collect();
+        assert_eq!(classes, vec!["foo\u{00A0}bar", "baz", "qux"]);
+    }
+
+    #[test]
+    fn add_attrs_if_missing_preserves_xml_prefix() {
+        // Trigger `add_attrs_if_missing` via html5ever on foreign SVG/XML content with `xlink:href`.
+        let doc = parse_html(
+            r##"<svg xmlns:xlink="http://www.w3.org/1999/xlink"><use xlink:href="#a"/></svg>"##,
+        )
+        .unwrap();
+        let use_id = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "use"))
+            .unwrap();
+        assert_eq!(doc.element(use_id).unwrap().attr("xlink:href"), Some("#a"));
     }
 }

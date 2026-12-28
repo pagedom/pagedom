@@ -760,7 +760,7 @@ impl PreparedInline {
             },
         ] = items
             && style.font_size.raw().to_bits() == block_style.font_size.raw().to_bits()
-            && style.line_height.to_bits() == block_style.line_height.to_bits()
+            && style.line_height.eq_bits(block_style.line_height)
             && style.font_weight == block_style.font_weight
             && style.font_style == block_style.font_style
             && style.font_family == block_style.font_family
@@ -1472,7 +1472,7 @@ impl PreparedInline {
         self.layout
             .set_alignment(Alignment::Left, AlignmentOptions::default());
 
-        let est_line_h = (block_style.font_size.raw() * block_style.line_height).max(1.0);
+        let est_line_h = block_style.resolved_line_height().raw().max(1.0);
         let min_usable_w = (block_style.font_size.raw() * 1.5).max(12.0).min(full_w);
 
         let mut y = start_y;
@@ -1946,7 +1946,10 @@ fn make_text_style<'a, 'b>(
         },
         font_features,
         font_variations,
-        line_height: LineHeight::FontSizeRelative(style.line_height.max(0.5)),
+        line_height: match style.line_height {
+            pagedom_css::LineHeight::Number(n) => LineHeight::FontSizeRelative(n.max(0.5)),
+            pagedom_css::LineHeight::Length(pt) => LineHeight::Absolute(pt.raw().max(0.0)),
+        },
         letter_spacing: style.letter_spacing.raw(),
         word_spacing: style.word_spacing.raw(),
         locale,

@@ -15,8 +15,8 @@ use crate::modern::{
     parse_page_marks,
 };
 use crate::parser::{
-    Declaration, FontFaceRule, PageRule, Property, Stylesheet, parse_inline_declarations,
-    parse_property_from_str, parse_stylesheet,
+    Declaration, FontFaceRule, PageGeometryValue, PageRule, Property, Stylesheet,
+    parse_inline_declarations, parse_property_from_str, parse_stylesheet,
 };
 use crate::selector::{BucketKey, DomIndex, PseudoElement, Specificity};
 use crate::values::{
@@ -35,7 +35,7 @@ use crate::visual::{
 use crate::{
     BorderSide, BorderStyle, Borders, CalcSize, Color, ComputedStyle, ContentValue, CornerRadii,
     Direction, Display, Edges, FloatMode, GridTrackBreadth, GridTrackEntry, GridTrackSize,
-    InsetValue, MarginBoxKind, PageStyle, Pt, SizeValue, UnicodeBidi,
+    InsetValue, LineHeight, MarginBoxKind, PageStyle, Pt, SizeValue, UnicodeBidi,
 };
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
@@ -197,7 +197,7 @@ struct ContainerCache {
 /// Sub-layers (`a.b`) rank strictly before direct rules in their parent (`a`),
 /// and earlier siblings rank before later siblings. Lower rank = weaker normal layer
 /// (and stronger `!important` layer).
-fn compute_layer_ranks(declared_layers: &[String]) -> HashMap<String, usize> {
+pub(crate) fn compute_layer_ranks(declared_layers: &[String]) -> HashMap<String, usize> {
     #[derive(Default)]
     struct LayerNode {
         children: Vec<(String, usize)>,
@@ -555,7 +555,7 @@ impl ContainerEvalContext<'_> {
                     return false;
                 };
                 let em = st.font_size;
-                let lh = Pt(st.font_size.raw() * st.line_height);
+                let lh = st.resolved_line_height();
                 let units = UnitContext {
                     em,
                     rem: self.rem,
@@ -665,6 +665,8 @@ fn resolve_pseudo_bucket_style(
         parent_vars,
         reg_opt,
         registered_defaults,
+        false,
+        None,
     );
     Some(ps)
 }
@@ -745,7 +747,7 @@ fn resolve_styles_inner(
     let mut style_slots: Vec<Option<Arc<ComputedStyle>>> = vec![None; doc.len()];
     let mut custom_vars: Vec<Option<Arc<HashMap<String, String>>>> = vec![None; doc.len()];
     let mut root_font_size = Pt(12.0);
-    let mut root_line_height = Pt(default_root.font_size.raw() * default_root.line_height);
+    let mut root_line_height = default_root.resolved_line_height();
     let mut root_vars: Option<Arc<HashMap<String, String>>> = None;
 
     // Pre-compute the base `@page` content area so `vw`/`vh`/`vmin`/`vmax` resolve against
@@ -781,8 +783,7 @@ fn resolve_styles_inner(
             .unwrap_or(&default_root);
         let parent_style_ref = parent_arc.as_ref();
         let parent_font_size = parent_style_ref.font_size;
-        let parent_line_height =
-            Pt(parent_style_ref.font_size.raw() * parent_style_ref.line_height);
+        let parent_line_height = parent_style_ref.resolved_line_height();
         let parent_vars = parent_idx.and_then(|p| custom_vars[p].clone());
         let cascade_units = CascadeUnits {
             parent_em: parent_font_size,
@@ -797,6 +798,7 @@ fn resolve_styles_inner(
             NodeData::Element(el) => {
                 let mut computed = inherit_from(parent_style_ref);
                 apply_html_bidi_and_lang_hints(el, &mut computed);
+                let is_root = doc.get(node_id).parent == Some(doc.root());
                 let node_vars = if let Some(matched) = &matched_all[node_id.index()] {
                     apply_declarations_with_registry(
                         &mut computed,
@@ -805,6 +807,8 @@ fn resolve_styles_inner(
                         parent_vars,
                         reg_opt,
                         root_registered_defaults.as_ref(),
+                        is_root,
+                        None,
                     )
                 } else if let Some(reg) = reg_opt {
                     Some(inherit_vars_with_registry(
@@ -819,9 +823,9 @@ fn resolve_styles_inner(
                 if computed.float_mode == FloatMode::Footnote {
                     any_footnote = true;
                 }
-                if el.tag.eq_ignore_ascii_case("html") {
+                if is_root {
                     root_font_size = computed.font_size;
-                    root_line_height = Pt(computed.font_size.raw() * computed.line_height);
+                    root_line_height = computed.resolved_line_height();
                     root_vars.clone_from(&node_vars);
                 }
                 style_slots[node_id.index()] = Some(Arc::new(computed));
@@ -885,7 +889,7 @@ fn resolve_styles_inner(
             let parent_vars = custom_vars[idx].clone();
             let parent_units = CascadeUnits {
                 parent_em: parent_style.font_size,
-                parent_lh: Pt(parent_style.font_size.raw() * parent_style.line_height),
+                parent_lh: parent_style.resolved_line_height(),
                 rem: root_font_size,
                 rlh: root_line_height,
                 vw_100: viewport_width,
@@ -992,7 +996,7 @@ fn resolve_styles_inner(
                     .map_or(parent_style, |p| styles[p.index()].as_ref());
                 let call_units = CascadeUnits {
                     parent_em: call_base_style.font_size,
-                    parent_lh: Pt(call_base_style.font_size.raw() * call_base_style.line_height),
+                    parent_lh: call_base_style.resolved_line_height(),
                     rem: root_font_size,
                     rlh: root_line_height,
                     vw_100: viewport_width,
@@ -1131,6 +1135,9 @@ fn resolve_styles_inner(
         None
     };
 
+    let counter_styles =
+        crate::CounterStyleRegistry::from_rules(&author_sheet.counter_styles, &layer_ranks_owned);
+
     StyleTree {
         page,
         first_page,
@@ -1138,10 +1145,7 @@ fn resolve_styles_inner(
         page_rules: author_sheet.page_rules.clone(),
         layer_ranks: layer_ranks_owned,
         font_faces: author_sheet.font_faces.clone(),
-        counter_styles: crate::CounterStyleRegistry::from_rules(
-            &author_sheet.counter_styles,
-            &author_sheet.layers,
-        ),
+        counter_styles,
         properties: property_registry,
         root_font_size,
         root_line_height,
@@ -1187,9 +1191,22 @@ fn resolve_base_page_geometry(
     let mut base = default_page;
     let mut base_bleed = PageBleed::Auto;
     let mut base_marks = PageMarks::NONE;
-    for (_, _, rule) in matching_base {
-        apply_page_rule(&mut base, &mut base_bleed, &mut base_marks, rule);
-    }
+    let matched_slice: Vec<MatchedPageGeom<'_>> = matching_base
+        .into_iter()
+        .map(|(layer_rank, order, rule)| MatchedPageGeom {
+            layer_rank,
+            spec: (0, 0, 0),
+            order,
+            rule,
+        })
+        .collect();
+    apply_page_geometry_decls(
+        &matched_slice,
+        &mut base,
+        &mut base_bleed,
+        &mut base_marks,
+        None,
+    );
     base
 }
 
@@ -1225,18 +1242,22 @@ fn resolve_page_styles(
     let mut base = default_page;
     let mut base_bleed = PageBleed::Auto;
     let mut base_marks = PageMarks::NONE;
-    for (_, _, rule) in matching_base {
-        apply_page_rule(&mut base, &mut base_bleed, &mut base_marks, rule);
-        if let Some(vars) = base_vars {
-            apply_page_deferred_vars(
-                &mut base,
-                &mut base_bleed,
-                &mut base_marks,
-                &rule.declarations,
-                vars,
-            );
-        }
-    }
+    let matched_slice: Vec<MatchedPageGeom<'_>> = matching_base
+        .into_iter()
+        .map(|(layer_rank, order, rule)| MatchedPageGeom {
+            layer_rank,
+            spec: (0, 0, 0),
+            order,
+            rule,
+        })
+        .collect();
+    apply_page_geometry_decls(
+        &matched_slice,
+        &mut base,
+        &mut base_bleed,
+        &mut base_marks,
+        base_vars.map(Arc::as_ref),
+    );
 
     let first_resolved = resolve_page_for(
         page_rules,
@@ -1327,7 +1348,7 @@ fn resolve_page_for(
                     origin,
                     layer_priority,
                     specificity: mapped_spec,
-                    rule_order,
+                    rule_order: (rule_order, 0),
                     decl_order,
                 },
                 property: OwnedOrRef::Ref(&decl.property),
@@ -1339,7 +1360,7 @@ fn resolve_page_for(
     let mut page_ctx_style = inherit_from(base_doc_style);
     let initial_page_units = CascadeUnits {
         parent_em: base_doc_style.font_size,
-        parent_lh: Pt(base_doc_style.font_size.raw() * base_doc_style.line_height),
+        parent_lh: base_doc_style.resolved_line_height(),
         rem: root_font_size,
         rlh: root_line_height,
         vw_100: page.content_width(),
@@ -1352,21 +1373,51 @@ fn resolve_page_for(
         base_vars.cloned(),
         registry,
         None,
+        false,
+        None,
     );
-    // Apply literal descriptors and deferred `var()` descriptors per rule in sorted
-    // `(layer_rank, specificity, rule_order)` order so an earlier `var()` never
-    // overrides a later literal descriptor.
-    for m in &matching {
-        apply_page_rule(&mut page, &mut bleed, &mut marks, m.rule);
-        if let Some(vars) = page_vars.as_deref() {
-            apply_page_deferred_vars(
-                &mut page,
-                &mut bleed,
-                &mut marks,
-                &m.rule.declarations,
-                vars,
-            );
-        }
+    // Apply `@page` geometry descriptors (literal and deferred `var()`) in full cascade
+    // order (origin/!important, layer, specificity, rule order, declaration order).
+    let matched_geom: Vec<MatchedPageGeom<'_>> = matching
+        .iter()
+        .map(|m| MatchedPageGeom {
+            layer_rank: m.layer_rank,
+            spec: m.spec,
+            order: m.order,
+            rule: m.rule,
+        })
+        .collect();
+    apply_page_geometry_decls(
+        &matched_geom,
+        &mut page,
+        &mut bleed,
+        &mut marks,
+        page_vars.as_deref(),
+    );
+    // Re-resolve `@page` style declarations against the resolved `@page` viewport dimensions
+    // so `vw`/`vh`/`vmin`/`vmax` see the final `size:` and `margin:` values.
+    let page_units = CascadeUnits {
+        parent_em: base_doc_style.font_size,
+        parent_lh: base_doc_style.resolved_line_height(),
+        rem: root_font_size,
+        rlh: root_line_height,
+        vw_100: page.content_width(),
+        vh_100: page.content_height(),
+    };
+    if page.content_width() != initial_page_units.vw_100
+        || page.content_height() != initial_page_units.vh_100
+    {
+        page_ctx_style = inherit_from(base_doc_style);
+        let _ = apply_declarations_with_registry(
+            &mut page_ctx_style,
+            &page_ordered_decls,
+            page_units,
+            base_vars.cloned(),
+            registry,
+            None,
+            false,
+            None,
+        );
     }
 
     let page_counter_reset = page_ctx_style
@@ -1407,7 +1458,7 @@ fn resolve_page_for(
                     origin,
                     layer_priority,
                     specificity: mapped_spec,
-                    rule_order,
+                    rule_order: (rule_order, 0),
                     decl_order,
                 },
                 property: OwnedOrRef::Ref(&decl.property),
@@ -1417,22 +1468,9 @@ fn resolve_page_for(
     if !fn_decls.is_empty() {
         fn_decls.sort_by_key(|d| d.key);
         let default_border = footnote_area.borders.top;
-        let has_border_override = fn_decls.iter().any(|d| {
-            matches!(
-                d.property.as_ref(),
-                Property::Border(_)
-                    | Property::BorderTop(_)
-                    | Property::BorderStyle(_)
-                    | Property::BorderTopStyle(_)
-                    | Property::BorderWidth(_)
-                    | Property::BorderTopWidth(_)
-                    | Property::BorderColor(_)
-                    | Property::BorderTopColor(_)
-            )
-        });
         let fn_units = CascadeUnits {
             parent_em: page_ctx_style.font_size,
-            parent_lh: Pt(page_ctx_style.font_size.raw() * page_ctx_style.line_height),
+            parent_lh: page_ctx_style.resolved_line_height(),
             rem: root_font_size,
             rlh: root_line_height,
             vw_100: page.content_width(),
@@ -1445,10 +1483,9 @@ fn resolve_page_for(
             page_vars.clone(),
             registry,
             None,
+            false,
+            Some(default_border),
         );
-        if !has_border_override {
-            footnote_area.borders.top = default_border;
-        }
     }
 
     // Resolve each of the 16 margin boxes that has at least one matching rule.
@@ -1472,7 +1509,7 @@ fn resolve_page_for(
                             origin,
                             layer_priority,
                             specificity: mapped_spec,
-                            rule_order: rule_order * 64 + mb_idx,
+                            rule_order: (rule_order, mb_idx),
                             decl_order,
                         },
                         property: OwnedOrRef::Ref(&decl.property),
@@ -1493,7 +1530,7 @@ fn resolve_page_for(
         }
         let mb_units = CascadeUnits {
             parent_em: page_ctx_style.font_size,
-            parent_lh: Pt(page_ctx_style.font_size.raw() * page_ctx_style.line_height),
+            parent_lh: page_ctx_style.resolved_line_height(),
             rem: root_font_size,
             rlh: root_line_height,
             vw_100: page.content_width(),
@@ -1505,6 +1542,8 @@ fn resolve_page_for(
             mb_units,
             page_vars.clone(),
             registry,
+            None,
+            false,
             None,
         );
 
@@ -1533,122 +1572,163 @@ fn resolve_page_for(
     }
 }
 
-fn apply_page_rule(
+struct MatchedPageGeom<'a> {
+    layer_rank: usize,
+    spec: (u16, u16, u16),
+    order: usize,
+    rule: &'a PageRule,
+}
+
+fn apply_page_geometry_decls(
+    matching: &[MatchedPageGeom<'_>],
     page: &mut PageStyle,
     bleed: &mut PageBleed,
     marks: &mut PageMarks,
-    rule: &PageRule,
+    vars: Option<&HashMap<String, String>>,
 ) {
-    if let Some(size) = rule.size {
-        page.size = size;
+    let mut ordered: Vec<(CascadeKey, &PageGeometryValue)> = Vec::new();
+    for m in matching {
+        let (layer_rank, spec, rule_order, rule) = (m.layer_rank, m.spec, m.order, m.rule);
+        let mapped_spec = Specificity(spec.0, spec.1, spec.2);
+        for (decl_order, decl) in rule.geometry_decls.iter().enumerate() {
+            let (origin, layer_priority) = author_origin_and_layer(
+                decl.important,
+                (layer_rank != usize::MAX).then_some(layer_rank),
+            );
+            ordered.push((
+                CascadeKey {
+                    origin,
+                    layer_priority,
+                    specificity: mapped_spec,
+                    rule_order: (rule_order, 0),
+                    decl_order,
+                },
+                &decl.value,
+            ));
+        }
     }
-    if let Some(len) = rule.margin_top.as_ref().and_then(Length::resolve_absolute) {
-        page.margin.top = len;
-    }
-    if let Some(len) = rule
-        .margin_right
-        .as_ref()
-        .and_then(Length::resolve_absolute)
-    {
-        page.margin.right = len;
-    }
-    if let Some(len) = rule
-        .margin_bottom
-        .as_ref()
-        .and_then(Length::resolve_absolute)
-    {
-        page.margin.bottom = len;
-    }
-    if let Some(len) = rule.margin_left.as_ref().and_then(Length::resolve_absolute) {
-        page.margin.left = len;
-    }
-    if let Some(raw_bleed) = &rule.bleed {
-        *bleed = match raw_bleed {
-            RawPageBleed::Auto => PageBleed::Auto,
-            RawPageBleed::Length(len) => len.resolve_absolute().map_or(*bleed, PageBleed::Length),
-        };
-    }
-    if let Some(m) = rule.marks {
-        *marks = m;
+    ordered.sort_by_key(|(key, _)| *key);
+    for (_, value) in ordered {
+        match value {
+            PageGeometryValue::Size(sz) => page.size = *sz,
+            PageGeometryValue::Margin(b) => {
+                if let Some(v) = b.top.resolve_absolute() {
+                    page.margin.top = v;
+                }
+                if let Some(v) = b.right.resolve_absolute() {
+                    page.margin.right = v;
+                }
+                if let Some(v) = b.bottom.resolve_absolute() {
+                    page.margin.bottom = v;
+                }
+                if let Some(v) = b.left.resolve_absolute() {
+                    page.margin.left = v;
+                }
+            }
+            PageGeometryValue::MarginTop(len) => {
+                if let Some(v) = len.resolve_absolute() {
+                    page.margin.top = v;
+                }
+            }
+            PageGeometryValue::MarginRight(len) => {
+                if let Some(v) = len.resolve_absolute() {
+                    page.margin.right = v;
+                }
+            }
+            PageGeometryValue::MarginBottom(len) => {
+                if let Some(v) = len.resolve_absolute() {
+                    page.margin.bottom = v;
+                }
+            }
+            PageGeometryValue::MarginLeft(len) => {
+                if let Some(v) = len.resolve_absolute() {
+                    page.margin.left = v;
+                }
+            }
+            PageGeometryValue::Bleed(raw_b) => {
+                *bleed = match raw_b {
+                    RawPageBleed::Auto => PageBleed::Auto,
+                    RawPageBleed::Length(len) => {
+                        len.resolve_absolute().map_or(*bleed, PageBleed::Length)
+                    }
+                };
+            }
+            PageGeometryValue::Marks(m) => *marks = *m,
+            PageGeometryValue::DeferredVar { name, raw_value } => {
+                if let Some(vars) = vars
+                    && let Some(expanded) = substitute_vars(raw_value, vars)
+                {
+                    apply_page_deferred_var_entry(page, bleed, marks, name, &expanded);
+                }
+            }
+        }
     }
 }
 
-fn apply_page_deferred_vars(
+fn apply_page_deferred_var_entry(
     page: &mut PageStyle,
     bleed: &mut PageBleed,
     marks: &mut PageMarks,
-    declarations: &[Declaration],
-    vars: &HashMap<String, String>,
+    name: &str,
+    expanded: &str,
 ) {
-    for decl in declarations {
-        let Property::DeferredVar { name, raw_value } = &decl.property else {
-            continue;
-        };
-        let Some(expanded) = substitute_vars(raw_value, vars) else {
-            continue;
-        };
-        let mut input = ParserInput::new(&expanded);
-        let mut parser = Parser::new(&mut input);
-        if name == "size" {
-            if let Ok(sz) = parse_page_size(&mut parser) {
-                parser.skip_whitespace();
-                if parser.is_exhausted() {
-                    page.size = sz;
-                }
-            }
-        } else if name == "bleed" {
-            if let Ok(raw_b) = parse_page_bleed(&mut parser) {
-                parser.skip_whitespace();
-                if parser.is_exhausted() {
-                    *bleed = match raw_b {
-                        RawPageBleed::Auto => PageBleed::Auto,
-                        RawPageBleed::Length(len) => {
-                            len.resolve_absolute().map_or(*bleed, PageBleed::Length)
-                        }
-                    };
-                }
-            }
-        } else if name == "marks" {
-            if let Ok(m) = parse_page_marks(&mut parser) {
-                parser.skip_whitespace();
-                if parser.is_exhausted() {
-                    *marks = m;
-                }
-            }
-        } else if name == "margin" {
-            if let Ok(b) = parse_box_shorthand(&mut parser, false) {
-                parser.skip_whitespace();
-                if parser.is_exhausted() {
-                    if let Some(v) = b.top.resolve_absolute() {
-                        page.margin.top = v;
-                    }
-                    if let Some(v) = b.right.resolve_absolute() {
-                        page.margin.right = v;
-                    }
-                    if let Some(v) = b.bottom.resolve_absolute() {
-                        page.margin.bottom = v;
-                    }
-                    if let Some(v) = b.left.resolve_absolute() {
-                        page.margin.left = v;
-                    }
-                }
-            }
-        } else if matches!(
-            name.as_str(),
-            "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
-        ) && let Ok(len) = parse_length(&mut parser)
-        {
+    let mut input = ParserInput::new(expanded);
+    let mut parser = Parser::new(&mut input);
+    if name == "size" {
+        if let Ok(sz) = parse_page_size(&mut parser) {
             parser.skip_whitespace();
-            if parser.is_exhausted()
-                && let Some(pt) = len.resolve_absolute()
-            {
-                match name.as_str() {
-                    "margin-top" => page.margin.top = pt,
-                    "margin-right" => page.margin.right = pt,
-                    "margin-bottom" => page.margin.bottom = pt,
-                    "margin-left" => page.margin.left = pt,
-                    _ => {}
+            if parser.is_exhausted() {
+                page.size = sz;
+            }
+        }
+    } else if name == "bleed" {
+        if let Ok(raw_b) = parse_page_bleed(&mut parser) {
+            parser.skip_whitespace();
+            if parser.is_exhausted() {
+                *bleed = match raw_b {
+                    RawPageBleed::Auto => PageBleed::Auto,
+                    RawPageBleed::Length(len) => {
+                        len.resolve_absolute().map_or(*bleed, PageBleed::Length)
+                    }
+                };
+            }
+        }
+    } else if name == "marks" {
+        if let Ok(m) = parse_page_marks(&mut parser) {
+            parser.skip_whitespace();
+            if parser.is_exhausted() {
+                *marks = m;
+            }
+        }
+    } else if name == "margin" {
+        if let Ok(b) = parse_box_shorthand(&mut parser, false) {
+            parser.skip_whitespace();
+            if parser.is_exhausted() {
+                if let Some(v) = b.top.resolve_absolute() {
+                    page.margin.top = v;
                 }
+                if let Some(v) = b.right.resolve_absolute() {
+                    page.margin.right = v;
+                }
+                if let Some(v) = b.bottom.resolve_absolute() {
+                    page.margin.bottom = v;
+                }
+                if let Some(v) = b.left.resolve_absolute() {
+                    page.margin.left = v;
+                }
+            }
+        }
+    } else if let Ok(len) = parse_length(&mut parser) {
+        parser.skip_whitespace();
+        if parser.is_exhausted()
+            && let Some(v) = len.resolve_absolute()
+        {
+            match name {
+                "margin-top" => page.margin.top = v,
+                "margin-right" => page.margin.right = v,
+                "margin-bottom" => page.margin.bottom = v,
+                "margin-left" => page.margin.left = v,
+                _ => {}
             }
         }
     }
@@ -1768,7 +1848,7 @@ struct CascadeKey {
     origin: CascadeOrigin,
     layer_priority: usize,
     specificity: Specificity,
-    rule_order: usize,
+    rule_order: (usize, usize),
     decl_order: usize,
 }
 
@@ -1849,7 +1929,7 @@ fn collect_matched_declarations<'a>(
                     origin,
                     layer_priority: 0,
                     specificity: Specificity::INLINE,
-                    rule_order: usize::MAX,
+                    rule_order: (usize::MAX, 0),
                     decl_order,
                 },
                 property: OwnedOrRef::Owned(Box::new(decl.property)),
@@ -1955,7 +2035,7 @@ fn collect_sheet<'a>(
                     origin,
                     layer_priority,
                     specificity,
-                    rule_order,
+                    rule_order: (rule_order, 0),
                     decl_order,
                 },
                 property: &decl.property,
@@ -2281,7 +2361,29 @@ fn resolve_registered_var<'a>(
     cycle_root
 }
 
-#[allow(clippy::too_many_lines)]
+fn is_top_border_override(prop: &Property) -> bool {
+    matches!(
+        prop,
+        Property::Border(_)
+            | Property::BorderTop(_)
+            | Property::BorderStyle(_)
+            | Property::BorderTopStyle(_)
+            | Property::BorderWidth(_)
+            | Property::BorderTopWidth(_)
+            | Property::BorderColor(_)
+            | Property::BorderTopColor(_)
+            | Property::BorderBlock(_)
+            | Property::BorderBlockStart(_)
+            | Property::BorderBlockWidth(_)
+            | Property::BorderBlockStartWidth(_)
+            | Property::BorderBlockStyle(_)
+            | Property::BorderBlockStartStyle(_)
+            | Property::BorderBlockColor(_)
+            | Property::BorderBlockStartColor(_)
+    )
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn apply_declarations_with_registry(
     computed: &mut ComputedStyle,
     decls: &[OrderedDecl<'_>],
@@ -2289,6 +2391,8 @@ fn apply_declarations_with_registry(
     parent_vars: Option<Arc<HashMap<String, String>>>,
     registry: Option<&crate::PropertyRegistry>,
     registered_defaults: Option<&Arc<HashMap<String, String>>>,
+    is_root: bool,
+    preserve_default_top_border: Option<BorderSide>,
 ) -> Option<Arc<HashMap<String, String>>> {
     // Pass 0 (fast-path skipped when no custom properties, `var()`, or `@property` exist):
     // scan for custom properties, `DeferredVar`, and Pass 1a/1b presence flags.
@@ -2480,7 +2584,11 @@ fn apply_declarations_with_registry(
     if has_line_height {
         let line_height_ctx = UnitContext {
             em: computed.font_size,
-            rem: units.rem,
+            rem: if is_root {
+                computed.font_size
+            } else {
+                units.rem
+            },
             lh: units.parent_lh,
             rlh: units.rlh,
             vw_100: units.vw_100,
@@ -2489,27 +2597,34 @@ fn apply_declarations_with_registry(
         iter_props(&mut |prop| {
             if let Property::LineHeight(lh) = prop {
                 computed.line_height = match lh {
-                    LineHeightValue::Normal => 1.2,
-                    LineHeightValue::Number(n) => *n,
+                    LineHeightValue::Normal => LineHeight::Number(1.2),
+                    LineHeightValue::Number(n) => {
+                        LineHeight::Number(if n.is_finite() { n.max(0.0) } else { 1.2 })
+                    }
                     LineHeightValue::Length(len) => {
                         let resolved =
                             len.resolve_with_context(line_height_ctx, computed.font_size);
-                        if computed.font_size.raw() > 0.0 {
-                            resolved.raw() / computed.font_size.raw()
+                        LineHeight::Length(if resolved.raw().is_finite() {
+                            Pt(resolved.raw().max(0.0))
                         } else {
-                            1.2
-                        }
+                            Pt::ZERO
+                        })
                     }
                 };
             }
         });
     }
 
+    let resolved_self_lh = computed.resolved_line_height();
     let ctx = UnitContext {
         em: computed.font_size,
-        rem: units.rem,
-        lh: Pt(computed.font_size.raw() * computed.line_height),
-        rlh: units.rlh,
+        rem: if is_root {
+            computed.font_size
+        } else {
+            units.rem
+        },
+        lh: resolved_self_lh,
+        rlh: if is_root { resolved_self_lh } else { units.rlh },
         vw_100: units.vw_100,
         vh_100: units.vh_100,
     };
@@ -2519,909 +2634,379 @@ fn apply_declarations_with_registry(
     let mut pending_borders = PendingBorders::default();
     let mut pending_outline = PendingSideRule::default();
     let mut pending_column_rule = PendingSideRule::default();
+    let mut top_border_overridden = false;
 
     // Pass 2: apply all remaining properties in cascade order.
-    iter_props(&mut |prop| match prop {
-        Property::Display(d) => computed.display = *d,
-        Property::BoxSizing(bs) => computed.box_sizing = *bs,
-        Property::Width(sz) => computed.width = resolve_size_len(sz, ctx),
-        Property::Height(sz) => computed.height = resolve_size_len(sz, ctx),
-        Property::MinWidth(sz) => {
-            let v = resolve_size_len(sz, ctx);
-            if v != SizeValue::Auto || computed.sizing.is_some() {
-                computed.sizing_mut().min_width = v;
-            }
+    iter_props(&mut |prop| {
+        if preserve_default_top_border.is_some() && is_top_border_override(prop) {
+            top_border_overridden = true;
         }
-        Property::MaxWidth(sz) => {
-            let v = resolve_size_len(sz, ctx);
-            if v != SizeValue::Auto || computed.sizing.is_some() {
-                computed.sizing_mut().max_width = v;
+        match prop {
+            Property::Display(d) => computed.display = *d,
+            Property::BoxSizing(bs) => computed.box_sizing = *bs,
+            Property::Width(sz) => computed.width = resolve_size_len(sz, ctx),
+            Property::Height(sz) => computed.height = resolve_size_len(sz, ctx),
+            Property::MinWidth(sz) => {
+                let v = resolve_size_len(sz, ctx);
+                if v != SizeValue::Auto || computed.sizing.is_some() {
+                    computed.sizing_mut().min_width = v;
+                }
             }
-        }
-        Property::MinHeight(sz) => {
-            let v = resolve_size_len(sz, ctx);
-            if v != SizeValue::Auto || computed.sizing.is_some() {
-                computed.sizing_mut().min_height = v;
+            Property::MaxWidth(sz) => {
+                let v = resolve_size_len(sz, ctx);
+                if v != SizeValue::Auto || computed.sizing.is_some() {
+                    computed.sizing_mut().max_width = v;
+                }
             }
-        }
-        Property::MaxHeight(sz) => {
-            let v = resolve_size_len(sz, ctx);
-            if v != SizeValue::Auto || computed.sizing.is_some() {
-                computed.sizing_mut().max_height = v;
+            Property::MinHeight(sz) => {
+                let v = resolve_size_len(sz, ctx);
+                if v != SizeValue::Auto || computed.sizing.is_some() {
+                    computed.sizing_mut().min_height = v;
+                }
             }
-        }
-        Property::AspectRatio(ar) => {
-            if ar.is_some() || computed.sizing.is_some() {
-                computed.sizing_mut().aspect_ratio = *ar;
+            Property::MaxHeight(sz) => {
+                let v = resolve_size_len(sz, ctx);
+                if v != SizeValue::Auto || computed.sizing.is_some() {
+                    computed.sizing_mut().max_height = v;
+                }
             }
-        }
-        Property::Color(_)
-        | Property::ColorScheme(_)
-        | Property::FontSize(_)
-        | Property::LineHeight(_)
-        | Property::Direction(_)
-        | Property::Custom { .. }
-        | Property::DeferredVar { .. } => {}
-        Property::UnicodeBidi(ub) => {
-            computed.unicode_bidi = *ub;
-            if *ub == UnicodeBidi::Plaintext {
-                computed.set_dir_auto(true);
+            Property::AspectRatio(ar) => {
+                if ar.is_some() || computed.sizing.is_some() {
+                    computed.sizing_mut().aspect_ratio = *ar;
+                }
             }
-        }
-        Property::BackgroundColor(c) => {
-            let (srgb, cmyk) = c.resolve_with_scheme(current_color, current_cmyk, color_scheme);
-            computed.background_color = srgb;
-            if cmyk.is_some() || computed.cmyk.is_some() {
-                computed.cmyk_mut().background_color = cmyk;
+            Property::Color(_)
+            | Property::ColorScheme(_)
+            | Property::FontSize(_)
+            | Property::LineHeight(_)
+            | Property::Direction(_)
+            | Property::Custom { .. }
+            | Property::DeferredVar { .. } => {}
+            Property::UnicodeBidi(ub) => {
+                computed.unicode_bidi = *ub;
+                if *ub == UnicodeBidi::Plaintext {
+                    computed.set_dir_auto(true);
+                }
             }
-        }
-        Property::BackgroundImage(imgs) => {
-            let resolved: Vec<BackgroundImage> = imgs
-                .iter()
-                .map(|img| resolve_background_image(img, current_color, color_scheme, ctx))
-                .filter(|img| !matches!(img, BackgroundImage::None))
-                .collect();
-            if !resolved.is_empty() || computed.background.is_some() {
-                computed.background_mut().images = resolved;
+            Property::BackgroundColor(c) => {
+                let (srgb, cmyk) = c.resolve_with_scheme(current_color, current_cmyk, color_scheme);
+                computed.background_color = srgb;
+                if cmyk.is_some() || computed.cmyk.is_some() {
+                    computed.cmyk_mut().background_color = cmyk;
+                }
             }
-        }
-        Property::BackgroundSize(sz) => {
-            let v = resolve_background_size(sz, ctx);
-            if v != BackgroundSize::Auto || computed.background.is_some() {
-                computed.background_mut().size = v;
-            }
-        }
-        Property::BackgroundPosition(pos) => {
-            let v = resolve_background_position(pos, ctx);
-            if v != BackgroundPosition::default() || computed.background.is_some() {
-                computed.background_mut().position = v;
-            }
-        }
-        Property::BackgroundRepeat(r) => {
-            if *r != BackgroundRepeat::Repeat || computed.background.is_some() {
-                computed.background_mut().repeat = *r;
-            }
-        }
-        Property::BackgroundClip(c) => {
-            if *c != crate::BackgroundClip::BorderBox || computed.background.is_some() {
-                computed.background_mut().clip = *c;
-            }
-        }
-        Property::Background(sh) => {
-            let (srgb, cmyk) = sh.color.as_ref().map_or((Color::TRANSPARENT, None), |c| {
-                c.resolve_with_scheme(current_color, current_cmyk, color_scheme)
-            });
-            computed.background_color = srgb;
-            if cmyk.is_some() || computed.cmyk.is_some() {
-                computed.cmyk_mut().background_color = cmyk;
-            }
-            let has_non_color = !sh.images.is_empty()
-                || sh.position.is_some()
-                || sh.size.is_some()
-                || sh.repeat.is_some();
-            if has_non_color || computed.background.is_some() {
-                let bg = computed.background_mut();
-                bg.images = sh
-                    .images
+            Property::BackgroundImage(imgs) => {
+                let resolved: Vec<BackgroundImage> = imgs
                     .iter()
                     .map(|img| resolve_background_image(img, current_color, color_scheme, ctx))
                     .filter(|img| !matches!(img, BackgroundImage::None))
                     .collect();
-                bg.position = sh
-                    .position
-                    .as_ref()
-                    .map_or_else(BackgroundPosition::default, |p| {
-                        resolve_background_position(p, ctx)
-                    });
-                bg.size = sh
-                    .size
-                    .as_ref()
-                    .map_or(BackgroundSize::Auto, |s| resolve_background_size(s, ctx));
-                bg.repeat = sh.repeat.unwrap_or(BackgroundRepeat::Repeat);
-            }
-        }
-        Property::BoxShadow(shadows) => {
-            if !shadows.is_empty() || computed.effects.is_some() {
-                computed.effects_mut().box_shadows = shadows
-                    .iter()
-                    .map(|s| BoxShadow {
-                        inset: s.inset,
-                        offset_x: s.offset_x.resolve_with_context(ctx, ctx.em),
-                        offset_y: s.offset_y.resolve_with_context(ctx, ctx.em),
-                        blur_radius: Pt(s
-                            .blur_radius
-                            .resolve_with_context(ctx, ctx.em)
-                            .raw()
-                            .max(0.0)),
-                        spread_radius: s.spread_radius.resolve_with_context(ctx, ctx.em),
-                        color: resolve_color_val(&s.color, current_color, color_scheme),
-                    })
-                    .collect();
-            }
-        }
-        Property::Opacity(o) => computed.opacity = o.clamp(0.0, 1.0),
-        Property::Visibility(v) => computed.visibility = *v,
-        Property::Overflow(ox, oy) => {
-            computed.overflow_x = *ox;
-            computed.overflow_y = *oy;
-        }
-        Property::OverflowX(ox) => computed.overflow_x = *ox,
-        Property::OverflowY(oy) => computed.overflow_y = *oy,
-        Property::Translate(val) => {
-            if val.is_some() || computed.effects.is_some() {
-                computed.effects_mut().translate = val
-                    .as_ref()
-                    .map(|(tx, ty)| (resolve_len_or_pct(tx, ctx), resolve_len_or_pct(ty, ctx)));
-            }
-        }
-        Property::Scale(val) => {
-            if val.is_some() || computed.effects.is_some() {
-                computed.effects_mut().scale = *val;
-            }
-        }
-        Property::Rotate(val) => {
-            if val.is_some() || computed.effects.is_some() {
-                computed.effects_mut().rotate = *val;
-            }
-        }
-        Property::Filter(ops) => {
-            if !ops.is_empty() || computed.effects.is_some() {
-                computed.effects_mut().filters = ops
-                    .iter()
-                    .map(|op| match op {
-                        crate::RawFilterOp::Opacity(a) => crate::FilterOp::Opacity(*a),
-                        crate::RawFilterOp::Grayscale(a) => crate::FilterOp::Grayscale(*a),
-                        crate::RawFilterOp::Sepia(a) => crate::FilterOp::Sepia(*a),
-                        crate::RawFilterOp::Brightness(a) => crate::FilterOp::Brightness(*a),
-                        crate::RawFilterOp::Contrast(a) => crate::FilterOp::Contrast(*a),
-                        crate::RawFilterOp::Invert(a) => crate::FilterOp::Invert(*a),
-                        crate::RawFilterOp::Saturate(a) => crate::FilterOp::Saturate(*a),
-                        crate::RawFilterOp::HueRotate(deg) => crate::FilterOp::HueRotate(*deg),
-                        crate::RawFilterOp::DropShadow {
-                            offset_x,
-                            offset_y,
-                            blur,
-                            color,
-                        } => crate::FilterOp::DropShadow {
-                            offset_x: offset_x.resolve_with_context(ctx, ctx.em),
-                            offset_y: offset_y.resolve_with_context(ctx, ctx.em),
-                            blur: Pt(blur.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
-                            color: color.to_srgb_with_scheme(current_color, color_scheme),
-                        },
-                    })
-                    .collect();
-            }
-        }
-        Property::Transform(ops) => {
-            if !ops.is_empty() || computed.effects.is_some() {
-                computed.effects_mut().transform =
-                    ops.iter().map(|op| resolve_transform_op(op, ctx)).collect();
-            }
-        }
-        Property::TransformOrigin(orig) => {
-            let v = TransformOrigin {
-                x: resolve_len_or_pct(&orig.x, ctx),
-                y: resolve_len_or_pct(&orig.y, ctx),
-            };
-            if v != TransformOrigin::default() || computed.effects.is_some() {
-                computed.effects_mut().transform_origin = v;
-            }
-        }
-        Property::FontFamily(f) => computed.font_family = Arc::clone(f),
-        Property::FontWeight(w) => computed.font_weight = *w,
-        Property::FontStyle(s) => computed.font_style = *s,
-        Property::LetterSpacing(len) => {
-            computed.letter_spacing = len.resolve_with_context(ctx, ctx.em);
-        }
-        Property::TextAlign(a) => computed.text_align = *a,
-        Property::TextAlignLast(a) => computed.text_align_last = *a,
-        Property::TextUnderlineOffset(raw) => {
-            let v = match raw {
-                crate::parser::RawTextUnderlineOffset::Auto => crate::TextUnderlineOffset::Auto,
-                crate::parser::RawTextUnderlineOffset::Length(Length::Percent(p)) => {
-                    crate::TextUnderlineOffset::Percent(*p)
+                if !resolved.is_empty() || computed.background.is_some() {
+                    computed.background_mut().images = resolved;
                 }
-                crate::parser::RawTextUnderlineOffset::Length(len) => {
-                    crate::TextUnderlineOffset::Length(len.resolve_with_context(ctx, ctx.em))
+            }
+            Property::BackgroundSize(sz) => {
+                let v = resolve_background_size(sz, ctx);
+                if v != BackgroundSize::Auto || computed.background.is_some() {
+                    computed.background_mut().size = v;
                 }
-            };
-            if computed.text_underline_offset() != v {
-                computed.inherited_rare_mut().text_underline_offset = v;
             }
-        }
-        Property::TabSize(raw) => {
-            let v = match raw {
-                crate::parser::RawTabSize::Number(n) => crate::TabSize::Number(*n),
-                crate::parser::RawTabSize::Length(len) => {
-                    crate::TabSize::Length(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)))
+            Property::BackgroundPosition(pos) => {
+                let v = resolve_background_position(pos, ctx);
+                if v != BackgroundPosition::default() || computed.background.is_some() {
+                    computed.background_mut().position = v;
                 }
-            };
-            if computed.tab_size() != v {
-                computed.inherited_rare_mut().tab_size = v;
             }
-        }
-        Property::TextTransform(t) => computed.text_transform = *t,
-        Property::TextDecoration(raw) => {
-            if let Some(line) = raw.line {
-                computed.text_decoration.line = line;
+            Property::BackgroundRepeat(r) => {
+                if *r != BackgroundRepeat::Repeat || computed.background.is_some() {
+                    computed.background_mut().repeat = *r;
+                }
             }
-            computed.text_decoration.style = raw.style.unwrap_or(TextDecorationStyle::Solid);
-            computed.text_decoration.color = raw.color.as_ref().and_then(|c| match c {
-                ColorValue::CurrentColor => None,
-                other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
-            });
-            computed.text_decoration.thickness = raw
-                .thickness
-                .as_ref()
-                .map_or(TextDecorationThickness::Auto, |t| {
-                    resolve_decoration_thickness(t, ctx)
+            Property::BackgroundClip(c) => {
+                if *c != crate::BackgroundClip::BorderBox || computed.background.is_some() {
+                    computed.background_mut().clip = *c;
+                }
+            }
+            Property::Background(sh) => {
+                let (srgb, cmyk) = sh.color.as_ref().map_or((Color::TRANSPARENT, None), |c| {
+                    c.resolve_with_scheme(current_color, current_cmyk, color_scheme)
                 });
-        }
-        Property::TextDecorationLine(line) => computed.text_decoration.line = *line,
-        Property::TextDecorationStyle(st) => computed.text_decoration.style = *st,
-        Property::TextDecorationColor(c) => {
-            computed.text_decoration.color = match c {
-                ColorValue::CurrentColor => None,
-                other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
-            };
-        }
-        Property::TextDecorationThickness(t) => {
-            computed.text_decoration.thickness = resolve_decoration_thickness(t, ctx);
-        }
-        Property::WhiteSpace(ws) => computed.white_space = *ws,
-        Property::TextWrap(mode, style) => {
-            computed.text_wrap_mode = *mode;
-            computed.text_wrap_style = *style;
-        }
-        Property::TextWrapMode(mode) => computed.text_wrap_mode = *mode,
-        Property::TextWrapStyle(style) => computed.text_wrap_style = *style,
-        Property::PlaceItems(align, justify) => {
-            let flex = computed.flex_mut();
-            flex.align_items = *align;
-            flex.justify_items = *justify;
-        }
-        Property::PlaceContent(align, justify) => {
-            let flex = computed.flex_mut();
-            flex.align_content = *align;
-            flex.justify_content = *justify;
-        }
-        Property::PlaceSelf(align, justify) => {
-            let flex = computed.flex_mut();
-            flex.align_self = *align;
-            flex.justify_self = *justify;
-        }
-        Property::OverflowWrap(ow) => computed.overflow_wrap = *ow,
-        Property::WordBreak(wb) => computed.word_break = *wb,
-        Property::TextIndent(len) => {
-            let v = resolve_text_indent(len, ctx);
-            if *computed.text_indent() != v {
-                computed.inherited_rare_mut().text_indent = v;
-            }
-        }
-        Property::ListStyle(sh) => {
-            let ty = sh.list_type.clone().unwrap_or(ListStyleType::Disc);
-            let img = sh.image.clone().unwrap_or(ListStyleImage::None);
-            computed.list_style_position = sh.position.unwrap_or(ListStylePosition::Outside);
-            if *computed.list_style_type() != ty || *computed.list_style_image() != img {
-                let rare = computed.inherited_rare_mut();
-                rare.list_style_type = ty;
-                rare.list_style_image = img;
-            }
-        }
-        Property::ListStyleType(ty) => {
-            if computed.list_style_type() != ty {
-                computed.inherited_rare_mut().list_style_type = ty.clone();
-            }
-        }
-        Property::ListStylePosition(pos) => computed.list_style_position = *pos,
-        Property::ListStyleImage(img) => {
-            if computed.list_style_image() != img {
-                computed.inherited_rare_mut().list_style_image = img.clone();
-            }
-        }
-        Property::VerticalAlign(v) => computed.vertical_align = *v,
-        Property::Margin(b) => {
-            match &b.top {
-                MarginLength::Auto => {
-                    computed.margin.top = Pt::ZERO;
-                    computed.set_margin_top_auto(true);
+                computed.background_color = srgb;
+                if cmyk.is_some() || computed.cmyk.is_some() {
+                    computed.cmyk_mut().background_color = cmyk;
                 }
-                MarginLength::Length(l) => {
-                    computed.margin.top = l.resolve_with_context(ctx, ctx.em);
-                    computed.set_margin_top_auto(false);
+                let has_non_color = !sh.images.is_empty()
+                    || sh.position.is_some()
+                    || sh.size.is_some()
+                    || sh.repeat.is_some()
+                    || sh.clip.is_some()
+                    || sh.origin.is_some();
+                if has_non_color || computed.background.is_some() {
+                    let bg = computed.background_mut();
+                    bg.images = sh
+                        .images
+                        .iter()
+                        .map(|img| resolve_background_image(img, current_color, color_scheme, ctx))
+                        .filter(|img| !matches!(img, BackgroundImage::None))
+                        .collect();
+                    bg.position = sh
+                        .position
+                        .as_ref()
+                        .map_or_else(BackgroundPosition::default, |p| {
+                            resolve_background_position(p, ctx)
+                        });
+                    bg.size = sh
+                        .size
+                        .as_ref()
+                        .map_or(BackgroundSize::Auto, |s| resolve_background_size(s, ctx));
+                    bg.repeat = sh.repeat.unwrap_or(BackgroundRepeat::Repeat);
+                    bg.clip = sh.clip.unwrap_or(crate::BackgroundClip::BorderBox);
+                    bg.origin = sh.origin.unwrap_or(crate::BackgroundOrigin::PaddingBox);
                 }
             }
-            match &b.bottom {
-                MarginLength::Auto => {
-                    computed.margin.bottom = Pt::ZERO;
-                    computed.set_margin_bottom_auto(true);
-                }
-                MarginLength::Length(l) => {
-                    computed.margin.bottom = l.resolve_with_context(ctx, ctx.em);
-                    computed.set_margin_bottom_auto(false);
-                }
-            }
-            match &b.right {
-                MarginLength::Auto => {
-                    computed.margin.right = Pt::ZERO;
-                    computed.set_margin_right_auto(true);
-                }
-                MarginLength::Length(l) => {
-                    computed.margin.right = l.resolve_with_context(ctx, ctx.em);
-                    computed.set_margin_right_auto(false);
-                }
-            }
-            match &b.left {
-                MarginLength::Auto => {
-                    computed.margin.left = Pt::ZERO;
-                    computed.set_margin_left_auto(true);
-                }
-                MarginLength::Length(l) => {
-                    computed.margin.left = l.resolve_with_context(ctx, ctx.em);
-                    computed.set_margin_left_auto(false);
+            Property::BoxShadow(shadows) => {
+                if !shadows.is_empty() || computed.effects.is_some() {
+                    computed.effects_mut().box_shadows = shadows
+                        .iter()
+                        .map(|s| BoxShadow {
+                            inset: s.inset,
+                            offset_x: s.offset_x.resolve_with_context(ctx, ctx.em),
+                            offset_y: s.offset_y.resolve_with_context(ctx, ctx.em),
+                            blur_radius: Pt(s
+                                .blur_radius
+                                .resolve_with_context(ctx, ctx.em)
+                                .raw()
+                                .max(0.0)),
+                            spread_radius: s.spread_radius.resolve_with_context(ctx, ctx.em),
+                            color: resolve_color_val(&s.color, current_color, color_scheme),
+                        })
+                        .collect();
                 }
             }
-        }
-        Property::MarginTop(l) | Property::MarginBlockStart(l) => match l {
-            MarginLength::Auto => {
-                computed.margin.top = Pt::ZERO;
-                computed.set_margin_top_auto(true);
+            Property::Opacity(o) => computed.opacity = o.clamp(0.0, 1.0),
+            Property::Visibility(v) => computed.visibility = *v,
+            Property::Overflow(ox, oy) => {
+                computed.overflow_x = *ox;
+                computed.overflow_y = *oy;
             }
-            MarginLength::Length(len) => {
-                computed.margin.top = len.resolve_with_context(ctx, ctx.em);
-                computed.set_margin_top_auto(false);
+            Property::OverflowX(ox) => computed.overflow_x = *ox,
+            Property::OverflowY(oy) => computed.overflow_y = *oy,
+            Property::Translate(val) => {
+                if val.is_some() || computed.effects.is_some() {
+                    computed.effects_mut().translate = val
+                        .as_ref()
+                        .map(|(tx, ty)| (resolve_len_or_pct(tx, ctx), resolve_len_or_pct(ty, ctx)));
+                }
             }
-        },
-        Property::MarginRight(l) => match l {
-            MarginLength::Auto => {
-                computed.margin.right = Pt::ZERO;
-                computed.set_margin_right_auto(true);
+            Property::Scale(val) => {
+                if val.is_some() || computed.effects.is_some() {
+                    computed.effects_mut().scale = *val;
+                }
             }
-            MarginLength::Length(len) => {
-                computed.margin.right = len.resolve_with_context(ctx, ctx.em);
-                computed.set_margin_right_auto(false);
+            Property::Rotate(val) => {
+                if val.is_some() || computed.effects.is_some() {
+                    computed.effects_mut().rotate = *val;
+                }
             }
-        },
-        Property::MarginBottom(l) | Property::MarginBlockEnd(l) => match l {
-            MarginLength::Auto => {
-                computed.margin.bottom = Pt::ZERO;
-                computed.set_margin_bottom_auto(true);
+            Property::Filter(ops) => {
+                if !ops.is_empty() || computed.effects.is_some() {
+                    computed.effects_mut().filters = ops
+                        .iter()
+                        .map(|op| match op {
+                            crate::RawFilterOp::Opacity(a) => crate::FilterOp::Opacity(*a),
+                            crate::RawFilterOp::Grayscale(a) => crate::FilterOp::Grayscale(*a),
+                            crate::RawFilterOp::Sepia(a) => crate::FilterOp::Sepia(*a),
+                            crate::RawFilterOp::Brightness(a) => crate::FilterOp::Brightness(*a),
+                            crate::RawFilterOp::Contrast(a) => crate::FilterOp::Contrast(*a),
+                            crate::RawFilterOp::Invert(a) => crate::FilterOp::Invert(*a),
+                            crate::RawFilterOp::Saturate(a) => crate::FilterOp::Saturate(*a),
+                            crate::RawFilterOp::HueRotate(deg) => crate::FilterOp::HueRotate(*deg),
+                            crate::RawFilterOp::DropShadow {
+                                offset_x,
+                                offset_y,
+                                blur,
+                                color,
+                            } => crate::FilterOp::DropShadow {
+                                offset_x: offset_x.resolve_with_context(ctx, ctx.em),
+                                offset_y: offset_y.resolve_with_context(ctx, ctx.em),
+                                blur: Pt(blur.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
+                                color: color.to_srgb_with_scheme(current_color, color_scheme),
+                            },
+                        })
+                        .collect();
+                }
             }
-            MarginLength::Length(len) => {
-                computed.margin.bottom = len.resolve_with_context(ctx, ctx.em);
-                computed.set_margin_bottom_auto(false);
+            Property::Transform(ops) => {
+                if !ops.is_empty() || computed.effects.is_some() {
+                    computed.effects_mut().transform =
+                        ops.iter().map(|op| resolve_transform_op(op, ctx)).collect();
+                }
             }
-        },
-        Property::MarginLeft(l) => match l {
-            MarginLength::Auto => {
-                computed.margin.left = Pt::ZERO;
-                computed.set_margin_left_auto(true);
+            Property::TransformOrigin(orig) => {
+                let v = TransformOrigin {
+                    x: resolve_len_or_pct(&orig.x, ctx),
+                    y: resolve_len_or_pct(&orig.y, ctx),
+                };
+                if v != TransformOrigin::default() || computed.effects.is_some() {
+                    computed.effects_mut().transform_origin = v;
+                }
             }
-            MarginLength::Length(len) => {
-                computed.margin.left = len.resolve_with_context(ctx, ctx.em);
-                computed.set_margin_left_auto(false);
+            Property::FontFamily(f) => computed.font_family = Arc::clone(f),
+            Property::FontWeight(w) => computed.font_weight = *w,
+            Property::FontStyle(s) => computed.font_style = *s,
+            Property::LetterSpacing(len) => {
+                computed.letter_spacing = len.resolve_with_context(ctx, ctx.em);
             }
-        },
-        Property::MarginInlineStart(l) => {
-            let (val, is_auto) = match l {
-                MarginLength::Auto => (Pt::ZERO, true),
-                MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
-            };
-            if is_rtl {
-                computed.margin.right = val;
-                computed.set_margin_right_auto(is_auto);
-            } else {
-                computed.margin.left = val;
-                computed.set_margin_left_auto(is_auto);
+            Property::TextAlign(a) => computed.text_align = *a,
+            Property::TextAlignLast(a) => computed.text_align_last = *a,
+            Property::TextUnderlineOffset(raw) => {
+                let v = match raw {
+                    crate::parser::RawTextUnderlineOffset::Auto => crate::TextUnderlineOffset::Auto,
+                    crate::parser::RawTextUnderlineOffset::Length(Length::Percent(p)) => {
+                        crate::TextUnderlineOffset::Percent(*p)
+                    }
+                    crate::parser::RawTextUnderlineOffset::Length(len) => {
+                        crate::TextUnderlineOffset::Length(len.resolve_with_context(ctx, ctx.em))
+                    }
+                };
+                if computed.text_underline_offset() != v {
+                    computed.inherited_rare_mut().text_underline_offset = v;
+                }
             }
-        }
-        Property::MarginInlineEnd(l) => {
-            let (val, is_auto) = match l {
-                MarginLength::Auto => (Pt::ZERO, true),
-                MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
-            };
-            if is_rtl {
-                computed.margin.left = val;
-                computed.set_margin_left_auto(is_auto);
-            } else {
-                computed.margin.right = val;
-                computed.set_margin_right_auto(is_auto);
+            Property::TabSize(raw) => {
+                let v = match raw {
+                    crate::parser::RawTabSize::Number(n) => crate::TabSize::Number(*n),
+                    crate::parser::RawTabSize::Length(len) => crate::TabSize::Length(Pt(len
+                        .resolve_with_context(ctx, ctx.em)
+                        .raw()
+                        .max(0.0))),
+                };
+                if computed.tab_size() != v {
+                    computed.inherited_rare_mut().tab_size = v;
+                }
             }
-        }
-        Property::Padding(b) => {
-            computed.padding = Edges {
-                top: b.top.resolve_with_context(ctx, ctx.em),
-                right: b.right.resolve_with_context(ctx, ctx.em),
-                bottom: b.bottom.resolve_with_context(ctx, ctx.em),
-                left: b.left.resolve_with_context(ctx, ctx.em),
-            };
-        }
-        Property::PaddingTop(l) | Property::PaddingBlockStart(l) => {
-            computed.padding.top = l.resolve_with_context(ctx, ctx.em);
-        }
-        Property::PaddingRight(l) => computed.padding.right = l.resolve_with_context(ctx, ctx.em),
-        Property::PaddingBottom(l) | Property::PaddingBlockEnd(l) => {
-            computed.padding.bottom = l.resolve_with_context(ctx, ctx.em);
-        }
-        Property::PaddingLeft(l) => computed.padding.left = l.resolve_with_context(ctx, ctx.em),
-        Property::PaddingInlineStart(l) => {
-            let val = l.resolve_with_context(ctx, ctx.em);
-            if is_rtl {
-                computed.padding.right = val;
-            } else {
-                computed.padding.left = val;
+            Property::TextTransform(t) => computed.text_transform = *t,
+            Property::TextDecoration(raw) => {
+                computed.text_decoration.line =
+                    raw.line.unwrap_or(crate::visual::TextDecorationLine::NONE);
+                computed.text_decoration.style = raw.style.unwrap_or(TextDecorationStyle::Solid);
+                computed.text_decoration.color = raw.color.as_ref().and_then(|c| match c {
+                    ColorValue::CurrentColor => None,
+                    other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
+                });
+                computed.text_decoration.thickness = raw
+                    .thickness
+                    .as_ref()
+                    .map_or(TextDecorationThickness::Auto, |t| {
+                        resolve_decoration_thickness(t, ctx)
+                    });
             }
-        }
-        Property::PaddingInlineEnd(l) => {
-            let val = l.resolve_with_context(ctx, ctx.em);
-            if is_rtl {
-                computed.padding.left = val;
-            } else {
-                computed.padding.right = val;
+            Property::TextDecorationLine(line) => computed.text_decoration.line = *line,
+            Property::TextDecorationStyle(st) => computed.text_decoration.style = *st,
+            Property::TextDecorationColor(c) => {
+                computed.text_decoration.color = match c {
+                    ColorValue::CurrentColor => None,
+                    other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
+                };
             }
-        }
-        Property::Border(sh) => {
-            pending_borders.set_side(BorderSideSlot::Top, sh);
-            pending_borders.set_side(BorderSideSlot::Right, sh);
-            pending_borders.set_side(BorderSideSlot::Bottom, sh);
-            pending_borders.set_side(BorderSideSlot::Left, sh);
-        }
-        Property::BorderTop(sh) | Property::BorderBlockStart(sh) => {
-            pending_borders.set_side(BorderSideSlot::Top, sh);
-        }
-        Property::BorderRight(sh) => pending_borders.set_side(BorderSideSlot::Right, sh),
-        Property::BorderBottom(sh) | Property::BorderBlockEnd(sh) => {
-            pending_borders.set_side(BorderSideSlot::Bottom, sh);
-        }
-        Property::BorderLeft(sh) => pending_borders.set_side(BorderSideSlot::Left, sh),
-        Property::BorderInlineStart(sh) => pending_borders.set_side(
-            if is_rtl {
-                BorderSideSlot::Right
-            } else {
-                BorderSideSlot::Left
-            },
-            sh,
-        ),
-        Property::BorderInlineEnd(sh) => pending_borders.set_side(
-            if is_rtl {
-                BorderSideSlot::Left
-            } else {
-                BorderSideSlot::Right
-            },
-            sh,
-        ),
-        Property::BorderWidth(b) => {
-            pending_borders.top_width = Some(b.top.clone());
-            pending_borders.right_width = Some(b.right.clone());
-            pending_borders.bottom_width = Some(b.bottom.clone());
-            pending_borders.left_width = Some(b.left.clone());
-        }
-        Property::BorderTopWidth(l) | Property::BorderBlockStartWidth(l) => {
-            pending_borders.top_width = Some(l.clone());
-        }
-        Property::BorderRightWidth(l) => pending_borders.right_width = Some(l.clone()),
-        Property::BorderBottomWidth(l) | Property::BorderBlockEndWidth(l) => {
-            pending_borders.bottom_width = Some(l.clone());
-        }
-        Property::BorderLeftWidth(l) => pending_borders.left_width = Some(l.clone()),
-        Property::BorderStyle(s) => {
-            pending_borders.top_style = Some(*s);
-            pending_borders.right_style = Some(*s);
-            pending_borders.bottom_style = Some(*s);
-            pending_borders.left_style = Some(*s);
-        }
-        Property::BorderTopStyle(s) | Property::BorderBlockStartStyle(s) => {
-            pending_borders.top_style = Some(*s);
-        }
-        Property::BorderRightStyle(s) => pending_borders.right_style = Some(*s),
-        Property::BorderBottomStyle(s) | Property::BorderBlockEndStyle(s) => {
-            pending_borders.bottom_style = Some(*s);
-        }
-        Property::BorderLeftStyle(s) => pending_borders.left_style = Some(*s),
-        Property::BorderColor(c) => {
-            pending_borders.top_color = Some(c.clone());
-            pending_borders.right_color = Some(c.clone());
-            pending_borders.bottom_color = Some(c.clone());
-            pending_borders.left_color = Some(c.clone());
-        }
-        Property::BorderTopColor(c) | Property::BorderBlockStartColor(c) => {
-            pending_borders.top_color = Some(c.clone());
-        }
-        Property::BorderRightColor(c) => pending_borders.right_color = Some(c.clone()),
-        Property::BorderBottomColor(c) | Property::BorderBlockEndColor(c) => {
-            pending_borders.bottom_color = Some(c.clone());
-        }
-        Property::BorderLeftColor(c) => pending_borders.left_color = Some(c.clone()),
-        Property::BorderRadius(r) => {
-            computed.border_radius = CornerRadii {
-                top_left: Pt(r.top_left.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
-                top_right: Pt(r.top_right.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
-                bottom_right: Pt(r
-                    .bottom_right
-                    .resolve_with_context(ctx, ctx.em)
-                    .raw()
-                    .max(0.0)),
-                bottom_left: Pt(r
-                    .bottom_left
-                    .resolve_with_context(ctx, ctx.em)
-                    .raw()
-                    .max(0.0)),
-            };
-        }
-        Property::BorderTopLeftRadius(l) => {
-            computed.border_radius.top_left =
-                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-        }
-        Property::BorderTopRightRadius(l) => {
-            computed.border_radius.top_right =
-                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-        }
-        Property::BorderBottomRightRadius(l) => {
-            computed.border_radius.bottom_right =
-                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-        }
-        Property::BorderBottomLeftRadius(l) => {
-            computed.border_radius.bottom_left =
-                Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-        }
-        Property::BorderCollapse(bc) => computed.border_collapse = *bc,
-        Property::BorderSpacing(h, v) => {
-            computed.border_spacing = (
-                h.resolve_with_context(ctx, ctx.em),
-                v.resolve_with_context(ctx, ctx.em),
-            );
-        }
-        Property::TableLayout(tl) => computed.table_layout = *tl,
-        Property::CaptionSide(cs) => computed.caption_side = *cs,
-        Property::FlexDirection(d) => computed.flex_mut().direction = *d,
-        Property::FlexWrap(w) => computed.flex_mut().wrap = *w,
-        Property::FlexFlow(d, w) => {
-            let flex = computed.flex_mut();
-            if let Some(dir) = d {
-                flex.direction = *dir;
+            Property::TextDecorationThickness(t) => {
+                computed.text_decoration.thickness = resolve_decoration_thickness(t, ctx);
             }
-            if let Some(wrap) = w {
-                flex.wrap = *wrap;
+            Property::WhiteSpace(ws) => computed.white_space = *ws,
+            Property::TextWrap(mode, style) => {
+                computed.text_wrap_mode = *mode;
+                computed.text_wrap_style = *style;
             }
-        }
-        Property::FlexGrow(g) => computed.flex_mut().grow = *g,
-        Property::FlexShrink(s) => computed.flex_mut().shrink = *s,
-        Property::FlexBasis(b) => computed.flex_mut().basis = resolve_size_len(b, ctx),
-        Property::Flex(sh) => {
-            let flex = computed.flex_mut();
-            flex.grow = sh.grow;
-            flex.shrink = sh.shrink;
-            flex.basis = resolve_size_len(&sh.basis, ctx);
-        }
-        Property::JustifyContent(jc) => computed.flex_mut().justify_content = *jc,
-        Property::AlignItems(ai) => computed.flex_mut().align_items = *ai,
-        Property::AlignSelf(aself) => computed.flex_mut().align_self = *aself,
-        Property::AlignContent(ac) => computed.flex_mut().align_content = *ac,
-        Property::JustifyItems(ji) => computed.flex_mut().justify_items = *ji,
-        Property::JustifySelf(js) => computed.flex_mut().justify_self = *js,
-        Property::Gap(g) => {
-            let flex = computed.flex_mut();
-            flex.row_gap = resolve_gap_len(&g.row, ctx);
-            flex.column_gap = resolve_gap_len(&g.column, ctx);
-        }
-        Property::RowGap(l) => computed.flex_mut().row_gap = resolve_gap_len(l, ctx),
-        Property::ColumnGap(l) => computed.flex_mut().column_gap = resolve_gap_len(l, ctx),
-        Property::Order(o) => computed.flex_mut().order = *o,
-        Property::GridTemplateColumns(entries) => {
-            computed.grid_mut().template_columns = entries
-                .iter()
-                .map(|e| resolve_grid_track_entry(e, ctx))
-                .collect();
-        }
-        Property::GridTemplateRows(entries) => {
-            computed.grid_mut().template_rows = entries
-                .iter()
-                .map(|e| resolve_grid_track_entry(e, ctx))
-                .collect();
-        }
-        Property::GridAutoColumns(tracks) => {
-            computed.grid_mut().auto_columns = tracks
-                .iter()
-                .map(|t| resolve_grid_track_size(t, ctx))
-                .collect();
-        }
-        Property::GridAutoRows(tracks) => {
-            computed.grid_mut().auto_rows = tracks
-                .iter()
-                .map(|t| resolve_grid_track_size(t, ctx))
-                .collect();
-        }
-        Property::GridAutoFlow(flow) => computed.grid_mut().auto_flow = *flow,
-        Property::GridColumn(s, e) => {
-            let grid = computed.grid_mut();
-            grid.column_start = *s;
-            grid.column_end = *e;
-        }
-        Property::GridColumnStart(s) => computed.grid_mut().column_start = *s,
-        Property::GridColumnEnd(e) => computed.grid_mut().column_end = *e,
-        Property::GridRow(s, e) => {
-            let grid = computed.grid_mut();
-            grid.row_start = *s;
-            grid.row_end = *e;
-        }
-        Property::GridRowStart(s) => computed.grid_mut().row_start = *s,
-        Property::GridRowEnd(e) => computed.grid_mut().row_end = *e,
-        Property::ObjectFit(of) => computed.object_fit = *of,
-        Property::ObjectPosition(pos) => {
-            let v = resolve_background_position(pos, ctx);
-            if v != BackgroundPosition::default() || computed.sizing.is_some() {
-                computed.sizing_mut().object_position = v;
+            Property::TextWrapMode(mode) => computed.text_wrap_mode = *mode,
+            Property::TextWrapStyle(style) => computed.text_wrap_style = *style,
+            Property::PlaceItems(align, justify) => {
+                let flex = computed.flex_mut();
+                flex.align_items = *align;
+                flex.justify_items = *justify;
             }
-        }
-        Property::Page(name) => {
-            if computed.page() != name.as_deref() {
-                computed.inherited_rare_mut().page.clone_from(name);
+            Property::PlaceContent(align, justify) => {
+                let flex = computed.flex_mut();
+                flex.align_content = *align;
+                flex.justify_content = *justify;
             }
-        }
-        Property::Position(pos) => {
-            if computed.position() != pos {
-                computed.positioning_mut().position = pos.clone();
+            Property::PlaceSelf(align, justify) => {
+                let flex = computed.flex_mut();
+                flex.align_self = *align;
+                flex.justify_self = *justify;
             }
-        }
-        Property::Top(sz) | Property::InsetBlockStart(sz) => {
-            let v = resolve_inset_len(sz, ctx);
-            if v != InsetValue::Auto || computed.positioning.is_some() {
-                computed.positioning_mut().top = v;
+            Property::OverflowWrap(ow) => computed.overflow_wrap = *ow,
+            Property::WordBreak(wb) => computed.word_break = *wb,
+            Property::TextIndent(len) => {
+                let v = resolve_text_indent(len, ctx);
+                if *computed.text_indent() != v {
+                    computed.inherited_rare_mut().text_indent = v;
+                }
             }
-        }
-        Property::Right(sz) => {
-            let v = resolve_inset_len(sz, ctx);
-            if v != InsetValue::Auto || computed.positioning.is_some() {
-                computed.positioning_mut().right = v;
+            Property::ListStyle(sh) => {
+                let ty = sh.list_type.clone().unwrap_or(ListStyleType::Disc);
+                let img = sh.image.clone().unwrap_or(ListStyleImage::None);
+                computed.list_style_position = sh.position.unwrap_or(ListStylePosition::Outside);
+                if *computed.list_style_type() != ty || *computed.list_style_image() != img {
+                    let rare = computed.inherited_rare_mut();
+                    rare.list_style_type = ty;
+                    rare.list_style_image = img;
+                }
             }
-        }
-        Property::Bottom(sz) | Property::InsetBlockEnd(sz) => {
-            let v = resolve_inset_len(sz, ctx);
-            if v != InsetValue::Auto || computed.positioning.is_some() {
-                computed.positioning_mut().bottom = v;
+            Property::ListStyleType(ty) => {
+                if computed.list_style_type() != ty {
+                    computed.inherited_rare_mut().list_style_type = ty.clone();
+                }
             }
-        }
-        Property::Left(sz) => {
-            let v = resolve_inset_len(sz, ctx);
-            if v != InsetValue::Auto || computed.positioning.is_some() {
-                computed.positioning_mut().left = v;
+            Property::ListStylePosition(pos) => computed.list_style_position = *pos,
+            Property::ListStyleImage(img) => {
+                if computed.list_style_image() != img {
+                    computed.inherited_rare_mut().list_style_image = img.clone();
+                }
             }
-        }
-        Property::Inset(b) => {
-            let pos = computed.positioning_mut();
-            pos.top = resolve_margin_as_inset(&b.top, ctx);
-            pos.right = resolve_margin_as_inset(&b.right, ctx);
-            pos.bottom = resolve_margin_as_inset(&b.bottom, ctx);
-            pos.left = resolve_margin_as_inset(&b.left, ctx);
-        }
-        Property::ZIndex(z) => {
-            if *z != crate::ZIndex::Auto || computed.positioning.is_some() {
-                computed.positioning_mut().z_index = *z;
+            Property::VerticalAlign(v) => computed.vertical_align = *v,
+            Property::Margin(b) => {
+                match &b.top {
+                    MarginLength::Auto => {
+                        computed.margin.top = Pt::ZERO;
+                        computed.set_margin_top_auto(true);
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.top = l.resolve_with_context(ctx, ctx.em);
+                        computed.set_margin_top_auto(false);
+                    }
+                }
+                match &b.bottom {
+                    MarginLength::Auto => {
+                        computed.margin.bottom = Pt::ZERO;
+                        computed.set_margin_bottom_auto(true);
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.bottom = l.resolve_with_context(ctx, ctx.em);
+                        computed.set_margin_bottom_auto(false);
+                    }
+                }
+                match &b.right {
+                    MarginLength::Auto => {
+                        computed.margin.right = Pt::ZERO;
+                        computed.set_margin_right_auto(true);
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.right = l.resolve_with_context(ctx, ctx.em);
+                        computed.set_margin_right_auto(false);
+                    }
+                }
+                match &b.left {
+                    MarginLength::Auto => {
+                        computed.margin.left = Pt::ZERO;
+                        computed.set_margin_left_auto(true);
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.left = l.resolve_with_context(ctx, ctx.em);
+                        computed.set_margin_left_auto(false);
+                    }
+                }
             }
-        }
-        Property::Float(f) => computed.float_mode = *f,
-        Property::Clear(c) => computed.clear = *c,
-        Property::StringSet(entries) => {
-            if !entries.is_empty() || computed.paged.is_some() {
-                computed.paged_mut().string_set.clone_from(entries);
-            }
-        }
-        Property::Content(val) => {
-            if computed.content() != val {
-                computed.paged_mut().content = val.clone();
-            }
-        }
-        Property::BookmarkLevel(lvl) => {
-            if *lvl != crate::BookmarkLevel::None || computed.paged.is_some() {
-                computed.paged_mut().bookmark_level = *lvl;
-            }
-        }
-        Property::BookmarkLabel(lbl) => {
-            if lbl.is_some() || computed.paged.is_some() {
-                computed.paged_mut().bookmark_label.clone_from(lbl);
-            }
-        }
-        Property::BookmarkState(st) => {
-            if *st != crate::BookmarkState::Open || computed.paged.is_some() {
-                computed.paged_mut().bookmark_state = *st;
-            }
-        }
-        Property::CounterReset(ops) => {
-            if !ops.is_empty() || computed.paged.is_some() {
-                computed.paged_mut().counter_reset.clone_from(ops);
-            }
-        }
-        Property::CounterIncrement(ops) => {
-            if !ops.is_empty() || computed.paged.is_some() {
-                computed.paged_mut().counter_increment.clone_from(ops);
-            }
-        }
-        Property::BreakBefore(r) => computed.break_before = *r,
-        Property::BreakAfter(r) => computed.break_after = *r,
-        Property::BreakInside(r) => computed.break_inside = *r,
-        Property::Orphans(n) => computed.orphans = *n,
-        Property::Widows(n) => computed.widows = *n,
-        Property::ColumnCount(c) => {
-            if *c != crate::ColumnCount::Auto || computed.multicol.is_some() {
-                computed.multicol_mut().column_count = *c;
-            }
-        }
-        Property::ColumnWidth(w) => {
-            let v = resolve_column_width(w, ctx);
-            if v != ColumnWidth::Auto || computed.multicol.is_some() {
-                computed.multicol_mut().column_width = v;
-            }
-        }
-        Property::Columns(sh) => {
-            let mc = computed.multicol_mut();
-            mc.column_count = sh.count;
-            mc.column_width = resolve_column_width(&sh.width, ctx);
-        }
-        Property::ColumnRule(sh) => pending_column_rule.set(sh),
-        Property::ColumnRuleWidth(l) => pending_column_rule.width = Some(l.clone()),
-        Property::ColumnRuleStyle(s) => pending_column_rule.style = Some(*s),
-        Property::ColumnRuleColor(c) => pending_column_rule.color = Some(c.clone()),
-        Property::ColumnSpan(sp) => {
-            if *sp != crate::ColumnSpan::None || computed.multicol.is_some() {
-                computed.multicol_mut().column_span = *sp;
-            }
-        }
-        Property::ColumnFill(f) => {
-            if *f != crate::ColumnFill::Balance || computed.multicol.is_some() {
-                computed.multicol_mut().column_fill = *f;
-            }
-        }
-        Property::Hyphens(h) => computed.hyphens = *h,
-        Property::FontFeatureSettings(list) => {
-            if computed.font_feature_settings() != list.as_slice() {
-                computed
-                    .inherited_rare_mut()
-                    .font_feature_settings
-                    .clone_from(list);
-            }
-        }
-        Property::FontVariantNumeric(fvn) => computed.font_variant_numeric = *fvn,
-        Property::WordSpacing(l) => computed.word_spacing = l.resolve_with_context(ctx, ctx.em),
-        Property::BoxDecorationBreak(b) => computed.box_decoration_break = *b,
-        Property::TextOverflow(t) => computed.text_overflow = *t,
-        Property::Outline(sh) => pending_outline.set(sh),
-        Property::OutlineWidth(l) => pending_outline.width = Some(l.clone()),
-        Property::OutlineStyle(s) => pending_outline.style = Some(*s),
-        Property::OutlineColor(c) => pending_outline.color = Some(c.clone()),
-        Property::OutlineOffset(l) => {
-            let v = l.resolve_with_context(ctx, ctx.em);
-            if v != Pt::ZERO || computed.effects.is_some() {
-                computed.effects_mut().outline_offset = v;
-            }
-        }
-        Property::ClipPath(cp) => {
-            let v = resolve_clip_path(cp, ctx);
-            if v != ClipPath::None || computed.effects.is_some() {
-                computed.effects_mut().clip_path = v;
-            }
-        }
-        Property::MixBlendMode(bm) => {
-            if *bm != crate::MixBlendMode::Normal || computed.effects.is_some() {
-                computed.effects_mut().mix_blend_mode = *bm;
-            }
-        }
-        Property::TextShadow(raw) => {
-            if !raw.is_empty() || !computed.text_shadows().is_empty() {
-                computed.inherited_rare_mut().text_shadows = raw
-                    .iter()
-                    .map(|s| crate::TextShadow {
-                        offset_x: s.offset_x.resolve_with_context(ctx, ctx.em),
-                        offset_y: s.offset_y.resolve_with_context(ctx, ctx.em),
-                        blur_radius: Pt(s
-                            .blur_radius
-                            .resolve_with_context(ctx, ctx.em)
-                            .raw()
-                            .max(0.0)),
-                        color: s.color.as_ref().and_then(|c| match c {
-                            ColorValue::CurrentColor => None,
-                            other => Some(other.to_srgb_with_scheme(current_color, color_scheme)),
-                        }),
-                    })
-                    .collect();
-            }
-        }
-        Property::FontVariationSettings(list) => {
-            if computed.font_variation_settings() != list.as_slice() {
-                computed
-                    .inherited_rare_mut()
-                    .font_variation_settings
-                    .clone_from(list);
-            }
-        }
-        Property::ContainerType(ct) => {
-            if *ct != crate::ContainerType::Normal || computed.paged.is_some() {
-                computed.paged_mut().container_type = *ct;
-            }
-        }
-        Property::ContainerName(names) => {
-            if !names.is_empty() || computed.paged.is_some() {
-                computed.paged_mut().container_name.clone_from(names);
-            }
-        }
-        Property::Container(names, ct) => {
-            if !names.is_empty() || *ct != crate::ContainerType::Normal || computed.paged.is_some()
-            {
-                let paged = computed.paged_mut();
-                paged.container_name.clone_from(names);
-                paged.container_type = *ct;
-            }
-        }
-        Property::GridTemplateAreas(areas) => {
-            if !areas.areas.is_empty() || computed.grid.is_some() {
-                computed.grid_mut().template_areas = areas.clone();
-            }
-        }
-        Property::GridArea(val) => match val {
-            crate::GridAreaValue::Named(name) => {
-                let grid = computed.grid_mut();
-                grid.area = Some(name.clone());
-                grid.row_start = crate::GridLinePlacement::Auto;
-                grid.row_end = crate::GridLinePlacement::Auto;
-                grid.column_start = crate::GridLinePlacement::Auto;
-                grid.column_end = crate::GridLinePlacement::Auto;
-            }
-            crate::GridAreaValue::Lines {
-                row_start,
-                column_start,
-                row_end,
-                column_end,
-            } => {
-                let grid = computed.grid_mut();
-                grid.area = None;
-                grid.row_start = *row_start;
-                grid.column_start = *column_start;
-                grid.row_end = *row_end;
-                grid.column_end = *column_end;
-            }
-        },
-        Property::MarginInline(start, end) => {
-            let (s_val, s_auto) = match start {
-                MarginLength::Auto => (Pt::ZERO, true),
-                MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
-            };
-            let (e_val, e_auto) = match end {
-                MarginLength::Auto => (Pt::ZERO, true),
-                MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
-            };
-            if is_rtl {
-                computed.margin.right = s_val;
-                computed.set_margin_right_auto(s_auto);
-                computed.margin.left = e_val;
-                computed.set_margin_left_auto(e_auto);
-            } else {
-                computed.margin.left = s_val;
-                computed.set_margin_left_auto(s_auto);
-                computed.margin.right = e_val;
-                computed.set_margin_right_auto(e_auto);
-            }
-        }
-        Property::MarginBlock(start, end) => {
-            match start {
+            Property::MarginTop(l) | Property::MarginBlockStart(l) => match l {
                 MarginLength::Auto => {
                     computed.margin.top = Pt::ZERO;
                     computed.set_margin_top_auto(true);
@@ -3430,8 +3015,18 @@ fn apply_declarations_with_registry(
                     computed.margin.top = len.resolve_with_context(ctx, ctx.em);
                     computed.set_margin_top_auto(false);
                 }
-            }
-            match end {
+            },
+            Property::MarginRight(l) => match l {
+                MarginLength::Auto => {
+                    computed.margin.right = Pt::ZERO;
+                    computed.set_margin_right_auto(true);
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.right = len.resolve_with_context(ctx, ctx.em);
+                    computed.set_margin_right_auto(false);
+                }
+            },
+            Property::MarginBottom(l) | Property::MarginBlockEnd(l) => match l {
                 MarginLength::Auto => {
                     computed.margin.bottom = Pt::ZERO;
                     computed.set_margin_bottom_auto(true);
@@ -3440,204 +3035,744 @@ fn apply_declarations_with_registry(
                     computed.margin.bottom = len.resolve_with_context(ctx, ctx.em);
                     computed.set_margin_bottom_auto(false);
                 }
-            }
-        }
-        Property::PaddingInline(start, end) => {
-            let s = start.resolve_with_context(ctx, ctx.em);
-            let e = end.resolve_with_context(ctx, ctx.em);
-            if is_rtl {
-                computed.padding.right = s;
-                computed.padding.left = e;
-            } else {
-                computed.padding.left = s;
-                computed.padding.right = e;
-            }
-        }
-        Property::PaddingBlock(start, end) => {
-            computed.padding.top = start.resolve_with_context(ctx, ctx.em);
-            computed.padding.bottom = end.resolve_with_context(ctx, ctx.em);
-        }
-        Property::InsetInline(start, end) => {
-            let s = resolve_inset_len(start, ctx);
-            let e = resolve_inset_len(end, ctx);
-            if s != InsetValue::Auto || e != InsetValue::Auto || computed.positioning.is_some() {
-                let pos = computed.positioning_mut();
+            },
+            Property::MarginLeft(l) => match l {
+                MarginLength::Auto => {
+                    computed.margin.left = Pt::ZERO;
+                    computed.set_margin_left_auto(true);
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.left = len.resolve_with_context(ctx, ctx.em);
+                    computed.set_margin_left_auto(false);
+                }
+            },
+            Property::MarginInlineStart(l) => {
+                let (val, is_auto) = match l {
+                    MarginLength::Auto => (Pt::ZERO, true),
+                    MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
+                };
                 if is_rtl {
-                    pos.right = s;
-                    pos.left = e;
+                    computed.margin.right = val;
+                    computed.set_margin_right_auto(is_auto);
                 } else {
-                    pos.left = s;
-                    pos.right = e;
+                    computed.margin.left = val;
+                    computed.set_margin_left_auto(is_auto);
                 }
             }
-        }
-        Property::InsetInlineStart(v) => {
-            let val = resolve_inset_len(v, ctx);
-            if val != InsetValue::Auto || computed.positioning.is_some() {
-                let pos = computed.positioning_mut();
+            Property::MarginInlineEnd(l) => {
+                let (val, is_auto) = match l {
+                    MarginLength::Auto => (Pt::ZERO, true),
+                    MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
+                };
                 if is_rtl {
-                    pos.right = val;
+                    computed.margin.left = val;
+                    computed.set_margin_left_auto(is_auto);
                 } else {
-                    pos.left = val;
+                    computed.margin.right = val;
+                    computed.set_margin_right_auto(is_auto);
                 }
             }
-        }
-        Property::InsetInlineEnd(v) => {
-            let val = resolve_inset_len(v, ctx);
-            if val != InsetValue::Auto || computed.positioning.is_some() {
-                let pos = computed.positioning_mut();
+            Property::Padding(b) => {
+                computed.padding = Edges {
+                    top: b.top.resolve_with_context(ctx, ctx.em),
+                    right: b.right.resolve_with_context(ctx, ctx.em),
+                    bottom: b.bottom.resolve_with_context(ctx, ctx.em),
+                    left: b.left.resolve_with_context(ctx, ctx.em),
+                };
+            }
+            Property::PaddingTop(l) | Property::PaddingBlockStart(l) => {
+                computed.padding.top = l.resolve_with_context(ctx, ctx.em);
+            }
+            Property::PaddingRight(l) => {
+                computed.padding.right = l.resolve_with_context(ctx, ctx.em);
+            }
+            Property::PaddingBottom(l) | Property::PaddingBlockEnd(l) => {
+                computed.padding.bottom = l.resolve_with_context(ctx, ctx.em);
+            }
+            Property::PaddingLeft(l) => computed.padding.left = l.resolve_with_context(ctx, ctx.em),
+            Property::PaddingInlineStart(l) => {
+                let val = l.resolve_with_context(ctx, ctx.em);
                 if is_rtl {
-                    pos.left = val;
+                    computed.padding.right = val;
                 } else {
-                    pos.right = val;
+                    computed.padding.left = val;
                 }
             }
-        }
-        Property::InsetBlock(start, end) => {
-            let s = resolve_inset_len(start, ctx);
-            let e = resolve_inset_len(end, ctx);
-            if s != InsetValue::Auto || e != InsetValue::Auto || computed.positioning.is_some() {
-                let pos = computed.positioning_mut();
-                pos.top = s;
-                pos.bottom = e;
+            Property::PaddingInlineEnd(l) => {
+                let val = l.resolve_with_context(ctx, ctx.em);
+                if is_rtl {
+                    computed.padding.left = val;
+                } else {
+                    computed.padding.right = val;
+                }
             }
-        }
-        Property::BorderInline(sh) => {
-            pending_borders.set_side(BorderSideSlot::Left, sh);
-            pending_borders.set_side(BorderSideSlot::Right, sh);
-        }
-        Property::BorderBlock(sh) => {
-            pending_borders.set_side(BorderSideSlot::Top, sh);
-            pending_borders.set_side(BorderSideSlot::Bottom, sh);
-        }
-        Property::BorderInlineWidth(l) => {
-            pending_borders.left_width = Some(l.clone());
-            pending_borders.right_width = Some(l.clone());
-        }
-        Property::BorderBlockWidth(l) => {
-            pending_borders.top_width = Some(l.clone());
-            pending_borders.bottom_width = Some(l.clone());
-        }
-        Property::BorderInlineStartWidth(l) => {
-            if is_rtl {
-                pending_borders.right_width = Some(l.clone());
-            } else {
-                pending_borders.left_width = Some(l.clone());
+            Property::Border(sh) => {
+                pending_borders.set_side(BorderSideSlot::Top, sh);
+                pending_borders.set_side(BorderSideSlot::Right, sh);
+                pending_borders.set_side(BorderSideSlot::Bottom, sh);
+                pending_borders.set_side(BorderSideSlot::Left, sh);
             }
-        }
-        Property::BorderInlineEndWidth(l) => {
-            if is_rtl {
-                pending_borders.left_width = Some(l.clone());
-            } else {
-                pending_borders.right_width = Some(l.clone());
+            Property::BorderTop(sh) | Property::BorderBlockStart(sh) => {
+                pending_borders.set_side(BorderSideSlot::Top, sh);
             }
-        }
-        Property::BorderInlineStyle(s) => {
-            pending_borders.left_style = Some(*s);
-            pending_borders.right_style = Some(*s);
-        }
-        Property::BorderBlockStyle(s) => {
-            pending_borders.top_style = Some(*s);
-            pending_borders.bottom_style = Some(*s);
-        }
-        Property::BorderInlineStartStyle(s) => {
-            if is_rtl {
+            Property::BorderRight(sh) => pending_borders.set_side(BorderSideSlot::Right, sh),
+            Property::BorderBottom(sh) | Property::BorderBlockEnd(sh) => {
+                pending_borders.set_side(BorderSideSlot::Bottom, sh);
+            }
+            Property::BorderLeft(sh) => pending_borders.set_side(BorderSideSlot::Left, sh),
+            Property::BorderInlineStart(sh) => pending_borders.set_side(
+                if is_rtl {
+                    BorderSideSlot::Right
+                } else {
+                    BorderSideSlot::Left
+                },
+                sh,
+            ),
+            Property::BorderInlineEnd(sh) => pending_borders.set_side(
+                if is_rtl {
+                    BorderSideSlot::Left
+                } else {
+                    BorderSideSlot::Right
+                },
+                sh,
+            ),
+            Property::BorderWidth(b) => {
+                pending_borders.top_width = Some(b.top.clone());
+                pending_borders.right_width = Some(b.right.clone());
+                pending_borders.bottom_width = Some(b.bottom.clone());
+                pending_borders.left_width = Some(b.left.clone());
+            }
+            Property::BorderTopWidth(l) | Property::BorderBlockStartWidth(l) => {
+                pending_borders.top_width = Some(l.clone());
+            }
+            Property::BorderRightWidth(l) => pending_borders.right_width = Some(l.clone()),
+            Property::BorderBottomWidth(l) | Property::BorderBlockEndWidth(l) => {
+                pending_borders.bottom_width = Some(l.clone());
+            }
+            Property::BorderLeftWidth(l) => pending_borders.left_width = Some(l.clone()),
+            Property::BorderStyle(s) => {
+                pending_borders.top_style = Some(*s);
                 pending_borders.right_style = Some(*s);
-            } else {
+                pending_borders.bottom_style = Some(*s);
                 pending_borders.left_style = Some(*s);
             }
-        }
-        Property::BorderInlineEndStyle(s) => {
-            if is_rtl {
+            Property::BorderTopStyle(s) | Property::BorderBlockStartStyle(s) => {
+                pending_borders.top_style = Some(*s);
+            }
+            Property::BorderRightStyle(s) => pending_borders.right_style = Some(*s),
+            Property::BorderBottomStyle(s) | Property::BorderBlockEndStyle(s) => {
+                pending_borders.bottom_style = Some(*s);
+            }
+            Property::BorderLeftStyle(s) => pending_borders.left_style = Some(*s),
+            Property::BorderColor(c) => {
+                pending_borders.top_color = Some(c.clone());
+                pending_borders.right_color = Some(c.clone());
+                pending_borders.bottom_color = Some(c.clone());
+                pending_borders.left_color = Some(c.clone());
+            }
+            Property::BorderTopColor(c) | Property::BorderBlockStartColor(c) => {
+                pending_borders.top_color = Some(c.clone());
+            }
+            Property::BorderRightColor(c) => pending_borders.right_color = Some(c.clone()),
+            Property::BorderBottomColor(c) | Property::BorderBlockEndColor(c) => {
+                pending_borders.bottom_color = Some(c.clone());
+            }
+            Property::BorderLeftColor(c) => pending_borders.left_color = Some(c.clone()),
+            Property::BorderRadius(r) => {
+                computed.border_radius = CornerRadii {
+                    top_left: Pt(r.top_left.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
+                    top_right: Pt(r.top_right.resolve_with_context(ctx, ctx.em).raw().max(0.0)),
+                    bottom_right: Pt(r
+                        .bottom_right
+                        .resolve_with_context(ctx, ctx.em)
+                        .raw()
+                        .max(0.0)),
+                    bottom_left: Pt(r
+                        .bottom_left
+                        .resolve_with_context(ctx, ctx.em)
+                        .raw()
+                        .max(0.0)),
+                };
+            }
+            Property::BorderTopLeftRadius(l) => {
+                computed.border_radius.top_left =
+                    Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            }
+            Property::BorderTopRightRadius(l) => {
+                computed.border_radius.top_right =
+                    Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            }
+            Property::BorderBottomRightRadius(l) => {
+                computed.border_radius.bottom_right =
+                    Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            }
+            Property::BorderBottomLeftRadius(l) => {
+                computed.border_radius.bottom_left =
+                    Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+            }
+            Property::BorderCollapse(bc) => computed.border_collapse = *bc,
+            Property::BorderSpacing(h, v) => {
+                computed.border_spacing = (
+                    h.resolve_with_context(ctx, ctx.em),
+                    v.resolve_with_context(ctx, ctx.em),
+                );
+            }
+            Property::TableLayout(tl) => computed.table_layout = *tl,
+            Property::CaptionSide(cs) => computed.caption_side = *cs,
+            Property::FlexDirection(d) => computed.flex_mut().direction = *d,
+            Property::FlexWrap(w) => computed.flex_mut().wrap = *w,
+            Property::FlexFlow(d, w) => {
+                let flex = computed.flex_mut();
+                if let Some(dir) = d {
+                    flex.direction = *dir;
+                }
+                if let Some(wrap) = w {
+                    flex.wrap = *wrap;
+                }
+            }
+            Property::FlexGrow(g) => computed.flex_mut().grow = *g,
+            Property::FlexShrink(s) => computed.flex_mut().shrink = *s,
+            Property::FlexBasis(b) => computed.flex_mut().basis = resolve_size_len(b, ctx),
+            Property::Flex(sh) => {
+                let flex = computed.flex_mut();
+                flex.grow = sh.grow;
+                flex.shrink = sh.shrink;
+                flex.basis = resolve_size_len(&sh.basis, ctx);
+            }
+            Property::JustifyContent(jc) => computed.flex_mut().justify_content = *jc,
+            Property::AlignItems(ai) => computed.flex_mut().align_items = *ai,
+            Property::AlignSelf(aself) => computed.flex_mut().align_self = *aself,
+            Property::AlignContent(ac) => computed.flex_mut().align_content = *ac,
+            Property::JustifyItems(ji) => computed.flex_mut().justify_items = *ji,
+            Property::JustifySelf(js) => computed.flex_mut().justify_self = *js,
+            Property::Gap(g) => {
+                let flex = computed.flex_mut();
+                flex.row_gap = resolve_gap_len(&g.row, ctx);
+                flex.column_gap = resolve_gap_len(&g.column, ctx);
+            }
+            Property::RowGap(l) => computed.flex_mut().row_gap = resolve_gap_len(l, ctx),
+            Property::ColumnGap(l) => computed.flex_mut().column_gap = resolve_gap_len(l, ctx),
+            Property::Order(o) => computed.flex_mut().order = *o,
+            Property::GridTemplateColumns(entries) => {
+                computed.grid_mut().template_columns = entries
+                    .iter()
+                    .map(|e| resolve_grid_track_entry(e, ctx))
+                    .collect();
+            }
+            Property::GridTemplateRows(entries) => {
+                computed.grid_mut().template_rows = entries
+                    .iter()
+                    .map(|e| resolve_grid_track_entry(e, ctx))
+                    .collect();
+            }
+            Property::GridAutoColumns(tracks) => {
+                computed.grid_mut().auto_columns = tracks
+                    .iter()
+                    .map(|t| resolve_grid_track_size(t, ctx))
+                    .collect();
+            }
+            Property::GridAutoRows(tracks) => {
+                computed.grid_mut().auto_rows = tracks
+                    .iter()
+                    .map(|t| resolve_grid_track_size(t, ctx))
+                    .collect();
+            }
+            Property::GridAutoFlow(flow) => computed.grid_mut().auto_flow = *flow,
+            Property::GridColumn(s, e) => {
+                let grid = computed.grid_mut();
+                grid.column_start = *s;
+                grid.column_end = *e;
+            }
+            Property::GridColumnStart(s) => computed.grid_mut().column_start = *s,
+            Property::GridColumnEnd(e) => computed.grid_mut().column_end = *e,
+            Property::GridRow(s, e) => {
+                let grid = computed.grid_mut();
+                grid.row_start = *s;
+                grid.row_end = *e;
+            }
+            Property::GridRowStart(s) => computed.grid_mut().row_start = *s,
+            Property::GridRowEnd(e) => computed.grid_mut().row_end = *e,
+            Property::ObjectFit(of) => computed.object_fit = *of,
+            Property::ObjectPosition(pos) => {
+                let v = resolve_background_position(pos, ctx);
+                if v != BackgroundPosition::default() || computed.sizing.is_some() {
+                    computed.sizing_mut().object_position = v;
+                }
+            }
+            Property::Page(name) => {
+                if computed.page() != name.as_deref() {
+                    computed.inherited_rare_mut().page.clone_from(name);
+                }
+            }
+            Property::Position(pos) => {
+                if computed.position() != pos {
+                    computed.positioning_mut().position = pos.clone();
+                }
+            }
+            Property::Top(sz) | Property::InsetBlockStart(sz) => {
+                let v = resolve_inset_len(sz, ctx);
+                if v != InsetValue::Auto || computed.positioning.is_some() {
+                    computed.positioning_mut().top = v;
+                }
+            }
+            Property::Right(sz) => {
+                let v = resolve_inset_len(sz, ctx);
+                if v != InsetValue::Auto || computed.positioning.is_some() {
+                    computed.positioning_mut().right = v;
+                }
+            }
+            Property::Bottom(sz) | Property::InsetBlockEnd(sz) => {
+                let v = resolve_inset_len(sz, ctx);
+                if v != InsetValue::Auto || computed.positioning.is_some() {
+                    computed.positioning_mut().bottom = v;
+                }
+            }
+            Property::Left(sz) => {
+                let v = resolve_inset_len(sz, ctx);
+                if v != InsetValue::Auto || computed.positioning.is_some() {
+                    computed.positioning_mut().left = v;
+                }
+            }
+            Property::Inset(b) => {
+                let pos = computed.positioning_mut();
+                pos.top = resolve_margin_as_inset(&b.top, ctx);
+                pos.right = resolve_margin_as_inset(&b.right, ctx);
+                pos.bottom = resolve_margin_as_inset(&b.bottom, ctx);
+                pos.left = resolve_margin_as_inset(&b.left, ctx);
+            }
+            Property::ZIndex(z) => {
+                if *z != crate::ZIndex::Auto || computed.positioning.is_some() {
+                    computed.positioning_mut().z_index = *z;
+                }
+            }
+            Property::Float(f) => computed.float_mode = *f,
+            Property::Clear(c) => computed.clear = *c,
+            Property::StringSet(entries) => {
+                if !entries.is_empty() || computed.paged.is_some() {
+                    computed.paged_mut().string_set.clone_from(entries);
+                }
+            }
+            Property::Content(val) => {
+                if computed.content() != val {
+                    computed.paged_mut().content = val.clone();
+                }
+            }
+            Property::BookmarkLevel(lvl) => {
+                if *lvl != crate::BookmarkLevel::None || computed.paged.is_some() {
+                    computed.paged_mut().bookmark_level = *lvl;
+                }
+            }
+            Property::BookmarkLabel(lbl) => {
+                if lbl.is_some() || computed.paged.is_some() {
+                    computed.paged_mut().bookmark_label.clone_from(lbl);
+                }
+            }
+            Property::BookmarkState(st) => {
+                if *st != crate::BookmarkState::Open || computed.paged.is_some() {
+                    computed.paged_mut().bookmark_state = *st;
+                }
+            }
+            Property::CounterReset(ops) => {
+                if !ops.is_empty() || computed.paged.is_some() {
+                    computed.paged_mut().counter_reset.clone_from(ops);
+                }
+            }
+            Property::CounterIncrement(ops) => {
+                if !ops.is_empty() || computed.paged.is_some() {
+                    computed.paged_mut().counter_increment.clone_from(ops);
+                }
+            }
+            Property::BreakBefore(r) => computed.break_before = *r,
+            Property::BreakAfter(r) => computed.break_after = *r,
+            Property::BreakInside(r) => computed.break_inside = *r,
+            Property::Orphans(n) => computed.orphans = *n,
+            Property::Widows(n) => computed.widows = *n,
+            Property::ColumnCount(c) => {
+                if *c != crate::ColumnCount::Auto || computed.multicol.is_some() {
+                    computed.multicol_mut().column_count = *c;
+                }
+            }
+            Property::ColumnWidth(w) => {
+                let v = resolve_column_width(w, ctx);
+                if v != ColumnWidth::Auto || computed.multicol.is_some() {
+                    computed.multicol_mut().column_width = v;
+                }
+            }
+            Property::Columns(sh) => {
+                let mc = computed.multicol_mut();
+                mc.column_count = sh.count;
+                mc.column_width = resolve_column_width(&sh.width, ctx);
+            }
+            Property::ColumnRule(sh) => pending_column_rule.set(sh),
+            Property::ColumnRuleWidth(l) => pending_column_rule.width = Some(l.clone()),
+            Property::ColumnRuleStyle(s) => pending_column_rule.style = Some(*s),
+            Property::ColumnRuleColor(c) => pending_column_rule.color = Some(c.clone()),
+            Property::ColumnSpan(sp) => {
+                if *sp != crate::ColumnSpan::None || computed.multicol.is_some() {
+                    computed.multicol_mut().column_span = *sp;
+                }
+            }
+            Property::ColumnFill(f) => {
+                if *f != crate::ColumnFill::Balance || computed.multicol.is_some() {
+                    computed.multicol_mut().column_fill = *f;
+                }
+            }
+            Property::Hyphens(h) => computed.hyphens = *h,
+            Property::FontFeatureSettings(list) => {
+                if computed.font_feature_settings() != list.as_slice() {
+                    computed
+                        .inherited_rare_mut()
+                        .font_feature_settings
+                        .clone_from(list);
+                }
+            }
+            Property::FontVariantNumeric(fvn) => computed.font_variant_numeric = *fvn,
+            Property::WordSpacing(l) => computed.word_spacing = l.resolve_with_context(ctx, ctx.em),
+            Property::BoxDecorationBreak(b) => computed.box_decoration_break = *b,
+            Property::TextOverflow(t) => computed.text_overflow = *t,
+            Property::Outline(sh) => pending_outline.set(sh),
+            Property::OutlineWidth(l) => pending_outline.width = Some(l.clone()),
+            Property::OutlineStyle(s) => pending_outline.style = Some(*s),
+            Property::OutlineColor(c) => pending_outline.color = Some(c.clone()),
+            Property::OutlineOffset(l) => {
+                let v = l.resolve_with_context(ctx, ctx.em);
+                if v != Pt::ZERO || computed.effects.is_some() {
+                    computed.effects_mut().outline_offset = v;
+                }
+            }
+            Property::ClipPath(cp) => {
+                let v = resolve_clip_path(cp, ctx);
+                if v != ClipPath::None || computed.effects.is_some() {
+                    computed.effects_mut().clip_path = v;
+                }
+            }
+            Property::MixBlendMode(bm) => {
+                if *bm != crate::MixBlendMode::Normal || computed.effects.is_some() {
+                    computed.effects_mut().mix_blend_mode = *bm;
+                }
+            }
+            Property::TextShadow(raw) => {
+                if !raw.is_empty() || !computed.text_shadows().is_empty() {
+                    computed.inherited_rare_mut().text_shadows = raw
+                        .iter()
+                        .map(|s| crate::TextShadow {
+                            offset_x: s.offset_x.resolve_with_context(ctx, ctx.em),
+                            offset_y: s.offset_y.resolve_with_context(ctx, ctx.em),
+                            blur_radius: Pt(s
+                                .blur_radius
+                                .resolve_with_context(ctx, ctx.em)
+                                .raw()
+                                .max(0.0)),
+                            color: s.color.as_ref().and_then(|c| match c {
+                                ColorValue::CurrentColor => None,
+                                other => {
+                                    Some(other.to_srgb_with_scheme(current_color, color_scheme))
+                                }
+                            }),
+                        })
+                        .collect();
+                }
+            }
+            Property::FontVariationSettings(list) => {
+                if computed.font_variation_settings() != list.as_slice() {
+                    computed
+                        .inherited_rare_mut()
+                        .font_variation_settings
+                        .clone_from(list);
+                }
+            }
+            Property::ContainerType(ct) => {
+                if *ct != crate::ContainerType::Normal || computed.paged.is_some() {
+                    computed.paged_mut().container_type = *ct;
+                }
+            }
+            Property::ContainerName(names) => {
+                if !names.is_empty() || computed.paged.is_some() {
+                    computed.paged_mut().container_name.clone_from(names);
+                }
+            }
+            Property::Container(names, ct) => {
+                if !names.is_empty()
+                    || *ct != crate::ContainerType::Normal
+                    || computed.paged.is_some()
+                {
+                    let paged = computed.paged_mut();
+                    paged.container_name.clone_from(names);
+                    paged.container_type = *ct;
+                }
+            }
+            Property::GridTemplateAreas(areas) => {
+                if !areas.areas.is_empty() || computed.grid.is_some() {
+                    computed.grid_mut().template_areas = areas.clone();
+                }
+            }
+            Property::GridArea(val) => match val {
+                crate::GridAreaValue::Named(name) => {
+                    let grid = computed.grid_mut();
+                    grid.area = Some(name.clone());
+                    grid.row_start = crate::GridLinePlacement::Auto;
+                    grid.row_end = crate::GridLinePlacement::Auto;
+                    grid.column_start = crate::GridLinePlacement::Auto;
+                    grid.column_end = crate::GridLinePlacement::Auto;
+                }
+                crate::GridAreaValue::Lines {
+                    row_start,
+                    column_start,
+                    row_end,
+                    column_end,
+                } => {
+                    let grid = computed.grid_mut();
+                    grid.area = None;
+                    grid.row_start = *row_start;
+                    grid.column_start = *column_start;
+                    grid.row_end = *row_end;
+                    grid.column_end = *column_end;
+                }
+            },
+            Property::MarginInline(start, end) => {
+                let (s_val, s_auto) = match start {
+                    MarginLength::Auto => (Pt::ZERO, true),
+                    MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
+                };
+                let (e_val, e_auto) = match end {
+                    MarginLength::Auto => (Pt::ZERO, true),
+                    MarginLength::Length(len) => (len.resolve_with_context(ctx, ctx.em), false),
+                };
+                if is_rtl {
+                    computed.margin.right = s_val;
+                    computed.set_margin_right_auto(s_auto);
+                    computed.margin.left = e_val;
+                    computed.set_margin_left_auto(e_auto);
+                } else {
+                    computed.margin.left = s_val;
+                    computed.set_margin_left_auto(s_auto);
+                    computed.margin.right = e_val;
+                    computed.set_margin_right_auto(e_auto);
+                }
+            }
+            Property::MarginBlock(start, end) => {
+                match start {
+                    MarginLength::Auto => {
+                        computed.margin.top = Pt::ZERO;
+                        computed.set_margin_top_auto(true);
+                    }
+                    MarginLength::Length(len) => {
+                        computed.margin.top = len.resolve_with_context(ctx, ctx.em);
+                        computed.set_margin_top_auto(false);
+                    }
+                }
+                match end {
+                    MarginLength::Auto => {
+                        computed.margin.bottom = Pt::ZERO;
+                        computed.set_margin_bottom_auto(true);
+                    }
+                    MarginLength::Length(len) => {
+                        computed.margin.bottom = len.resolve_with_context(ctx, ctx.em);
+                        computed.set_margin_bottom_auto(false);
+                    }
+                }
+            }
+            Property::PaddingInline(start, end) => {
+                let s = start.resolve_with_context(ctx, ctx.em);
+                let e = end.resolve_with_context(ctx, ctx.em);
+                if is_rtl {
+                    computed.padding.right = s;
+                    computed.padding.left = e;
+                } else {
+                    computed.padding.left = s;
+                    computed.padding.right = e;
+                }
+            }
+            Property::PaddingBlock(start, end) => {
+                computed.padding.top = start.resolve_with_context(ctx, ctx.em);
+                computed.padding.bottom = end.resolve_with_context(ctx, ctx.em);
+            }
+            Property::InsetInline(start, end) => {
+                let s = resolve_inset_len(start, ctx);
+                let e = resolve_inset_len(end, ctx);
+                if s != InsetValue::Auto || e != InsetValue::Auto || computed.positioning.is_some()
+                {
+                    let pos = computed.positioning_mut();
+                    if is_rtl {
+                        pos.right = s;
+                        pos.left = e;
+                    } else {
+                        pos.left = s;
+                        pos.right = e;
+                    }
+                }
+            }
+            Property::InsetInlineStart(v) => {
+                let val = resolve_inset_len(v, ctx);
+                if val != InsetValue::Auto || computed.positioning.is_some() {
+                    let pos = computed.positioning_mut();
+                    if is_rtl {
+                        pos.right = val;
+                    } else {
+                        pos.left = val;
+                    }
+                }
+            }
+            Property::InsetInlineEnd(v) => {
+                let val = resolve_inset_len(v, ctx);
+                if val != InsetValue::Auto || computed.positioning.is_some() {
+                    let pos = computed.positioning_mut();
+                    if is_rtl {
+                        pos.left = val;
+                    } else {
+                        pos.right = val;
+                    }
+                }
+            }
+            Property::InsetBlock(start, end) => {
+                let s = resolve_inset_len(start, ctx);
+                let e = resolve_inset_len(end, ctx);
+                if s != InsetValue::Auto || e != InsetValue::Auto || computed.positioning.is_some()
+                {
+                    let pos = computed.positioning_mut();
+                    pos.top = s;
+                    pos.bottom = e;
+                }
+            }
+            Property::BorderInline(sh) => {
+                pending_borders.set_side(BorderSideSlot::Left, sh);
+                pending_borders.set_side(BorderSideSlot::Right, sh);
+            }
+            Property::BorderBlock(sh) => {
+                pending_borders.set_side(BorderSideSlot::Top, sh);
+                pending_borders.set_side(BorderSideSlot::Bottom, sh);
+            }
+            Property::BorderInlineWidth(l) => {
+                pending_borders.left_width = Some(l.clone());
+                pending_borders.right_width = Some(l.clone());
+            }
+            Property::BorderBlockWidth(l) => {
+                pending_borders.top_width = Some(l.clone());
+                pending_borders.bottom_width = Some(l.clone());
+            }
+            Property::BorderInlineStartWidth(l) => {
+                if is_rtl {
+                    pending_borders.right_width = Some(l.clone());
+                } else {
+                    pending_borders.left_width = Some(l.clone());
+                }
+            }
+            Property::BorderInlineEndWidth(l) => {
+                if is_rtl {
+                    pending_borders.left_width = Some(l.clone());
+                } else {
+                    pending_borders.right_width = Some(l.clone());
+                }
+            }
+            Property::BorderInlineStyle(s) => {
                 pending_borders.left_style = Some(*s);
-            } else {
                 pending_borders.right_style = Some(*s);
             }
-        }
-        Property::BorderInlineColor(c) => {
-            pending_borders.left_color = Some(c.clone());
-            pending_borders.right_color = Some(c.clone());
-        }
-        Property::BorderBlockColor(c) => {
-            pending_borders.top_color = Some(c.clone());
-            pending_borders.bottom_color = Some(c.clone());
-        }
-        Property::BorderInlineStartColor(c) => {
-            if is_rtl {
-                pending_borders.right_color = Some(c.clone());
-            } else {
+            Property::BorderBlockStyle(s) => {
+                pending_borders.top_style = Some(*s);
+                pending_borders.bottom_style = Some(*s);
+            }
+            Property::BorderInlineStartStyle(s) => {
+                if is_rtl {
+                    pending_borders.right_style = Some(*s);
+                } else {
+                    pending_borders.left_style = Some(*s);
+                }
+            }
+            Property::BorderInlineEndStyle(s) => {
+                if is_rtl {
+                    pending_borders.left_style = Some(*s);
+                } else {
+                    pending_borders.right_style = Some(*s);
+                }
+            }
+            Property::BorderInlineColor(c) => {
                 pending_borders.left_color = Some(c.clone());
-            }
-        }
-        Property::BorderInlineEndColor(c) => {
-            if is_rtl {
-                pending_borders.left_color = Some(c.clone());
-            } else {
                 pending_borders.right_color = Some(c.clone());
             }
-        }
-        Property::BorderStartStartRadius(l) => {
-            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-            if is_rtl {
-                computed.border_radius.top_right = r;
-            } else {
-                computed.border_radius.top_left = r;
+            Property::BorderBlockColor(c) => {
+                pending_borders.top_color = Some(c.clone());
+                pending_borders.bottom_color = Some(c.clone());
             }
-        }
-        Property::BorderStartEndRadius(l) => {
-            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-            if is_rtl {
-                computed.border_radius.top_left = r;
-            } else {
-                computed.border_radius.top_right = r;
+            Property::BorderInlineStartColor(c) => {
+                if is_rtl {
+                    pending_borders.right_color = Some(c.clone());
+                } else {
+                    pending_borders.left_color = Some(c.clone());
+                }
             }
-        }
-        Property::BorderEndStartRadius(l) => {
-            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-            if is_rtl {
-                computed.border_radius.bottom_right = r;
-            } else {
-                computed.border_radius.bottom_left = r;
+            Property::BorderInlineEndColor(c) => {
+                if is_rtl {
+                    pending_borders.left_color = Some(c.clone());
+                } else {
+                    pending_borders.right_color = Some(c.clone());
+                }
             }
-        }
-        Property::BorderEndEndRadius(l) => {
-            let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
-            if is_rtl {
-                computed.border_radius.bottom_left = r;
-            } else {
-                computed.border_radius.bottom_right = r;
+            Property::BorderStartStartRadius(l) => {
+                let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+                if is_rtl {
+                    computed.border_radius.top_right = r;
+                } else {
+                    computed.border_radius.top_left = r;
+                }
             }
-        }
-        Property::SvgFill(paint) => {
-            computed.svg_mut().fill = Some(resolve_svg_paint(paint, current_color, color_scheme));
-            computed.svg_direct_props |= crate::SVG_PROP_FILL;
-        }
-        Property::SvgStroke(paint) => {
-            computed.svg_mut().stroke = Some(resolve_svg_paint(paint, current_color, color_scheme));
-            computed.svg_direct_props |= crate::SVG_PROP_STROKE;
-        }
-        Property::SvgStrokeWidth(len) => {
-            computed.svg_mut().stroke_width =
-                Some(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)));
-            computed.svg_direct_props |= crate::SVG_PROP_STROKE_WIDTH;
-        }
-        Property::SvgFillOpacity(v) => {
-            computed.svg_mut().fill_opacity = Some(v.clamp(0.0, 1.0));
-            computed.svg_direct_props |= crate::SVG_PROP_FILL_OPACITY;
-        }
-        Property::SvgStrokeOpacity(v) => {
-            computed.svg_mut().stroke_opacity = Some(v.clamp(0.0, 1.0));
-            computed.svg_direct_props |= crate::SVG_PROP_STROKE_OPACITY;
-        }
-        Property::EmptyCells(ec) => computed.empty_cells = *ec,
-        Property::LineClamp(lc) => {
-            if lc.is_some() || computed.sizing.is_some() {
-                computed.sizing_mut().line_clamp = *lc;
+            Property::BorderStartEndRadius(l) => {
+                let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+                if is_rtl {
+                    computed.border_radius.top_left = r;
+                } else {
+                    computed.border_radius.top_right = r;
+                }
             }
-        }
-        Property::BackgroundOrigin(bo) => {
-            if *bo != crate::BackgroundOrigin::PaddingBox || computed.background.is_some() {
-                computed.background_mut().origin = *bo;
+            Property::BorderEndStartRadius(l) => {
+                let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+                if is_rtl {
+                    computed.border_radius.bottom_right = r;
+                } else {
+                    computed.border_radius.bottom_left = r;
+                }
+            }
+            Property::BorderEndEndRadius(l) => {
+                let r = Pt(l.resolve_with_context(ctx, ctx.em).raw().max(0.0));
+                if is_rtl {
+                    computed.border_radius.bottom_left = r;
+                } else {
+                    computed.border_radius.bottom_right = r;
+                }
+            }
+            Property::SvgFill(paint) => {
+                computed.svg_mut().fill =
+                    Some(resolve_svg_paint(paint, current_color, color_scheme));
+                computed.svg_direct_props |= crate::SVG_PROP_FILL;
+            }
+            Property::SvgStroke(paint) => {
+                computed.svg_mut().stroke =
+                    Some(resolve_svg_paint(paint, current_color, color_scheme));
+                computed.svg_direct_props |= crate::SVG_PROP_STROKE;
+            }
+            Property::SvgStrokeWidth(len) => {
+                computed.svg_mut().stroke_width =
+                    Some(Pt(len.resolve_with_context(ctx, ctx.em).raw().max(0.0)));
+                computed.svg_direct_props |= crate::SVG_PROP_STROKE_WIDTH;
+            }
+            Property::SvgFillOpacity(v) => {
+                computed.svg_mut().fill_opacity = Some(v.clamp(0.0, 1.0));
+                computed.svg_direct_props |= crate::SVG_PROP_FILL_OPACITY;
+            }
+            Property::SvgStrokeOpacity(v) => {
+                computed.svg_mut().stroke_opacity = Some(v.clamp(0.0, 1.0));
+                computed.svg_direct_props |= crate::SVG_PROP_STROKE_OPACITY;
+            }
+            Property::EmptyCells(ec) => computed.empty_cells = *ec,
+            Property::LineClamp(lc) => {
+                if lc.is_some() || computed.sizing.is_some() {
+                    computed.sizing_mut().line_clamp = *lc;
+                }
+            }
+            Property::BackgroundOrigin(bo) => {
+                if *bo != crate::BackgroundOrigin::PaddingBox || computed.background.is_some() {
+                    computed.background_mut().origin = *bo;
+                }
             }
         }
     });
@@ -3645,6 +3780,11 @@ fn apply_declarations_with_registry(
     let (borders, cmyk_borders) =
         pending_borders.resolve(current_color, current_cmyk, color_scheme, ctx);
     computed.borders = borders;
+    if let Some(default_top) = preserve_default_top_border
+        && !top_border_overridden
+    {
+        computed.borders.top = default_top;
+    }
     if cmyk_borders != BorderCmykColors::default() || computed.cmyk.is_some() {
         computed.cmyk_mut().border_colors = cmyk_borders;
     }
@@ -5114,5 +5254,162 @@ mod tests {
 
         let has_sib = crate::parser::parse_stylesheet("h2:has(~ .note) { color: green; }");
         assert!(RuleIndex::build(&has_sib).needs_dom_index);
+    }
+
+    #[test]
+    fn root_rem_rlh_line_height_inheritance_and_zero_font_size() {
+        let doc = pagedom_dom::parse_html(
+            r#"<html><body>
+                <div class="num"><span class="child">a</span></div>
+                <div class="len"><span class="child">b</span></div>
+                <div class="zero">c</div>
+            </body></html>"#,
+        )
+        .unwrap();
+        let sheet = crate::parser::parse_stylesheet(
+            "
+            html { font-size: 20pt; line-height: 30pt; padding-left: 2rem; margin-top: 1rlh; }
+            .num { font-size: 10pt; line-height: 1.5; }
+            .num .child { font-size: 20pt; }
+            .len { font-size: 10pt; line-height: 20pt; }
+            .len .child { font-size: 30pt; }
+            .zero { font-size: 0; line-height: 2em; margin-top: 1lh; }
+            ",
+        );
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+        let html_id = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "html"))
+            .unwrap();
+        let hs = tree.get(html_id);
+        assert!((hs.padding.left.raw() - 40.0).abs() < 0.01);
+        assert!((hs.margin.top.raw() - 30.0).abs() < 0.01);
+
+        let find_el = |cls: &str, child: bool| {
+            doc.descendants(doc.root())
+                .find(|&n| {
+                    doc.element(n).is_some_and(|e| {
+                        if child {
+                            e.has_class("child")
+                                && doc
+                                    .get(n)
+                                    .parent
+                                    .and_then(|p| doc.element(p))
+                                    .is_some_and(|pe| pe.has_class(cls))
+                        } else {
+                            e.has_class(cls)
+                        }
+                    })
+                })
+                .unwrap()
+        };
+        let num_child = tree.get(find_el("num", true));
+        assert_eq!(num_child.line_height, LineHeight::Number(1.5));
+        assert!((num_child.resolved_line_height().raw() - 30.0).abs() < 0.01);
+
+        let len_child = tree.get(find_el("len", true));
+        assert_eq!(len_child.line_height, LineHeight::Length(Pt(20.0)));
+        assert!((len_child.resolved_line_height().raw() - 20.0).abs() < 0.01);
+
+        let zero = tree.get(find_el("zero", false));
+        assert!(zero.resolved_line_height().raw().is_finite());
+        assert!(zero.margin.top.raw().is_finite());
+        assert!((zero.resolved_line_height().raw()).abs() < 0.01);
+
+        // `line-height: 2rem` on `<html>` resolves against `<html>`'s own `font-size: 20pt` -> `40pt`.
+        let rem_lh_doc = pagedom_dom::parse_html("<html><body>x</body></html>").unwrap();
+        let rem_lh_sheet =
+            crate::parser::parse_stylesheet("html { font-size: 20pt; line-height: 2rem; }");
+        let rem_lh_tree = resolve_styles(&rem_lh_doc, &rem_lh_sheet, PageStyle::default());
+        let rem_html_id = rem_lh_doc
+            .descendants(rem_lh_doc.root())
+            .find(|&n| rem_lh_doc.element(n).is_some_and(|e| e.tag == "html"))
+            .unwrap();
+        let rem_hs = rem_lh_tree.get(rem_html_id);
+        assert_eq!(rem_hs.line_height, LineHeight::Length(Pt(40.0)));
+        assert!((rem_hs.resolved_line_height().raw() - 40.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn page_ordering_viewport_literal_vs_var_footnote_and_shorthand_resets() {
+        use std::fmt::Write;
+        let doc = pagedom_dom::parse_html(
+            r#"<html><body><div class="bg"></div><span class="td">x</span></body></html>"#,
+        )
+        .unwrap();
+        let mut many_mb = String::new();
+        for i in 0..65 {
+            let _ = write!(many_mb, "@top-left {{ content: \"m{i}\"; }}");
+        }
+        let css = format!(
+            "
+            :root {{ --m: 10mm; --fn-border: none; }}
+            @page {{
+                size: 200pt 100pt;
+                margin: 0pt;
+                border-left-width: 10vw;
+                @footnote {{
+                    border-block-start: var(--fn-border);
+                    margin-left: 10vw;
+                }}
+                {many_mb}
+            }}
+            @page :first {{
+                margin: var(--m);
+                margin-top: 20mm;
+            }}
+            @page :blank {{
+                margin: 5mm !important;
+                margin: 30mm;
+            }}
+            .bg {{
+                background-clip: content-box;
+                background-origin: border-box;
+                background: red;
+            }}
+            .td {{
+                text-decoration: underline red;
+                text-decoration: solid blue;
+            }}
+            "
+        );
+        let sheet = crate::parser::parse_stylesheet(&css);
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let p2 = tree.resolve_page(2, None, false);
+        assert_eq!(
+            p2.margin_box(MarginBoxKind::TopLeft)
+                .unwrap()
+                .style
+                .content(),
+            &ContentValue::Items(vec![crate::ContentItem::Literal(String::from("m64"))])
+        );
+        // `@page` footnote margin-left: 10vw resolves against 200pt page content width -> 20pt.
+        assert!((p2.footnote_area.margin.left.raw() - 20.0).abs() < 0.01);
+        assert!((p2.footnote_area.borders.top.width.raw()).abs() < 0.01);
+        assert_eq!(p2.footnote_area.borders.top.style, BorderStyle::None);
+
+        let p1 = tree.resolve_page(1, None, false);
+        // `margin: var(--m)` followed by `margin-top: 20mm` must keep `margin-top: 20mm`.
+        assert!((p1.page.margin.top.raw() - Pt::from_mm(20.0).raw()).abs() < 0.01);
+        assert!((p1.page.margin.right.raw() - Pt::from_mm(10.0).raw()).abs() < 0.01);
+
+        let p_blank = tree.resolve_page(2, None, true);
+        assert!((p_blank.page.margin.top.raw() - Pt::from_mm(5.0).raw()).abs() < 0.01);
+
+        let bg_id = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.has_class("bg")))
+            .unwrap();
+        let bg = tree.get(bg_id);
+        assert_eq!(bg.background_clip(), crate::BackgroundClip::BorderBox);
+        assert_eq!(bg.background_origin(), crate::BackgroundOrigin::PaddingBox);
+
+        let td_id = doc
+            .descendants(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.has_class("td")))
+            .unwrap();
+        let td = tree.get(td_id);
+        assert!(td.text_decoration.line.is_none());
     }
 }

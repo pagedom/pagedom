@@ -1856,7 +1856,7 @@ pub(crate) fn layout_flex_grid_paginated_with_override(
                 if band_page_name.is_none() && cs.page().is_some() {
                     band_page_name = cs.page();
                 }
-                let lh = (cs.font_size.raw() * cs.line_height).max(1.0);
+                let lh = cs.resolved_line_height().raw().max(1.0);
                 if !has_font_metric || lh < min_start_h {
                     min_start_h = lh;
                     has_font_metric = true;

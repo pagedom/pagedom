@@ -80,6 +80,44 @@ impl Length {
         }
     }
 
+    /// Returns `true` if this length contains no percentage terms (including inside `calc()`).
+    #[must_use]
+    pub fn is_percent_free(&self) -> bool {
+        match self {
+            Self::Percent(_) => false,
+            Self::Calc(expr) => expr.is_percent_free(),
+            _ => true,
+        }
+    }
+
+    /// Returns `true` if this length is unambiguously negative at parse time
+    /// (covering all single-unit variants and absolute `calc()` expressions).
+    #[must_use]
+    pub fn is_definitely_negative(&self) -> bool {
+        match self {
+            Self::Zero => false,
+            Self::Pt(v)
+            | Self::Px(v)
+            | Self::Mm(v)
+            | Self::Cm(v)
+            | Self::In(v)
+            | Self::Pc(v)
+            | Self::Q(v)
+            | Self::Em(v)
+            | Self::Rem(v)
+            | Self::Ch(v)
+            | Self::Ex(v)
+            | Self::Lh(v)
+            | Self::Rlh(v)
+            | Self::Vw(v)
+            | Self::Vh(v)
+            | Self::Vmin(v)
+            | Self::Vmax(v)
+            | Self::Percent(v) => *v < 0.0,
+            Self::Calc(expr) => expr.resolve_absolute().is_some_and(|pt| pt.raw() < 0.0),
+        }
+    }
+
     /// Resolves an absolute length (useful for `@page` descriptors where font metrics don't apply).
     #[must_use]
     pub fn resolve_absolute(&self) -> Option<Pt> {
@@ -1175,19 +1213,33 @@ pub fn parse_page_size(input: &mut Parser<'_, '_>) -> Result<PageSize, CssParseE
     let mut orientation: Option<bool> = None; // Some(true) = landscape, Some(false) = portrait
 
     while let Ok(ident) = input.try_parse(|p| p.expect_ident().map(ToString::to_string)) {
-        if ident.eq_ignore_ascii_case("a3") {
-            named = Some(PageSize::A3);
+        let size_kw = if ident.eq_ignore_ascii_case("a3") {
+            Some(PageSize::A3)
         } else if ident.eq_ignore_ascii_case("a4") {
-            named = Some(PageSize::A4);
+            Some(PageSize::A4)
         } else if ident.eq_ignore_ascii_case("a5") {
-            named = Some(PageSize::A5);
+            Some(PageSize::A5)
         } else if ident.eq_ignore_ascii_case("letter") {
-            named = Some(PageSize::LETTER);
+            Some(PageSize::LETTER)
         } else if ident.eq_ignore_ascii_case("legal") {
-            named = Some(PageSize::LEGAL);
+            Some(PageSize::LEGAL)
+        } else {
+            None
+        };
+        if let Some(sz) = size_kw {
+            if named.is_some() {
+                return Err(CssParseError);
+            }
+            named = Some(sz);
         } else if ident.eq_ignore_ascii_case("landscape") {
+            if orientation.is_some() {
+                return Err(CssParseError);
+            }
             orientation = Some(true);
         } else if ident.eq_ignore_ascii_case("portrait") {
+            if orientation.is_some() {
+                return Err(CssParseError);
+            }
             orientation = Some(false);
         } else {
             return Err(CssParseError);
@@ -1804,6 +1856,10 @@ fn parse_grid_track_size(input: &mut Parser<'_, '_>) -> Result<RawGridTrackSize,
             let min_b = parse_grid_track_breadth(args).map_err(|_| args.new_custom_error(()))?;
             args.expect_comma().map_err(|_| args.new_custom_error(()))?;
             let max_b = parse_grid_track_breadth(args).map_err(|_| args.new_custom_error(()))?;
+            args.skip_whitespace();
+            if !args.is_exhausted() {
+                return Err(args.new_custom_error(()));
+            }
             Ok((min_b, max_b))
         })
         .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
@@ -1869,7 +1925,8 @@ pub fn parse_grid_template_tracks(
                 while let Ok(sz) = args.try_parse(parse_grid_track_size) {
                     repeated.push(sz);
                 }
-                if repeated.is_empty() {
+                args.skip_whitespace();
+                if repeated.is_empty() || !args.is_exhausted() {
                     return Err(args.new_custom_error(()));
                 }
                 Ok((count, repeated))
@@ -2684,7 +2741,7 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                         args.expect_comma()?;
                         let counter = args.expect_ident_cloned()?.to_string();
                         args.expect_comma()?;
-                        let _sep = args.expect_string_cloned()?;
+                        let separator = args.expect_string_cloned()?.to_string();
                         let (style, custom_style) = if args.try_parse(Parser::expect_comma).is_ok()
                         {
                             let s = args.expect_ident_cloned()?;
@@ -2696,9 +2753,10 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                         if !args.is_exhausted() {
                             return Err(args.new_custom_error(()));
                         }
-                        Ok(ContentItem::TargetCounter {
+                        Ok(ContentItem::TargetCounters {
                             target,
                             counter,
+                            separator,
                             style,
                             custom_style,
                         })
@@ -2872,4 +2930,105 @@ pub fn parse_counter_ops(
         return Err(CssParseError);
     }
     Ok(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cssparser::ParserInput;
+
+    fn parse_with<T>(
+        s: &str,
+        f: impl FnOnce(&mut Parser<'_, '_>) -> Result<T, CssParseError>,
+    ) -> Result<T, CssParseError> {
+        let mut input = ParserInput::new(s);
+        let mut parser = Parser::new(&mut input);
+        let v = f(&mut parser)?;
+        parser.skip_whitespace();
+        if !parser.is_exhausted() {
+            return Err(CssParseError);
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn page_size_rejects_duplicate_keywords_and_orientation() {
+        assert_eq!(
+            parse_with("a4 landscape", parse_page_size),
+            Ok(PageSize::A4.landscape())
+        );
+        assert_eq!(
+            parse_with("landscape a4", parse_page_size),
+            Ok(PageSize::A4.landscape())
+        );
+        assert_eq!(
+            parse_with("portrait", parse_page_size),
+            Ok(PageSize::A4.portrait())
+        );
+        assert!(parse_with("a4 letter", parse_page_size).is_err());
+        assert!(parse_with("a4 a4", parse_page_size).is_err());
+        assert!(parse_with("portrait landscape", parse_page_size).is_err());
+        assert!(parse_with("landscape landscape", parse_page_size).is_err());
+        assert!(parse_with("100mm 200mm 300mm", parse_page_size).is_err());
+        assert!(parse_with("a4 bogus", parse_page_size).is_err());
+    }
+
+    #[test]
+    fn grid_minmax_and_repeat_reject_trailing_tokens() {
+        assert!(parse_with("minmax(100px, 1fr)", parse_grid_template_tracks).is_ok());
+        assert!(parse_with("minmax(100px, 1fr extra)", parse_grid_template_tracks).is_err());
+        assert!(parse_with("repeat(3, 1fr 2fr)", parse_grid_template_tracks).is_ok());
+        assert!(parse_with("repeat(3, 1fr bogus)", parse_grid_template_tracks).is_err());
+        assert!(
+            parse_with(
+                "repeat(auto-fill, minmax(100px, 1fr))",
+                parse_grid_template_tracks
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn target_counters_preserves_separator() {
+        let cv = parse_with(
+            r#"target-counters(attr(href), chapter, ".", upper-roman)"#,
+            parse_content_value,
+        )
+        .unwrap();
+        assert_eq!(
+            cv,
+            ContentValue::Items(vec![ContentItem::TargetCounters {
+                target: TargetRef::Attr(String::from("href")),
+                counter: String::from("chapter"),
+                separator: String::from("."),
+                style: CounterStyle::UpperRoman,
+                custom_style: None,
+            }])
+        );
+    }
+
+    #[test]
+    fn length_helpers_cover_units_and_calc() {
+        assert!(Length::Px(10.0).is_percent_free());
+        assert!(!Length::Percent(50.0).is_percent_free());
+        let pct_calc = parse_with("calc(10% + 4pt)", parse_length).unwrap();
+        assert!(!pct_calc.is_percent_free());
+        let abs_calc = parse_with("calc(1in - 12pt)", parse_length).unwrap();
+        assert!(abs_calc.is_percent_free());
+
+        assert!(Length::Vh(-1.0).is_definitely_negative());
+        assert!(Length::Lh(-0.5).is_definitely_negative());
+        assert!(Length::Em(-2.0).is_definitely_negative());
+        assert!(!Length::Zero.is_definitely_negative());
+        assert!(
+            parse_with("calc(-5pt)", parse_length)
+                .unwrap()
+                .is_definitely_negative()
+        );
+        assert!(
+            !parse_with("calc(5pt)", parse_length)
+                .unwrap()
+                .is_definitely_negative()
+        );
+    }
 }

@@ -134,6 +134,7 @@ pub(crate) fn evaluate_node_content_items(
             | ContentItem::StringRef { .. }
             | ContentItem::ElementRef { .. }
             | ContentItem::TargetCounter { .. }
+            | ContentItem::TargetCounters { .. }
             | ContentItem::TargetText { .. }
             | ContentItem::Leader(_) => {}
         }
@@ -269,6 +270,7 @@ impl PageEvalContext<'_> {
                 | ContentItem::ContentText
                 | ContentItem::ContentFirstLetter
                 | ContentItem::TargetCounter { .. }
+                | ContentItem::TargetCounters { .. }
                 | ContentItem::TargetText { .. }
                 | ContentItem::Leader(_) => {}
                 ContentItem::StringRef { name, policy } => {

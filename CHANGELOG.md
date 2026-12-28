@@ -5,6 +5,18 @@ All notable changes to Pagedom (formerly Charta) are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **CSS Parser, Selector & Cascade Spec Correctness (`pagedom-dom`, `pagedom-css`, `pagedom-layout`, `docs/refactor-plan.md` Step 3):**
+  - Fixed systemic `!important` handling across all supported CSS properties, inline styles, `@page` descriptors, `@footnote`, and margin boxes by stripping trailing top-level `!important` via zero-allocation `vars::slice_raw_value_with_important` (properly consuming nested blocks) before dispatching to property/descriptor parsers, and rejecting trailing garbage tokens.
+  - Updated `CompoundSelector.id: Option<String>` to `ids: Vec<String>` so `#a#b` requires every ID to match and `#hero#hero` counts specificity `(2, 0, 0)`, disallowed type/universal selectors after ID/class/attribute/pseudo selectors, restricted `ElementData::classes()` and `[attr~=val]` to ASCII whitespace, and preserved XML attribute namespace prefixes in `ArenaSink::add_attrs_if_missing`.
+  - Fixed `parse_media_matches_print` for compound feature queries (e.g. `@media (min-width: 100px) and (max-width: 800px)`) and per-item `not`/`only` scoping, skipped optional `layer`/`layer(...)`/`supports(...)` clauses in `@import` preludes, and passed computed `layer_ranks` into `CounterStyleRegistry::from_rules` so nested `@layer a.b` ranks strictly below `@layer a`.
+  - Updated root `<html>` `rem`/`rlh` resolution (including `line-height: <rem>` on `<html>` itself), replaced `ComputedStyle.line_height: f32` with `LineHeight::{Number(f32), Length(Pt)}` to preserve fixed-length vs unitless multiplier inheritance and guard `font-size: 0`, and enforced CSS Variables L1 §3 guaranteed-invalid cycle semantics so inner fallbacks never break direct/indirect custom-property cycles.
+  - Fixed `@page` cascade ordering (tuple `(rule_order, mb_idx)` replacing `* 64`), re-resolved `@page` viewport units after `size:`/`margin:`, preserved literal vs `var()` declaration order and `!important` via `PageRule::geometry_decls`, recognized logical `border-block*` and deferred `var()` overrides for `@footnote` top borders, reset `background-clip`/`background-origin` in `background` shorthand (plus multi-layer `repeat` and 1/2-box parsing), and reset `text-decoration-line` to `none` in `text-decoration` shorthand.
+  - Fixed `CounterSystem::Additive` negative formatting with explicit `range`, strictly decreasing additive weights (`w >= p`), reversed `pad: <symbol> <integer>`, and trailing descriptor tokens; fixed radial/conic gradient `try_parse` state rollback and trailing tokens; rejected negative `box-shadow`/`drop-shadow` blur across all length/`calc()` units and trailing tokens in `minmax`/`repeat`/`box-shadow`; preserved `target-counters()` separator in `ContentItem::TargetCounters`; rejected duplicate `@page` size/orientation keywords and percentage-bearing `calc()` in `bleed`/`column-width`; added unary `+`/`-` before parens/math functions in `calc()`; and fixed `@property` comments, `!important` rejection, semicolon slicing, and duplicate invalid descriptor handling.
+  - Added unit test suites to `values.rs`, `visual.rs`, and `property.rs`, a parameterized `!important` test covering every supported CSS property, and regression tests for every fix above.
+
 ## [0.9.0] - 2026-12-28
 
 ### Security

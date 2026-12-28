@@ -1070,6 +1070,14 @@ pub enum ContentItem {
         style: CounterStyle,
         custom_style: Option<String>,
     },
+    /// `target-counters(<target>, <counter>, <separator> [, <style>])` resolving nested cross-reference counters.
+    TargetCounters {
+        target: TargetRef,
+        counter: String,
+        separator: String,
+        style: CounterStyle,
+        custom_style: Option<String>,
+    },
     /// `target-text(<target>)` extracting the text content of the targeted `#id` element.
     TargetText { target: TargetRef },
     /// `leader(<pattern>)` expanding across remaining line width to right-align trailing content.
@@ -1478,6 +1486,44 @@ static DEFAULT_GRID_TEMPLATE_AREAS: GridTemplateAreas = GridTemplateAreas {
     areas: Vec::new(),
 };
 
+/// Computed CSS `line-height`, preserving unitless multiplier vs fixed length inheritance
+/// per CSS Inline Layout Level 3.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineHeight {
+    /// Unitless multiplier (inherited as a multiplier and recomputed per descendant `font-size`).
+    Number(f32),
+    /// Resolved absolute length in points (inherited unchanged to descendants).
+    Length(Pt),
+}
+
+impl LineHeight {
+    /// Resolves this `line-height` to a non-negative finite point length against `font_size`.
+    #[must_use]
+    pub fn resolved_pt(self, font_size: Pt) -> Pt {
+        let raw = match self {
+            Self::Number(n) => font_size.raw() * n,
+            Self::Length(pt) => pt.raw(),
+        };
+        Pt(if raw.is_finite() { raw.max(0.0) } else { 0.0 })
+    }
+
+    /// Compares two `LineHeight` values bitwise (variant and IEEE-754 bit pattern).
+    #[must_use]
+    pub const fn eq_bits(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Number(a), Self::Number(b)) => a.to_bits() == b.to_bits(),
+            (Self::Length(a), Self::Length(b)) => a.raw().to_bits() == b.raw().to_bits(),
+            _ => false,
+        }
+    }
+}
+
+impl Default for LineHeight {
+    fn default() -> Self {
+        Self::Number(1.4)
+    }
+}
+
 /// Resolved CSS properties for a single DOM node.
 ///
 /// Hot box-model and typography fields live inline; rare/domain-specific property groups
@@ -1500,7 +1546,7 @@ pub struct ComputedStyle {
     pub font_size: Pt,
     pub font_weight: u16,
     pub font_style: FontStyle,
-    pub line_height: f32,
+    pub line_height: LineHeight,
     pub letter_spacing: Pt,
     pub word_spacing: Pt,
     pub direction: Direction,
@@ -1554,6 +1600,12 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Resolves the element's `line-height` to a non-negative finite point length.
+    #[must_use]
+    pub fn resolved_line_height(&self) -> Pt {
+        self.line_height.resolved_pt(self.font_size)
+    }
+
     // --- Packed boolean flags ---
 
     #[must_use]
@@ -2361,7 +2413,7 @@ impl Default for ComputedStyle {
             font_size: Pt(12.0),
             font_weight: 400,
             font_style: FontStyle::Normal,
-            line_height: 1.4,
+            line_height: LineHeight::Number(1.4),
             letter_spacing: Pt::ZERO,
             word_spacing: Pt::ZERO,
             direction: Direction::Ltr,

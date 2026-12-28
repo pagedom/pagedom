@@ -361,7 +361,10 @@ impl TreeSink for ArenaSink {
         }
         if let NodeData::Element(el) = &mut state.doc.get_mut(*target).data {
             for attr in attrs {
-                let name = attr.name.local.to_string();
+                let name = match &attr.name.prefix {
+                    Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", attr.name.local),
+                    _ => attr.name.local.to_string(),
+                };
                 if !el.attrs.iter().any(|existing| existing.name == name) {
                     el.attrs.push(Attribute {
                         name,
@@ -391,5 +394,44 @@ impl TreeSink for ArenaSink {
             .borrow()
             .mathml_integration_points
             .contains(handle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn add_attrs_if_missing_preserves_namespace_prefix() {
+        let sink = ArenaSink::new(100, Rc::new(Cell::new(false)));
+        let el = sink.create_element(
+            QualName::new(None, Namespace::default(), LocalName::from("html")),
+            Vec::new(),
+            ElementFlags::default(),
+        );
+        let xml_lang = QualName::new(
+            Some(html5ever::Prefix::from("xml")),
+            Namespace::from("http://www.w3.org/XML/1998/namespace"),
+            LocalName::from("lang"),
+        );
+        sink.add_attrs_if_missing(
+            &el,
+            vec![HtmlAttribute {
+                name: xml_lang.clone(),
+                value: StrTendril::from("en"),
+            }],
+        );
+        // Calling again with the same prefixed name must not duplicate it.
+        sink.add_attrs_if_missing(
+            &el,
+            vec![HtmlAttribute {
+                name: xml_lang,
+                value: StrTendril::from("fr"),
+            }],
+        );
+        let doc = sink.finish().unwrap();
+        let data = doc.element(el).unwrap();
+        assert_eq!(data.attrs.len(), 1);
+        assert_eq!(data.attr("xml:lang"), Some("en"));
     }
 }

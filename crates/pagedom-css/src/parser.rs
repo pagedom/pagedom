@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cssparser::{
     AtRuleParser, BasicParseErrorKind, CowRcStr, DeclarationParser, ParseError, Parser,
     ParserInput, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
-    StyleSheetParser, Token, parse_important,
+    StyleSheetParser, Token,
 };
 
 use crate::CssParseError;
@@ -45,7 +45,7 @@ use crate::values::{
     parse_two_margin_lengths, parse_two_size_lengths, parse_unicode_bidi, parse_vertical_align,
     parse_z_index,
 };
-use crate::vars::{consume_raw_value_with_important, parser_contains_var};
+use crate::vars::{parser_contains_var, slice_might_contain_var, slice_raw_value_with_important};
 use crate::visual::{
     BackgroundClip, BackgroundOrigin, BackgroundRepeat, ListStyleImage, ListStylePosition,
     ListStyleShorthand, ListStyleType, Overflow, OverflowWrap, RawBackgroundImage,
@@ -180,6 +180,28 @@ pub struct MarginBoxRule {
     pub declarations: Vec<Declaration>,
 }
 
+/// A single `@page` geometry/pre-press descriptor stored in declaration order
+/// so literal vs deferred `var()` descriptors and `!important` flags cascade accurately.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageGeometryDecl {
+    pub value: PageGeometryValue,
+    pub important: bool,
+}
+
+/// Payload of a [`PageGeometryDecl`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageGeometryValue {
+    Size(PageSize),
+    Margin(BoxLengths),
+    MarginTop(Length),
+    MarginRight(Length),
+    MarginBottom(Length),
+    MarginLeft(Length),
+    Bleed(RawPageBleed),
+    Marks(PageMarks),
+    DeferredVar { name: String, raw_value: String },
+}
+
 /// A parsed `@page` rule with selectors, page geometry, pre-press descriptors,
 /// page-context declarations, margin boxes, and optional `@footnote` area declarations.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -192,6 +214,7 @@ pub struct PageRule {
     pub margin_left: Option<Length>,
     pub bleed: Option<RawPageBleed>,
     pub marks: Option<PageMarks>,
+    pub geometry_decls: Vec<PageGeometryDecl>,
     pub layer: Option<String>,
     pub declarations: Vec<Declaration>,
     pub margin_boxes: Vec<MarginBoxRule>,
@@ -876,55 +899,29 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
                 let mut decl_parser = PageBodyParser;
                 let iter = RuleBodyParser::new(input, &mut decl_parser);
                 for item in iter.flatten() {
-                    let shadow_var = |decls: &mut Vec<Declaration>, names: &[&str]| {
-                        decls.retain(|d| {
-                            !matches!(&d.property, Property::DeferredVar { name, .. } if names.contains(&name.as_str()))
-                        });
-                    };
                     match item {
-                        PageDescriptor::Size(size) => {
-                            shadow_var(&mut page_rule.declarations, &["size"]);
-                            page_rule.size = Some(size);
-                        }
-                        PageDescriptor::Margin(box_len) => {
-                            shadow_var(
-                                &mut page_rule.declarations,
-                                &[
-                                    "margin",
-                                    "margin-top",
-                                    "margin-right",
-                                    "margin-bottom",
-                                    "margin-left",
-                                ],
-                            );
-                            page_rule.margin_top = Some(box_len.top);
-                            page_rule.margin_right = Some(box_len.right);
-                            page_rule.margin_bottom = Some(box_len.bottom);
-                            page_rule.margin_left = Some(box_len.left);
-                        }
-                        PageDescriptor::MarginTop(v) => {
-                            shadow_var(&mut page_rule.declarations, &["margin-top"]);
-                            page_rule.margin_top = Some(v);
-                        }
-                        PageDescriptor::MarginRight(v) => {
-                            shadow_var(&mut page_rule.declarations, &["margin-right"]);
-                            page_rule.margin_right = Some(v);
-                        }
-                        PageDescriptor::MarginBottom(v) => {
-                            shadow_var(&mut page_rule.declarations, &["margin-bottom"]);
-                            page_rule.margin_bottom = Some(v);
-                        }
-                        PageDescriptor::MarginLeft(v) => {
-                            shadow_var(&mut page_rule.declarations, &["margin-left"]);
-                            page_rule.margin_left = Some(v);
-                        }
-                        PageDescriptor::Bleed(b) => {
-                            shadow_var(&mut page_rule.declarations, &["bleed"]);
-                            page_rule.bleed = Some(b);
-                        }
-                        PageDescriptor::Marks(m) => {
-                            shadow_var(&mut page_rule.declarations, &["marks"]);
-                            page_rule.marks = Some(m);
+                        PageDescriptor::Geometry(decl) => {
+                            if let PageGeometryValue::Size(size) = &decl.value {
+                                page_rule.size = Some(*size);
+                            } else if let PageGeometryValue::Margin(box_len) = &decl.value {
+                                page_rule.margin_top = Some(box_len.top.clone());
+                                page_rule.margin_right = Some(box_len.right.clone());
+                                page_rule.margin_bottom = Some(box_len.bottom.clone());
+                                page_rule.margin_left = Some(box_len.left.clone());
+                            } else if let PageGeometryValue::MarginTop(v) = &decl.value {
+                                page_rule.margin_top = Some(v.clone());
+                            } else if let PageGeometryValue::MarginRight(v) = &decl.value {
+                                page_rule.margin_right = Some(v.clone());
+                            } else if let PageGeometryValue::MarginBottom(v) = &decl.value {
+                                page_rule.margin_bottom = Some(v.clone());
+                            } else if let PageGeometryValue::MarginLeft(v) = &decl.value {
+                                page_rule.margin_left = Some(v.clone());
+                            } else if let PageGeometryValue::Bleed(b) = &decl.value {
+                                page_rule.bleed = Some(b.clone());
+                            } else if let PageGeometryValue::Marks(m) = &decl.value {
+                                page_rule.marks = Some(*m);
+                            }
+                            page_rule.geometry_decls.push(decl);
                         }
                         PageDescriptor::StyleDecl(decl) => page_rule.declarations.push(decl),
                         PageDescriptor::MarginBox(mbox) => page_rule.margin_boxes.push(mbox),
@@ -1650,6 +1647,7 @@ impl<'i> AtRuleParser<'i> for ImportScanParser {
                 })?,
             _ => return Ok(None),
         };
+        skip_import_layer_and_supports(input);
         let matches = parse_media_matches_print(input);
         if matches && !url.trim().is_empty() {
             Ok(Some(url))
@@ -1667,44 +1665,127 @@ impl<'i> AtRuleParser<'i> for ImportScanParser {
     }
 }
 
-fn parse_media_matches_print(input: &mut Parser<'_, '_>) -> bool {
-    let mut saw_print_or_all = false;
-    let mut saw_any = false;
-    let mut negated = false;
+/// Skips optional `layer`, `layer(<name>)`, and `supports(<cond>)` clauses in `@import` preludes
+/// so they are not misinterpreted as unknown media types.
+fn skip_import_layer_and_supports(input: &mut Parser<'_, '_>) {
+    input.skip_whitespace();
+    if input
+        .try_parse(|p| {
+            p.expect_ident_matching("layer")
+                .map_err(|_| p.new_custom_error::<_, ()>(()))
+        })
+        .is_err()
+    {
+        let _ = input.try_parse(|p| {
+            p.expect_function_matching("layer")
+                .map_err(|_| p.new_custom_error::<_, ()>(()))?;
+            p.parse_nested_block(|nested| {
+                while nested.next().is_ok() {}
+                Ok::<(), ParseError<'_, ()>>(())
+            })
+        });
+    }
+    input.skip_whitespace();
+    let _ = input.try_parse(|p| {
+        p.expect_function_matching("supports")
+            .map_err(|_| p.new_custom_error::<_, ()>(()))?;
+        p.parse_nested_block(|nested| {
+            while nested.next().is_ok() {}
+            Ok::<(), ParseError<'_, ()>>(())
+        })
+    });
+}
 
-    while let Ok(token) = input.next() {
-        match token {
-            Token::Ident(ident) => {
-                saw_any = true;
-                if ident.eq_ignore_ascii_case("not") {
-                    negated = true;
-                } else if ident.eq_ignore_ascii_case("print") || ident.eq_ignore_ascii_case("all") {
-                    if !negated {
-                        saw_print_or_all = true;
+fn parse_media_matches_print(input: &mut Parser<'_, '_>) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum MediaType {
+        Print,
+        All,
+        Other,
+    }
+
+    let mut saw_any_item = false;
+    let mut matched_any_item = false;
+
+    loop {
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+
+        let mut negated = false;
+        let mut media_type: Option<MediaType> = None;
+        let mut saw_token_in_item = false;
+        let mut expect_media_type = true;
+
+        loop {
+            let Ok(token) = input.next().cloned() else {
+                break;
+            };
+            match token {
+                Token::Comma => {
+                    break;
+                }
+                Token::Ident(ident) => {
+                    saw_token_in_item = true;
+                    if expect_media_type {
+                        if ident.eq_ignore_ascii_case("not") {
+                            negated = true;
+                        } else if ident.eq_ignore_ascii_case("only") {
+                            negated = false;
+                        } else {
+                            media_type = Some(if ident.eq_ignore_ascii_case("print") {
+                                MediaType::Print
+                            } else if ident.eq_ignore_ascii_case("all") {
+                                MediaType::All
+                            } else {
+                                MediaType::Other
+                            });
+                            expect_media_type = false;
+                        }
                     }
-                } else if ident.eq_ignore_ascii_case("screen") && negated {
-                    saw_print_or_all = true;
+                }
+                Token::ParenthesisBlock => {
+                    saw_token_in_item = true;
+                    expect_media_type = false;
+                    let _ = input.parse_nested_block(|nested| {
+                        while nested.next().is_ok() {}
+                        Ok::<(), ParseError<'_, ()>>(())
+                    });
+                }
+                Token::Function(_) | Token::SquareBracketBlock | Token::CurlyBracketBlock => {
+                    saw_token_in_item = true;
+                    expect_media_type = false;
+                    let _ = input.parse_nested_block(|nested| {
+                        while nested.next().is_ok() {}
+                        Ok::<(), ParseError<'_, ()>>(())
+                    });
+                }
+                _ => {
+                    saw_token_in_item = true;
+                    expect_media_type = false;
                 }
             }
-            Token::Comma => {
-                negated = false;
+        }
+
+        if saw_token_in_item {
+            saw_any_item = true;
+            let item_matches = match media_type {
+                None => true,
+                Some(MediaType::Print | MediaType::All) => !negated,
+                Some(MediaType::Other) => negated,
+            };
+            if item_matches {
+                matched_any_item = true;
             }
-            _ => {}
         }
     }
 
-    !saw_any || saw_print_or_all
+    !saw_any_item || matched_any_item
 }
 
 enum PageDescriptor {
-    Size(PageSize),
-    Margin(BoxLengths),
-    MarginTop(Length),
-    MarginRight(Length),
-    MarginBottom(Length),
-    MarginLeft(Length),
-    Bleed(RawPageBleed),
-    Marks(PageMarks),
+    Geometry(PageGeometryDecl),
     StyleDecl(Declaration),
     MarginBox(MarginBoxRule),
     FootnoteArea(Vec<Declaration>),
@@ -1715,6 +1796,17 @@ enum PageNestedAtRule {
     MarginBox(MarginBoxKind),
     Footnote,
     Ignored,
+}
+
+fn is_page_geometry_descriptor(name: &str) -> bool {
+    name.eq_ignore_ascii_case("size")
+        || name.eq_ignore_ascii_case("margin")
+        || name.eq_ignore_ascii_case("margin-top")
+        || name.eq_ignore_ascii_case("margin-right")
+        || name.eq_ignore_ascii_case("margin-bottom")
+        || name.eq_ignore_ascii_case("margin-left")
+        || name.eq_ignore_ascii_case("bleed")
+        || name.eq_ignore_ascii_case("marks")
 }
 
 struct PageBodyParser;
@@ -1729,54 +1821,79 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
         input: &mut Parser<'i, 't>,
         _declaration_start: &ParserState,
     ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        let (raw_slice, important) = slice_raw_value_with_important(input);
         if name.starts_with("--") {
-            let (value, important) = consume_raw_value_with_important(input);
             return Ok(PageDescriptor::StyleDecl(Declaration {
                 property: Property::Custom {
                     name: name.to_string(),
-                    value,
+                    value: raw_slice.to_string(),
                 },
                 important,
             }));
         }
-        if parser_contains_var(input) {
-            let (raw_value, important) = consume_raw_value_with_important(input);
-            return Ok(PageDescriptor::StyleDecl(Declaration {
-                property: Property::DeferredVar {
-                    name: name.to_ascii_lowercase(),
-                    raw_value,
-                },
-                important,
-            }));
+        if slice_might_contain_var(raw_slice) {
+            let mut vi = ParserInput::new(raw_slice);
+            let mut vp = Parser::new(&mut vi);
+            if parser_contains_var(&mut vp) {
+                let lower = name.to_ascii_lowercase();
+                if is_page_geometry_descriptor(&lower) {
+                    return Ok(PageDescriptor::Geometry(PageGeometryDecl {
+                        value: PageGeometryValue::DeferredVar {
+                            name: lower,
+                            raw_value: raw_slice.to_string(),
+                        },
+                        important,
+                    }));
+                }
+                return Ok(PageDescriptor::StyleDecl(Declaration {
+                    property: Property::DeferredVar {
+                        name: lower,
+                        raw_value: raw_slice.to_string(),
+                    },
+                    important,
+                }));
+            }
         }
 
-        let desc = if name.eq_ignore_ascii_case("size") {
-            PageDescriptor::Size(parse_page_size(input).map_err(|_| input.new_custom_error(()))?)
+        let mut vi = ParserInput::new(raw_slice);
+        let mut vp = Parser::new(&mut vi);
+        let value = if name.eq_ignore_ascii_case("size") {
+            PageGeometryValue::Size(
+                parse_page_size(&mut vp).map_err(|_| input.new_custom_error(()))?,
+            )
         } else if name.eq_ignore_ascii_case("margin") {
-            PageDescriptor::Margin(
-                parse_box_shorthand(input, false).map_err(|_| input.new_custom_error(()))?,
+            PageGeometryValue::Margin(
+                parse_box_shorthand(&mut vp, false).map_err(|_| input.new_custom_error(()))?,
             )
         } else if name.eq_ignore_ascii_case("margin-top") {
-            PageDescriptor::MarginTop(parse_length(input).map_err(|_| input.new_custom_error(()))?)
+            PageGeometryValue::MarginTop(
+                parse_length(&mut vp).map_err(|_| input.new_custom_error(()))?,
+            )
         } else if name.eq_ignore_ascii_case("margin-right") {
-            PageDescriptor::MarginRight(
-                parse_length(input).map_err(|_| input.new_custom_error(()))?,
+            PageGeometryValue::MarginRight(
+                parse_length(&mut vp).map_err(|_| input.new_custom_error(()))?,
             )
         } else if name.eq_ignore_ascii_case("margin-bottom") {
-            PageDescriptor::MarginBottom(
-                parse_length(input).map_err(|_| input.new_custom_error(()))?,
+            PageGeometryValue::MarginBottom(
+                parse_length(&mut vp).map_err(|_| input.new_custom_error(()))?,
             )
         } else if name.eq_ignore_ascii_case("margin-left") {
-            PageDescriptor::MarginLeft(parse_length(input).map_err(|_| input.new_custom_error(()))?)
+            PageGeometryValue::MarginLeft(
+                parse_length(&mut vp).map_err(|_| input.new_custom_error(()))?,
+            )
         } else if name.eq_ignore_ascii_case("bleed") {
-            PageDescriptor::Bleed(parse_page_bleed(input).map_err(|_| input.new_custom_error(()))?)
+            PageGeometryValue::Bleed(
+                parse_page_bleed(&mut vp).map_err(|_| input.new_custom_error(()))?,
+            )
         } else if name.eq_ignore_ascii_case("marks") {
-            PageDescriptor::Marks(parse_page_marks(input).map_err(|_| input.new_custom_error(()))?)
+            PageGeometryValue::Marks(
+                parse_page_marks(&mut vp).map_err(|_| input.new_custom_error(()))?,
+            )
         } else {
-            let property = parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
-            let important = input.try_parse(parse_important).is_ok();
-            input.skip_whitespace();
-            if !input.is_exhausted() {
+            let property =
+                parse_property(&name, &mut vp).map_err(|_| input.new_custom_error(()))?;
+            vp.skip_whitespace();
+            if !vp.is_exhausted() {
                 return Err(input.new_custom_error(()));
             }
             return Ok(PageDescriptor::StyleDecl(Declaration {
@@ -1784,8 +1901,14 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
                 important,
             }));
         };
-        let _ = input.try_parse(parse_important);
-        Ok(desc)
+        vp.skip_whitespace();
+        if !vp.is_exhausted() {
+            return Err(input.new_custom_error(()));
+        }
+        Ok(PageDescriptor::Geometry(PageGeometryDecl {
+            value,
+            important,
+        }))
     }
 }
 
@@ -1870,30 +1993,34 @@ impl<'i> DeclarationParser<'i> for StyleDeclarationParser {
         input: &mut Parser<'i, 't>,
         _declaration_start: &ParserState,
     ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        let (raw_slice, important) = slice_raw_value_with_important(input);
         if name.starts_with("--") {
-            let (value, important) = consume_raw_value_with_important(input);
             return Ok(Declaration {
                 property: Property::Custom {
                     name: name.to_string(),
-                    value,
+                    value: raw_slice.to_string(),
                 },
                 important,
             });
         }
-        if parser_contains_var(input) {
-            let (raw_value, important) = consume_raw_value_with_important(input);
-            return Ok(Declaration {
-                property: Property::DeferredVar {
-                    name: name.to_ascii_lowercase(),
-                    raw_value,
-                },
-                important,
-            });
+        if slice_might_contain_var(raw_slice) {
+            let mut vi = ParserInput::new(raw_slice);
+            let mut vp = Parser::new(&mut vi);
+            if parser_contains_var(&mut vp) {
+                return Ok(Declaration {
+                    property: Property::DeferredVar {
+                        name: name.to_ascii_lowercase(),
+                        raw_value: raw_slice.to_string(),
+                    },
+                    important,
+                });
+            }
         }
-        let property = parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
-        let important = input.try_parse(parse_important).is_ok();
-        input.skip_whitespace();
-        if !input.is_exhausted() {
+        let mut vi = ParserInput::new(raw_slice);
+        let mut vp = Parser::new(&mut vi);
+        let property = parse_property(&name, &mut vp).map_err(|_| input.new_custom_error(()))?;
+        vp.skip_whitespace();
+        if !vp.is_exhausted() {
             return Err(input.new_custom_error(()));
         }
         Ok(Declaration {
@@ -3334,7 +3461,11 @@ mod tests {
             vec![String::from("active")]
         );
         assert_eq!(
-            sheet.rules[1].selectors[0].first.id.as_deref(),
+            sheet.rules[1].selectors[0]
+                .first
+                .ids
+                .first()
+                .map(String::as_str),
             Some("hero")
         );
         assert!(
@@ -3356,5 +3487,358 @@ mod tests {
     fn supports_extract_import_after_layer_statement() {
         let css = r#"@layer reset, base; @import "print.css" print; body { color: black; }"#;
         assert_eq!(extract_import_urls(css), vec![String::from("print.css")]);
+    }
+
+    #[test]
+    fn media_compound_feature_queries_and_import_layer() {
+        let css = r#"
+            @import "bare.css" layer;
+            @import "named.css" layer(base);
+            @import "print-layered.css" layer(a.b) print;
+            @import "screen-layered.css" layer(a.b) screen;
+            @import "feat-layered.css" layer(ui) (min-width: 100px) and (max-width: 800px);
+            @media (min-width: 100px) and (max-width: 800px) { .a { color: red; } }
+            @media not print, screen { .b { color: blue; } }
+            @media screen, (max-width: 800px) { .c { color: green; } }
+            @media not screen and (min-width: 100px) { .d { color: black; } }
+            @media screen and (min-width: 100px) { .e { color: gray; } }
+        "#;
+        assert_eq!(
+            extract_import_urls(css),
+            vec![
+                String::from("bare.css"),
+                String::from("named.css"),
+                String::from("print-layered.css"),
+                String::from("feat-layered.css"),
+            ]
+        );
+        let sheet = parse_stylesheet(css);
+        let matched_classes: Vec<&str> = sheet
+            .rules
+            .iter()
+            .filter_map(|r| r.selectors[0].first.classes.first().map(String::as_str))
+            .collect();
+        assert_eq!(matched_classes, vec!["a", "c", "d"]);
+    }
+
+    const IMPORTANT_PROPERTY_CASES: &[(&str, &str)] = &[
+        ("display", "flex"),
+        ("box-sizing", "border-box"),
+        ("width", "100px"),
+        ("inline-size", "100px"),
+        ("height", "50px"),
+        ("block-size", "50px"),
+        ("min-width", "10px"),
+        ("min-inline-size", "10px"),
+        ("max-width", "200px"),
+        ("max-inline-size", "none"),
+        ("min-height", "10px"),
+        ("min-block-size", "10px"),
+        ("max-height", "200px"),
+        ("max-block-size", "none"),
+        ("aspect-ratio", "16 / 9"),
+        ("color", "rgb(255, 0, 0)"),
+        (
+            "background",
+            "linear-gradient(red, blue) no-repeat content-box",
+        ),
+        ("background-color", "#123456"),
+        (
+            "background-image",
+            "linear-gradient(red, blue), radial-gradient(white, black)",
+        ),
+        ("background-size", "cover"),
+        ("background-position", "center top"),
+        ("background-repeat", "no-repeat"),
+        ("background-clip", "padding-box"),
+        ("background-origin", "content-box"),
+        ("color-scheme", "light dark"),
+        ("translate", "10px 20px"),
+        ("scale", "1.5 2"),
+        ("rotate", "45deg"),
+        ("filter", "opacity(0.5) drop-shadow(1px 2px 3px black)"),
+        ("place-items", "center start"),
+        ("place-content", "space-between center"),
+        ("place-self", "end center"),
+        ("text-wrap", "balance"),
+        ("text-wrap-mode", "nowrap"),
+        ("text-wrap-style", "balance"),
+        (
+            "box-shadow",
+            "0 2px 4px rgba(0, 0, 0, 0.2), inset 0 1px 0 white",
+        ),
+        ("opacity", "0.5"),
+        ("visibility", "hidden"),
+        ("overflow", "hidden auto"),
+        ("overflow-x", "scroll"),
+        ("overflow-y", "clip"),
+        ("transform", "translateX(10px) rotate(15deg)"),
+        ("transform-origin", "left top"),
+        ("font-family", "\"Inter\", sans-serif"),
+        ("font-size", "14pt"),
+        ("font-weight", "700"),
+        ("font-style", "italic"),
+        ("line-height", "1.5"),
+        ("letter-spacing", "1px"),
+        ("direction", "rtl"),
+        ("unicode-bidi", "isolate"),
+        ("text-align", "justify"),
+        ("text-align-last", "right"),
+        ("text-underline-offset", "2px"),
+        ("tab-size", "4"),
+        ("text-transform", "uppercase"),
+        ("text-decoration", "underline wavy red 2px"),
+        ("text-decoration-line", "underline line-through"),
+        ("text-decoration-style", "dashed"),
+        ("text-decoration-color", "blue"),
+        ("text-decoration-thickness", "2px"),
+        ("white-space", "pre-wrap"),
+        ("overflow-wrap", "break-word"),
+        ("word-wrap", "break-word"),
+        ("word-break", "break-all"),
+        ("text-indent", "2em"),
+        ("list-style", "square inside"),
+        ("list-style-type", "lower-roman"),
+        ("list-style-position", "inside"),
+        ("list-style-image", "none"),
+        ("vertical-align", "middle"),
+        ("margin", "1px 2px 3px 4px"),
+        ("margin-top", "5px"),
+        ("margin-right", "5px"),
+        ("margin-bottom", "5px"),
+        ("margin-left", "5px"),
+        ("margin-inline", "4px 8px"),
+        ("margin-block", "4px 8px"),
+        ("margin-inline-start", "4px"),
+        ("margin-inline-end", "4px"),
+        ("margin-block-start", "4px"),
+        ("margin-block-end", "4px"),
+        ("padding", "1px 2px 3px 4px"),
+        ("padding-top", "5px"),
+        ("padding-right", "5px"),
+        ("padding-bottom", "5px"),
+        ("padding-left", "5px"),
+        ("padding-inline", "4px 8px"),
+        ("padding-block", "4px 8px"),
+        ("padding-inline-start", "4px"),
+        ("padding-inline-end", "4px"),
+        ("padding-block-start", "4px"),
+        ("padding-block-end", "4px"),
+        ("border", "1px solid red"),
+        ("border-top", "1px solid red"),
+        ("border-right", "1px solid red"),
+        ("border-bottom", "1px solid red"),
+        ("border-left", "1px solid red"),
+        ("border-inline", "1px solid red"),
+        ("border-block", "1px solid red"),
+        ("border-inline-start", "1px solid red"),
+        ("border-inline-end", "1px solid red"),
+        ("border-block-start", "1px solid red"),
+        ("border-block-end", "1px solid red"),
+        ("border-inline-width", "2px"),
+        ("border-block-width", "2px"),
+        ("border-inline-start-width", "2px"),
+        ("border-inline-end-width", "2px"),
+        ("border-block-start-width", "2px"),
+        ("border-block-end-width", "2px"),
+        ("border-inline-style", "dotted"),
+        ("border-block-style", "dashed"),
+        ("border-inline-start-style", "solid"),
+        ("border-inline-end-style", "solid"),
+        ("border-block-start-style", "solid"),
+        ("border-block-end-style", "solid"),
+        ("border-inline-color", "green"),
+        ("border-block-color", "green"),
+        ("border-inline-start-color", "green"),
+        ("border-inline-end-color", "green"),
+        ("border-block-start-color", "green"),
+        ("border-block-end-color", "green"),
+        ("border-start-start-radius", "4px"),
+        ("border-start-end-radius", "4px"),
+        ("border-end-start-radius", "4px"),
+        ("border-end-end-radius", "4px"),
+        ("border-width", "1px 2px 3px 4px"),
+        ("border-top-width", "2px"),
+        ("border-right-width", "2px"),
+        ("border-bottom-width", "2px"),
+        ("border-left-width", "2px"),
+        ("border-style", "solid"),
+        ("border-top-style", "dashed"),
+        ("border-right-style", "dashed"),
+        ("border-bottom-style", "dashed"),
+        ("border-left-style", "dashed"),
+        ("border-color", "red"),
+        ("border-top-color", "red"),
+        ("border-right-color", "red"),
+        ("border-bottom-color", "red"),
+        ("border-left-color", "red"),
+        ("border-radius", "4px 8px"),
+        ("border-top-left-radius", "4px"),
+        ("border-top-right-radius", "4px"),
+        ("border-bottom-right-radius", "4px"),
+        ("border-bottom-left-radius", "4px"),
+        ("border-collapse", "collapse"),
+        ("border-spacing", "2px 4px"),
+        ("table-layout", "fixed"),
+        ("caption-side", "bottom"),
+        ("flex-direction", "column"),
+        ("flex-wrap", "wrap"),
+        ("flex-flow", "row wrap"),
+        ("flex-grow", "2"),
+        ("flex-shrink", "0"),
+        ("flex-basis", "50%"),
+        ("flex", "1 0 auto"),
+        ("justify-content", "space-between"),
+        ("align-items", "center"),
+        ("align-self", "flex-end"),
+        ("align-content", "stretch"),
+        ("justify-items", "center"),
+        ("justify-self", "start"),
+        ("gap", "8px 16px"),
+        ("grid-gap", "8px 16px"),
+        ("row-gap", "8px"),
+        ("grid-row-gap", "8px"),
+        ("column-gap", "16px"),
+        ("grid-column-gap", "16px"),
+        ("order", "3"),
+        ("grid-template-columns", "repeat(2, 1fr) 100px"),
+        ("grid-template-rows", "minmax(20px, auto) 1fr"),
+        ("grid-template-areas", "\"a b\" \"c d\""),
+        ("grid-area", "a"),
+        ("grid-auto-columns", "100px auto"),
+        ("grid-auto-rows", "minmax(10px, auto)"),
+        ("grid-auto-flow", "row dense"),
+        ("grid-column", "1 / span 2"),
+        ("grid-column-start", "1"),
+        ("grid-column-end", "span 2"),
+        ("grid-row", "2 / 4"),
+        ("grid-row-start", "2"),
+        ("grid-row-end", "4"),
+        ("object-fit", "cover"),
+        ("object-position", "center bottom"),
+        ("page", "landscape"),
+        ("position", "absolute"),
+        ("top", "10px"),
+        ("right", "10px"),
+        ("bottom", "10px"),
+        ("left", "10px"),
+        ("inset", "1px 2px 3px 4px"),
+        ("inset-inline", "4px 8px"),
+        ("inset-inline-start", "4px"),
+        ("inset-inline-end", "4px"),
+        ("inset-block", "4px 8px"),
+        ("inset-block-start", "4px"),
+        ("inset-block-end", "4px"),
+        ("z-index", "10"),
+        ("float", "left"),
+        ("clear", "both"),
+        ("string-set", "chapter content()"),
+        ("content", "\"hello\" \" world\""),
+        ("bookmark-level", "2"),
+        ("-weasy-bookmark-level", "2"),
+        ("bookmark-label", "content()"),
+        ("-weasy-bookmark-label", "content()"),
+        ("bookmark-state", "open"),
+        ("-weasy-bookmark-state", "closed"),
+        ("counter-reset", "chapter 1 section 0"),
+        ("counter-increment", "chapter 1"),
+        ("break-before", "page"),
+        ("page-break-before", "always"),
+        ("break-after", "avoid"),
+        ("page-break-after", "avoid"),
+        ("break-inside", "avoid"),
+        ("page-break-inside", "avoid"),
+        ("orphans", "3"),
+        ("widows", "3"),
+        ("column-count", "3"),
+        ("column-width", "12em"),
+        ("columns", "3 12em"),
+        ("column-rule", "1px solid gray"),
+        ("column-rule-width", "2px"),
+        ("column-rule-style", "dotted"),
+        ("column-rule-color", "gray"),
+        ("column-span", "all"),
+        ("column-fill", "balance"),
+        ("hyphens", "auto"),
+        ("font-feature-settings", "\"liga\" 1, \"kern\" 0"),
+        ("font-variant-numeric", "tabular-nums lining-nums"),
+        ("font-variation-settings", "\"wght\" 600, \"wdth\" 90"),
+        ("word-spacing", "2px"),
+        ("box-decoration-break", "clone"),
+        ("text-overflow", "ellipsis"),
+        ("text-shadow", "1px 1px 2px black, 0 0 1px red"),
+        ("mix-blend-mode", "multiply"),
+        ("outline", "2px dashed blue"),
+        ("outline-width", "2px"),
+        ("outline-style", "dashed"),
+        ("outline-color", "blue"),
+        ("outline-offset", "3px"),
+        ("clip-path", "inset(10px 20px round 4px)"),
+        ("container-type", "inline-size"),
+        ("container-name", "card sidebar"),
+        ("container", "card / inline-size"),
+        ("fill", "#ff0000"),
+        ("stroke", "#0000ff"),
+        ("stroke-width", "2px"),
+        ("fill-opacity", "0.8"),
+        ("stroke-opacity", "0.6"),
+        ("empty-cells", "hide"),
+        ("line-clamp", "3"),
+        ("-webkit-line-clamp", "3"),
+    ];
+
+    #[test]
+    fn important_works_across_every_supported_property() {
+        for &(prop, value) in IMPORTANT_PROPERTY_CASES {
+            let css = format!("p {{ {prop}: {value} !important; }}");
+            let sheet = parse_stylesheet(&css);
+            assert_eq!(sheet.rules.len(), 1, "rule failed for {prop}: {value}");
+            assert_eq!(
+                sheet.rules[0].declarations.len(),
+                1,
+                "declaration failed with !important for {prop}: {value}"
+            );
+            assert!(
+                sheet.rules[0].declarations[0].important,
+                "!important flag lost for {prop}: {value}"
+            );
+
+            let inline = parse_inline_declarations(&format!("{prop}: {value} !important"));
+            assert_eq!(
+                inline.len(),
+                1,
+                "inline !important failed for {prop}: {value}"
+            );
+            assert!(
+                inline[0].important,
+                "inline !important flag lost for {prop}: {value}"
+            );
+        }
+
+        // Verify @page geometry, trailing garbage rejection, @footnote, and margin boxes.
+        let page_css = r#"
+            @page {
+                size: A4 landscape !important;
+                margin: 10mm 20mm !important;
+                margin-top: 15mm bogus;
+                bleed: 3mm !important;
+                marks: crop cross !important;
+                @footnote {
+                    padding-top: 8pt !important;
+                    border-top: none !important;
+                }
+                @top-left {
+                    content: "Hdr" !important;
+                }
+            }
+        "#;
+        let page_sheet = parse_stylesheet(page_css);
+        let pr = &page_sheet.page_rules[0];
+        // `margin-top: 15mm bogus` must be rejected; the 4 valid geometry decls stay important.
+        assert_eq!(pr.geometry_decls.len(), 4);
+        assert!(pr.geometry_decls.iter().all(|d| d.important));
+        assert!(pr.footnote_area.iter().all(|d| d.important));
+        assert_eq!(pr.footnote_area.len(), 2);
+        assert!(pr.margin_boxes[0].declarations.iter().all(|d| d.important));
     }
 }

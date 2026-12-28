@@ -235,7 +235,7 @@ pub fn parse_page_bleed(input: &mut Parser<'_, '_>) -> Result<RawPageBleed, CssP
         return Ok(RawPageBleed::Auto);
     }
     let len = parse_length(input)?;
-    if matches!(len, Length::Percent(_)) {
+    if !len.is_percent_free() {
         return Err(CssParseError);
     }
     Ok(RawPageBleed::Length(len))
@@ -345,7 +345,7 @@ pub fn parse_column_width(input: &mut Parser<'_, '_>) -> Result<RawColumnWidth, 
         return Ok(RawColumnWidth::Auto);
     }
     let len = parse_length(input)?;
-    if matches!(len, Length::Percent(_)) {
+    if !len.is_percent_free() {
         return Err(CssParseError);
     }
     if let Some(pt) = len.resolve_absolute()
@@ -1530,8 +1530,7 @@ fn parse_filter_fn_args(
             let offset_x = parse_length(input)?;
             let offset_y = parse_length(input)?;
             let blur = input.try_parse(parse_length).unwrap_or(Length::Zero);
-            if matches!(blur, Length::Pt(v) | Length::Px(v) | Length::Mm(v) | Length::Cm(v) | Length::In(v) | Length::Pc(v) | Length::Q(v) | Length::Em(v) | Length::Rem(v) if v < 0.0)
-            {
+            if blur.is_definitely_negative() {
                 return Err(CssParseError);
             }
             if color.is_none()
@@ -1815,5 +1814,16 @@ mod tests {
             ]
         );
         assert!(parse_with("\"bad\" 400", parse_font_variation_settings).is_err());
+    }
+
+    #[test]
+    fn rejects_percent_calc_in_bleed_and_column_width_and_negative_drop_shadow_units() {
+        assert!(parse_with("calc(10% + 2pt)", parse_page_bleed).is_err());
+        assert!(parse_with("calc(50% - 10pt)", parse_column_width).is_err());
+        assert!(parse_with("calc(10pt + 2pt)", parse_page_bleed).is_ok());
+        assert!(parse_with("calc(100pt + 20pt)", parse_column_width).is_ok());
+        assert!(parse_with("drop-shadow(1px 2px -3vh black)", parse_filter).is_err());
+        assert!(parse_with("drop-shadow(1px 2px -1lh black)", parse_filter).is_err());
+        assert!(parse_with("drop-shadow(1px 2px calc(-2pt) black)", parse_filter).is_err());
     }
 }

@@ -934,6 +934,25 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
                 extra: ExtraUnits::default(),
             }))
         }
+        Token::Delim('+' | '-') => {
+            let negate = matches!(token, Token::Delim('-'));
+            let inner = parse_calc_value(input, depth + 1)?;
+            if negate {
+                match inner {
+                    MathValue::Number(n) => {
+                        let res = -n;
+                        if res.is_finite() {
+                            Ok(MathValue::Number(res))
+                        } else {
+                            Err(CssParseError)
+                        }
+                    }
+                    MathValue::Length(expr) => Ok(MathValue::Length(expr.scale(-1.0)?)),
+                }
+            } else {
+                Ok(inner)
+            }
+        }
         Token::ParenthesisBlock => input
             .parse_nested_block(|inner| {
                 let v = parse_calc_sum(inner, depth + 1).map_err(|_| inner.new_custom_error(()))?;
@@ -1002,5 +1021,22 @@ mod tests {
         assert!(parse_len("calc(10pt / 0)").is_err());
         assert!(parse_len("calc(10pt + 5)").is_err());
         assert!(parse_len("calc(5 + 3)").is_err());
+    }
+
+    #[test]
+    fn evaluates_unary_plus_and_minus_before_parens_and_functions() {
+        let neg_paren = parse_len("calc(-(10pt + 2pt))").unwrap();
+        assert!((neg_paren.resolve_absolute().unwrap().raw() - (-12.0)).abs() < 1e-3);
+
+        let pos_min = parse_len("calc(+min(10pt, 20pt))").unwrap();
+        assert!((pos_min.resolve_absolute().unwrap().raw() - 10.0).abs() < 1e-3);
+
+        // In CSS tokenization, `-calc(` is a single `Function("-calc")` token, so unary `-`
+        // before a math function uses whitespace or parentheses (`- calc(...)` / `-(calc(...))`).
+        let neg_calc = parse_len("calc(- calc(5pt))").unwrap();
+        assert!((neg_calc.resolve_absolute().unwrap().raw() - (-5.0)).abs() < 1e-3);
+
+        let neg_max = parse_len("calc(2 * - max(3pt, 4pt))").unwrap();
+        assert!((neg_max.resolve_absolute().unwrap().raw() - (-8.0)).abs() < 1e-3);
     }
 }

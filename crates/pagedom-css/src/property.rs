@@ -9,7 +9,7 @@ use cssparser::{Parser, ParserInput, Token};
 
 use crate::calc::parse_math_length;
 use crate::values::parse_color;
-use crate::vars::{parser_contains_var, slice_might_contain_var};
+use crate::vars::{parser_contains_var, slice_might_contain_var, slice_raw_value_with_important};
 
 /// A single component inside a CSS `@property` `syntax` definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,6 +492,87 @@ impl PropertyRegistry {
     }
 }
 
+/// Skips tokens in `input` until the next top-level `;` or EOF.
+fn skip_to_semicolon(input: &mut Parser<'_, '_>) {
+    while let Ok(tok) = input.next() {
+        if matches!(tok, Token::Semicolon) {
+            break;
+        }
+    }
+}
+
+/// Reads the raw value slice of a single `@property` descriptor up to (excluding) `;`.
+fn read_descriptor_value<'i>(input: &mut Parser<'i, '_>) -> &'i str {
+    input.skip_whitespace();
+    let val_start = input.position();
+    let val_end = loop {
+        let before = input.position();
+        let Ok(tok) = input.next().cloned() else {
+            break input.position();
+        };
+        match tok {
+            Token::Semicolon => break before,
+            Token::Function(_)
+            | Token::ParenthesisBlock
+            | Token::SquareBracketBlock
+            | Token::CurlyBracketBlock => {
+                let _ = input.parse_nested_block(|nested| {
+                    while nested.next().is_ok() {}
+                    Ok::<(), cssparser::ParseError<'_, ()>>(())
+                });
+            }
+            _ => {}
+        }
+    };
+    input.slice(val_start..val_end).trim()
+}
+
+/// Parses a single `@property` descriptor value into the accumulator fields,
+/// ignoring invalid or `!important` declarations without clobbering earlier valid values.
+fn apply_property_descriptor(
+    desc_name: &str,
+    val_raw: &str,
+    syntax: &mut Option<PropertySyntax>,
+    inherits: &mut Option<bool>,
+    initial_value: &mut Option<String>,
+) {
+    if desc_name.eq_ignore_ascii_case("syntax") {
+        let mut si = ParserInput::new(val_raw);
+        let mut sp = Parser::new(&mut si);
+        let parsed = match sp.next() {
+            Ok(Token::QuotedString(s)) => {
+                let s = s.to_string();
+                sp.skip_whitespace();
+                if sp.is_exhausted() {
+                    PropertySyntax::parse(&s)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(s) = parsed {
+            *syntax = Some(s);
+        }
+    } else if desc_name.eq_ignore_ascii_case("inherits") {
+        let mut si = ParserInput::new(val_raw);
+        let mut sp = Parser::new(&mut si);
+        let parsed = match sp.next() {
+            Ok(Token::Ident(kw)) if kw.eq_ignore_ascii_case("true") => Some(true),
+            Ok(Token::Ident(kw)) if kw.eq_ignore_ascii_case("false") => Some(false),
+            _ => None,
+        };
+        sp.skip_whitespace();
+        if sp.is_exhausted()
+            && let Some(b) = parsed
+        {
+            *inherits = Some(b);
+        }
+    } else if desc_name.eq_ignore_ascii_case("initial-value") {
+        *initial_value = Some(val_raw.to_string());
+    }
+}
+
 /// Parses the body of an `@property --name { ... }` rule.
 ///
 /// Returns `None` if any required descriptor is missing/invalid or if `initial-value`
@@ -512,64 +593,29 @@ pub(crate) fn parse_property_block(
     while !input.is_exhausted() {
         input.skip_whitespace();
         let Ok(Token::Ident(desc_name)) = input.next().cloned() else {
-            // Skip until next semicolon.
-            while let Ok(tok) = input.next() {
-                if matches!(tok, Token::Semicolon) {
-                    break;
-                }
-            }
+            skip_to_semicolon(input);
             continue;
         };
         input.skip_whitespace();
         if input.expect_colon().is_err() {
-            while let Ok(tok) = input.next() {
-                if matches!(tok, Token::Semicolon) {
-                    break;
-                }
-            }
+            skip_to_semicolon(input);
             continue;
         }
-        input.skip_whitespace();
-        let val_start = input.position();
-        loop {
-            match input.next() {
-                Ok(Token::Semicolon) | Err(_) => break,
-                Ok(_) => {}
-            }
+        let val_slice = read_descriptor_value(input);
+        let mut vi = ParserInput::new(val_slice);
+        let mut vp = Parser::new(&mut vi);
+        let (clean_raw, is_important) = slice_raw_value_with_important(&mut vp);
+        if is_important {
+            // Descriptors in `@property` do not accept `!important`; ignore the declaration.
+            continue;
         }
-        let val_raw = input
-            .slice_from(val_start)
-            .trim_end_matches(';')
-            .trim()
-            .to_string();
-
-        if desc_name.eq_ignore_ascii_case("syntax") {
-            let mut si = ParserInput::new(&val_raw);
-            let mut sp = Parser::new(&mut si);
-            let parsed = match sp.next() {
-                Ok(Token::QuotedString(s)) => {
-                    let s = s.to_string();
-                    sp.skip_whitespace();
-                    if sp.is_exhausted() {
-                        PropertySyntax::parse(&s)
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            syntax = parsed;
-        } else if desc_name.eq_ignore_ascii_case("inherits") {
-            if val_raw.eq_ignore_ascii_case("true") {
-                inherits = Some(true);
-            } else if val_raw.eq_ignore_ascii_case("false") {
-                inherits = Some(false);
-            } else {
-                inherits = None;
-            }
-        } else if desc_name.eq_ignore_ascii_case("initial-value") {
-            initial_value = Some(val_raw);
-        }
+        apply_property_descriptor(
+            &desc_name,
+            clean_raw,
+            &mut syntax,
+            &mut inherits,
+            &mut initial_value,
+        );
     }
 
     let syntax = syntax?;
@@ -597,4 +643,92 @@ pub(crate) fn parse_property_block(
         inherits,
         initial_value,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_property_with_comments_and_ignores_important() {
+        let sheet = crate::parse_stylesheet(
+            r#"
+            @property --gap {
+                syntax: /* c */ "<length>" /* c */;
+                inherits: /* c */ true /* c */;
+                initial-value: 8px /* c */;
+            }
+            @property --bad-init {
+                syntax: "<length>";
+                inherits: false;
+                initial-value: 10px !important;
+            }
+            @property --bad-syntax {
+                syntax: "<length>" !important;
+                inherits: false;
+                initial-value: 10px;
+            }
+            @property --bad-inherits {
+                syntax: "<length>";
+                inherits: true !important;
+                initial-value: 10px;
+            }
+            @property --override-ignored {
+                syntax: "<length>";
+                inherits: false;
+                initial-value: 4px;
+                initial-value: 20px !important;
+            }
+            "#,
+        );
+        let reg = PropertyRegistry::from_rules(&sheet.properties);
+        assert_eq!(reg.len(), 2);
+        let gap = reg.get("--gap").unwrap();
+        assert!(gap.inherits);
+        assert_eq!(gap.initial_value.as_deref(), Some("8px"));
+        assert!(gap.syntax.validate_initial_value("8px"));
+
+        let ov = reg.get("--override-ignored").unwrap();
+        assert_eq!(ov.initial_value.as_deref(), Some("4px"));
+        assert!(reg.get("--bad-init").is_none());
+        assert!(reg.get("--bad-syntax").is_none());
+        assert!(reg.get("--bad-inherits").is_none());
+    }
+
+    #[test]
+    fn validates_syntax_alternations_multipliers_and_independence() {
+        let syn = PropertySyntax::parse("<length> | auto").unwrap();
+        assert!(syn.matches_value("12pt"));
+        assert!(syn.matches_value("auto"));
+        assert!(!syn.matches_value("10%"));
+        assert!(!syn.validate_initial_value("2em"));
+        assert!(!syn.validate_initial_value("var(--x)"));
+
+        let list = PropertySyntax::parse("<color>#").unwrap();
+        assert!(list.matches_value("red, blue, #0f0"));
+        assert!(!list.matches_value("red blue"));
+        assert!(!list.validate_initial_value("currentColor"));
+    }
+
+    #[test]
+    fn invalid_duplicate_descriptors_do_not_clobber_earlier_valid_values() {
+        let sheet = crate::parse_stylesheet(
+            r#"
+            @property --keep {
+                syntax: "<length>";
+                syntax: "<invalid-unknown>";
+                syntax: not-a-string;
+                inherits: true;
+                inherits: maybe;
+                inherits: true extra;
+                initial-value: 12pt;
+            }
+            "#,
+        );
+        let reg = PropertyRegistry::from_rules(&sheet.properties);
+        let prop = reg.get("--keep").unwrap();
+        assert_eq!(prop.syntax, PropertySyntax::parse("<length>").unwrap());
+        assert!(prop.inherits);
+        assert_eq!(prop.initial_value.as_deref(), Some("12pt"));
+    }
 }

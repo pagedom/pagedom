@@ -395,6 +395,13 @@ pub(crate) fn evaluate_pseudo_inline_items(
                 counter,
                 style,
                 custom_style,
+            }
+            | ContentItem::TargetCounters {
+                target,
+                counter,
+                style,
+                custom_style,
+                ..
             } => {
                 flush_buf(&mut text_buf, &mut out_items);
                 let target_anchor = resolve_target_anchor(doc, elem_id, target);

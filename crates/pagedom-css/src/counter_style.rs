@@ -1,6 +1,6 @@
 //! CSS Counter Styles Level 3 (`@counter-style` + predefined international styles).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cssparser::{BasicParseErrorKind, ParseError, Parser, Token};
 
@@ -127,14 +127,14 @@ impl CounterStyleRule {
                 if self.additive_symbols.is_empty() {
                     return false;
                 }
-                // Weights must be non-negative and strictly non-increasing.
+                // Weights must be non-negative and strictly decreasing per CSS Counter Styles L3 §3.1.6.
                 let mut prev: Option<i32> = None;
                 for &(w, _) in &self.additive_symbols {
                     if w < 0 {
                         return false;
                     }
                     if let Some(p) = prev
-                        && w > p
+                        && w >= p
                     {
                         return false;
                     }
@@ -158,10 +158,10 @@ pub struct CounterStyleRegistry {
 }
 
 impl CounterStyleRegistry {
-    /// Builds a registry from parsed `@counter-style` rules respecting `@layer` priority
-    /// (unlayered > later declared layer > earlier declared layer; last-wins within a rank).
+    /// Builds a registry from parsed `@counter-style` rules respecting CSS Cascade 5 `@layer` ranks
+    /// (unlayered > higher layer rank > lower layer rank; last-wins within a rank).
     #[must_use]
-    pub fn from_rules(rules: &[CounterStyleRule], layer_order: &[String]) -> Self {
+    pub fn from_rules(rules: &[CounterStyleRule], layer_ranks: &HashMap<String, usize>) -> Self {
         let mut indexed: Vec<(usize, usize, &CounterStyleRule)> = rules
             .iter()
             .enumerate()
@@ -169,10 +169,7 @@ impl CounterStyleRegistry {
             .map(|(src_idx, r)| {
                 let rank = match r.layer.as_deref() {
                     None => usize::MAX,
-                    Some(name) => layer_order
-                        .iter()
-                        .position(|l| l == name)
-                        .unwrap_or(usize::MAX - 1),
+                    Some(name) => layer_ranks.get(name).copied().unwrap_or(usize::MAX - 1),
                 };
                 (rank, src_idx, r)
             })
@@ -565,21 +562,22 @@ fn generate_representation(rule: &ResolvedRuleRef<'_>, value: i32) -> Option<Str
             rule.symbols.get(chosen).repeat(repeat)
         }
         ResolvedSystem::Additive => {
-            if rule.additive_symbols.is_empty() || value < 0 {
+            if rule.additive_symbols.is_empty() {
                 return None;
             }
-            if value == 0 {
+            if abs_val == 0 {
                 return rule.additive_symbols.find_zero().map(ToString::to_string);
             }
-            let mut rem = value;
+            let mut rem = u64::from(abs_val);
             let mut out = String::new();
             let mut apply_entry = |weight: i32, sym: &str| -> bool {
                 if weight <= 0 {
                     return true;
                 }
-                while rem >= weight {
+                let w = weight as u64;
+                while rem >= w {
                     out.push_str(sym);
-                    rem -= weight;
+                    rem -= w;
                     if out.len() > 256 {
                         return false;
                     }
@@ -1163,51 +1161,83 @@ impl<'i> cssparser::DeclarationParser<'i> for CounterStyleDescriptorParser<'_> {
         input: &mut Parser<'i, 't>,
         _declaration_start: &cssparser::ParserState,
     ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        let exhausted = |p: &mut Parser<'_, '_>| {
+            p.skip_whitespace();
+            p.is_exhausted()
+        };
         let lower = name.to_ascii_lowercase();
         match lower.as_str() {
             "system" => {
-                if let Some(sys) = parse_system(input) {
+                if let Some(sys) = parse_system(input)
+                    && exhausted(input)
+                {
                     self.rule.system = sys;
                     self.rule.system_specified = true;
                 }
             }
             "symbols" => {
                 let syms = parse_symbol_list(input);
-                if !syms.is_empty() {
+                if !syms.is_empty() && exhausted(input) {
                     self.rule.symbols = syms;
                 }
             }
             "additive-symbols" => {
-                if let Some(pairs) = parse_additive_symbols(input) {
+                if let Some(pairs) = parse_additive_symbols(input)
+                    && exhausted(input)
+                {
                     self.rule.additive_symbols = pairs;
                 }
             }
             "negative" => {
-                let first = parse_symbol(input);
-                if let Some(prefix) = first {
-                    let suffix = parse_symbol(input).unwrap_or_default();
-                    self.rule.negative = Some(CounterNegative { prefix, suffix });
+                if let Some(prefix) = parse_symbol(input) {
+                    let suffix = input
+                        .try_parse(|p| parse_symbol(p).ok_or(()))
+                        .unwrap_or_default();
+                    if exhausted(input) {
+                        self.rule.negative = Some(CounterNegative { prefix, suffix });
+                    }
                 }
             }
             "prefix" => {
-                if let Some(sym) = parse_symbol(input) {
+                if let Some(sym) = parse_symbol(input)
+                    && exhausted(input)
+                {
                     self.rule.prefix = Some(sym);
                 }
             }
             "suffix" => {
-                if let Some(sym) = parse_symbol(input) {
+                if let Some(sym) = parse_symbol(input)
+                    && exhausted(input)
+                {
                     self.rule.suffix = Some(sym);
                 }
             }
             "range" => {
-                if let Some(r) = parse_range(input) {
+                if let Some(r) = parse_range(input)
+                    && exhausted(input)
+                {
                     self.rule.range = Some(r);
                 }
             }
             "pad" => {
-                if let Ok(len) = input.expect_integer()
+                let parsed = if let Ok(len) = input.try_parse(Parser::expect_integer) {
+                    if len >= 0
+                        && let Ok(sym) = input.try_parse(|p| parse_symbol(p).ok_or(()))
+                    {
+                        Some((len, sym))
+                    } else {
+                        None
+                    }
+                } else if let Ok(sym) = input.try_parse(|p| parse_symbol(p).ok_or(()))
+                    && let Ok(len) = input.expect_integer()
                     && len >= 0
-                    && let Some(sym) = parse_symbol(input)
+                {
+                    Some((len, sym))
+                } else {
+                    None
+                };
+                if let Some((len, sym)) = parsed
+                    && exhausted(input)
                 {
                     self.rule.pad = Some(CounterPad {
                         min_length: (len as usize).min(MAX_PAD_LENGTH),
@@ -1217,11 +1247,15 @@ impl<'i> cssparser::DeclarationParser<'i> for CounterStyleDescriptorParser<'_> {
             }
             "fallback" => {
                 if let Ok(ident) = input.expect_ident() {
-                    self.rule.fallback = Some(ident.to_string());
+                    let fb = ident.to_string();
+                    if exhausted(input) {
+                        self.rule.fallback = Some(fb);
+                    }
                 }
             }
             _ => while input.next().is_ok() {},
         }
+        while input.next().is_ok() {}
         Ok(())
     }
 }
@@ -1264,7 +1298,7 @@ fn parse_symbol(input: &mut Parser<'_, '_>) -> Option<String> {
 
 fn parse_symbol_list(input: &mut Parser<'_, '_>) -> Vec<String> {
     let mut syms = Vec::new();
-    while let Some(sym) = parse_symbol(input) {
+    while let Ok(sym) = input.try_parse(|p| parse_symbol(p).ok_or(())) {
         syms.push(sym);
     }
     syms
@@ -1343,7 +1377,8 @@ mod tests {
 
     fn parse_sheet_rules(css: &str) -> CounterStyleRegistry {
         let sheet = crate::parse_stylesheet(css);
-        CounterStyleRegistry::from_rules(&sheet.counter_styles, &sheet.layers)
+        let ranks = crate::cascade::compute_layer_ranks(&sheet.layers);
+        CounterStyleRegistry::from_rules(&sheet.counter_styles, &ranks)
     }
 
     #[test]
@@ -1476,5 +1511,50 @@ mod tests {
         assert_eq!(reg.format_value("paren-roman", 4), "iv");
         assert_eq!(reg.format_marker("paren-roman", 4), "(iv) ");
         assert!(reg.get("bad-add").is_none());
+    }
+
+    #[test]
+    fn additive_negative_strict_weights_reversed_pad_and_nested_layers() {
+        let reg = parse_sheet_rules(
+            r#"
+            @counter-style neg-add {
+                system: additive;
+                range: -10 10;
+                negative: "(" ")";
+                additive-symbols: 5 "V", 1 "I";
+            }
+            @counter-style dup-weight {
+                system: additive;
+                additive-symbols: 10 "X", 10 "Y", 1 "I";
+            }
+            @counter-style rev-pad {
+                system: extends decimal;
+                pad: "0" 3;
+            }
+            @counter-style bad-pad {
+                system: extends decimal;
+                pad: 3 "0" extra;
+            }
+            @layer a {
+                @counter-style layered {
+                    system: cyclic;
+                    symbols: "PARENT";
+                }
+            }
+            @layer a.b {
+                @counter-style layered {
+                    system: cyclic;
+                    symbols: "CHILD";
+                }
+            }
+            "#,
+        );
+        assert_eq!(reg.format_value("neg-add", -6), "(VI)");
+        assert_eq!(reg.format_value("neg-add", 6), "VI");
+        assert!(reg.get("dup-weight").is_none());
+        assert_eq!(reg.format_value("rev-pad", 7), "007");
+        assert!(reg.get("bad-pad").unwrap().pad.is_none());
+        // CSS Cascade 5: nested `@layer a.b` ranks strictly below parent `@layer a`.
+        assert_eq!(reg.format_value("layered", 1), "PARENT");
     }
 }

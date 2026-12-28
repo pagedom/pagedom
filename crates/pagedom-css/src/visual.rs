@@ -479,6 +479,8 @@ pub struct RawBackgroundShorthand {
     pub position: Option<RawBackgroundPosition>,
     pub size: Option<RawBackgroundSize>,
     pub repeat: Option<BackgroundRepeat>,
+    pub clip: Option<BackgroundClip>,
+    pub origin: Option<BackgroundOrigin>,
 }
 
 /// Resolved CSS `box-shadow` entry.
@@ -1456,6 +1458,10 @@ fn parse_linear_gradient_args(
     if stops.len() < 2 {
         return Err(CssParseError);
     }
+    input.skip_whitespace();
+    if !input.is_exhausted() {
+        return Err(CssParseError);
+    }
     Ok(RawBackgroundImage::LinearGradient {
         direction,
         stops,
@@ -1509,56 +1515,60 @@ fn parse_radial_gradient_args(
     input: &mut Parser<'_, '_>,
     repeating: bool,
 ) -> Result<RawBackgroundImage, CssParseError> {
-    let mut shape: Option<RadialShape> = None;
-    let mut size: Option<RawRadialSize> = None;
-    let mut position = RawBackgroundPosition {
+    let default_pos = RawBackgroundPosition {
         x: Length::Percent(50.0),
         y: Length::Percent(50.0),
     };
 
-    let has_prelude = input
-        .try_parse(|p| -> Result<(), CssParseError> {
-            let mut any = false;
-            loop {
-                if shape.is_none()
-                    && let Ok(s) = p.try_parse(|inner| -> Result<RadialShape, CssParseError> {
-                        let kw = inner.expect_ident().map_err(|_| CssParseError)?;
-                        if kw.eq_ignore_ascii_case("circle") {
-                            Ok(RadialShape::Circle)
-                        } else if kw.eq_ignore_ascii_case("ellipse") {
-                            Ok(RadialShape::Ellipse)
-                        } else {
-                            Err(CssParseError)
-                        }
-                    })
-                {
-                    shape = Some(s);
-                    any = true;
-                    continue;
-                }
-                if size.is_none()
-                    && let Ok(sz) = p.try_parse(parse_radial_size)
-                {
-                    size = Some(sz);
-                    any = true;
-                    continue;
-                }
-                if p.try_parse(|inner| inner.expect_ident_matching("at"))
-                    .is_ok()
-                {
-                    position = parse_position_2d(p)?;
-                    any = true;
-                    break;
-                }
+    let prelude = input.try_parse(|p| -> Result<_, CssParseError> {
+        let mut p_shape: Option<RadialShape> = None;
+        let mut p_size: Option<RawRadialSize> = None;
+        let mut p_position = default_pos.clone();
+        let mut any = false;
+        loop {
+            if p_shape.is_none()
+                && let Ok(s) = p.try_parse(|inner| -> Result<RadialShape, CssParseError> {
+                    let kw = inner.expect_ident().map_err(|_| CssParseError)?;
+                    if kw.eq_ignore_ascii_case("circle") {
+                        Ok(RadialShape::Circle)
+                    } else if kw.eq_ignore_ascii_case("ellipse") {
+                        Ok(RadialShape::Ellipse)
+                    } else {
+                        Err(CssParseError)
+                    }
+                })
+            {
+                p_shape = Some(s);
+                any = true;
+                continue;
+            }
+            if p_size.is_none()
+                && let Ok(sz) = p.try_parse(parse_radial_size)
+            {
+                p_size = Some(sz);
+                any = true;
+                continue;
+            }
+            if p.try_parse(|inner| inner.expect_ident_matching("at"))
+                .is_ok()
+            {
+                p_position = parse_position_2d(p)?;
+                any = true;
                 break;
             }
-            if !any {
-                return Err(CssParseError);
-            }
-            p.expect_comma().map_err(|_| CssParseError)?;
-            Ok(())
-        })
-        .is_ok();
+            break;
+        }
+        if !any {
+            return Err(CssParseError);
+        }
+        p.expect_comma().map_err(|_| CssParseError)?;
+        Ok((p_shape, p_size, p_position))
+    });
+
+    let (has_prelude, shape, size, position) = match prelude {
+        Ok((s, sz, pos)) => (true, s, sz, pos),
+        Err(_) => (false, None, None, default_pos),
+    };
 
     let final_shape = shape.unwrap_or(
         if has_prelude && matches!(size, Some(RawRadialSize::Explicit(_, None))) {
@@ -1571,6 +1581,10 @@ fn parse_radial_gradient_args(
 
     let stops = parse_color_stop_list(input, false)?;
     if stops.len() < 2 {
+        return Err(CssParseError);
+    }
+    input.skip_whitespace();
+    if !input.is_exhausted() {
         return Err(CssParseError);
     }
     Ok(RawBackgroundImage::RadialGradient {
@@ -1608,35 +1622,42 @@ fn parse_conic_gradient_args(
     input: &mut Parser<'_, '_>,
     repeating: bool,
 ) -> Result<RawBackgroundImage, CssParseError> {
-    let mut from_angle = 0.0_f32;
-    let mut position = RawBackgroundPosition {
+    let default_pos = RawBackgroundPosition {
         x: Length::Percent(50.0),
         y: Length::Percent(50.0),
     };
 
-    let _ = input.try_parse(|p| -> Result<(), CssParseError> {
-        let mut any = false;
-        if p.try_parse(|inner| inner.expect_ident_matching("from"))
-            .is_ok()
-        {
-            from_angle = parse_angle_deg(p)?;
-            any = true;
-        }
-        if p.try_parse(|inner| inner.expect_ident_matching("at"))
-            .is_ok()
-        {
-            position = parse_position_2d(p)?;
-            any = true;
-        }
-        if !any {
-            return Err(CssParseError);
-        }
-        p.expect_comma().map_err(|_| CssParseError)?;
-        Ok(())
-    });
+    let (from_angle, position) = input
+        .try_parse(|p| -> Result<_, CssParseError> {
+            let mut angle = 0.0_f32;
+            let mut pos = default_pos.clone();
+            let mut any = false;
+            if p.try_parse(|inner| inner.expect_ident_matching("from"))
+                .is_ok()
+            {
+                angle = parse_angle_deg(p)?;
+                any = true;
+            }
+            if p.try_parse(|inner| inner.expect_ident_matching("at"))
+                .is_ok()
+            {
+                pos = parse_position_2d(p)?;
+                any = true;
+            }
+            if !any {
+                return Err(CssParseError);
+            }
+            p.expect_comma().map_err(|_| CssParseError)?;
+            Ok((angle, pos))
+        })
+        .unwrap_or((0.0, default_pos));
 
     let stops = parse_color_stop_list(input, true)?;
     if stops.len() < 2 {
+        return Err(CssParseError);
+    }
+    input.skip_whitespace();
+    if !input.is_exhausted() {
         return Err(CssParseError);
     }
     Ok(RawBackgroundImage::ConicGradient {
@@ -1684,83 +1705,123 @@ fn parse_stop_position(input: &mut Parser<'_, '_>, allow_angle_pos: bool) -> Opt
     input.try_parse(parse_length).ok()
 }
 
-/// Parses CSS `background` shorthand (supports color, images/gradients, position `/ size`, repeat).
+fn parse_background_box(input: &mut Parser<'_, '_>) -> Result<BackgroundClip, CssParseError> {
+    let kw = input.expect_ident().map_err(|_| CssParseError)?;
+    if kw.eq_ignore_ascii_case("border-box") {
+        Ok(BackgroundClip::BorderBox)
+    } else if kw.eq_ignore_ascii_case("padding-box") {
+        Ok(BackgroundClip::PaddingBox)
+    } else if kw.eq_ignore_ascii_case("content-box") {
+        Ok(BackgroundClip::ContentBox)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+fn parse_background_attachment(input: &mut Parser<'_, '_>) -> Result<(), CssParseError> {
+    let kw = input.expect_ident().map_err(|_| CssParseError)?;
+    if kw.eq_ignore_ascii_case("scroll")
+        || kw.eq_ignore_ascii_case("fixed")
+        || kw.eq_ignore_ascii_case("local")
+    {
+        Ok(())
+    } else {
+        Err(CssParseError)
+    }
+}
+
+fn parse_background_layer(
+    input: &mut Parser<'_, '_>,
+    sh: &mut RawBackgroundShorthand,
+) -> Result<bool, CssParseError> {
+    let mut layer_any = false;
+    let mut layer_repeat = false;
+    let mut layer_pos = false;
+    let mut layer_boxes = 0_u8;
+    let mut layer_color = false;
+    loop {
+        if let Ok(img) = input.try_parse(parse_single_background_image) {
+            if img != RawBackgroundImage::None {
+                sh.images.push(img);
+            }
+            layer_any = true;
+            continue;
+        }
+        if !layer_repeat && let Ok(r) = input.try_parse(parse_background_repeat) {
+            if sh.repeat.is_none() {
+                sh.repeat = Some(r);
+            }
+            layer_repeat = true;
+            layer_any = true;
+            continue;
+        }
+        if !layer_color && let Ok(c) = input.try_parse(parse_color) {
+            sh.color = Some(c);
+            layer_color = true;
+            layer_any = true;
+            continue;
+        }
+        if !layer_pos && let Ok(pos) = input.try_parse(parse_position_2d) {
+            if sh.position.is_none() {
+                sh.position = Some(pos);
+            }
+            if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+                let sz = parse_background_size(input)?;
+                if sh.size.is_none() {
+                    sh.size = Some(sz);
+                }
+            }
+            layer_pos = true;
+            layer_any = true;
+            continue;
+        }
+        if input.try_parse(parse_background_attachment).is_ok() {
+            layer_any = true;
+            continue;
+        }
+        if layer_boxes < 2
+            && let Ok(box_kw) = input.try_parse(parse_background_box)
+        {
+            // Per CSS Backgrounds L3 §3.10: 1 box sets both origin & clip;
+            // 2 boxes set origin first, then clip.
+            if layer_boxes == 0 {
+                sh.origin = Some(match box_kw {
+                    BackgroundClip::BorderBox => BackgroundOrigin::BorderBox,
+                    BackgroundClip::PaddingBox => BackgroundOrigin::PaddingBox,
+                    BackgroundClip::ContentBox => BackgroundOrigin::ContentBox,
+                });
+                sh.clip = Some(box_kw);
+            } else {
+                sh.clip = Some(box_kw);
+            }
+            layer_boxes += 1;
+            layer_any = true;
+            continue;
+        }
+        break;
+    }
+    Ok(layer_any)
+}
+
+/// Parses CSS `background` shorthand (supports color, images/gradients, position `/ size`, repeat, origin/clip).
 ///
 /// # Errors
 /// Returns [`CssParseError`] if no valid background component is found.
 pub fn parse_background_shorthand(
     input: &mut Parser<'_, '_>,
 ) -> Result<RawBackgroundShorthand, CssParseError> {
-    let mut color: Option<ColorValue> = None;
-    let mut images: Vec<RawBackgroundImage> = Vec::new();
-    let mut position: Option<RawBackgroundPosition> = None;
-    let mut size: Option<RawBackgroundSize> = None;
-    let mut repeat: Option<BackgroundRepeat> = None;
-    let mut parsed_any = false;
+    let mut sh = RawBackgroundShorthand {
+        color: None,
+        images: Vec::new(),
+        position: None,
+        size: None,
+        repeat: None,
+        clip: None,
+        origin: None,
+    };
 
     loop {
-        let mut layer_any = false;
-        loop {
-            if let Ok(img) = input.try_parse(parse_single_background_image) {
-                if img != RawBackgroundImage::None {
-                    images.push(img);
-                }
-                layer_any = true;
-                parsed_any = true;
-                continue;
-            }
-            if repeat.is_none()
-                && let Ok(r) = input.try_parse(parse_background_repeat)
-            {
-                repeat = Some(r);
-                layer_any = true;
-                parsed_any = true;
-                continue;
-            }
-            if color.is_none()
-                && let Ok(c) = input.try_parse(parse_color)
-            {
-                color = Some(c);
-                layer_any = true;
-                parsed_any = true;
-                continue;
-            }
-            if position.is_none()
-                && let Ok(pos) = input.try_parse(parse_position_2d)
-            {
-                position = Some(pos);
-                if input.try_parse(|p| p.expect_delim('/')).is_ok() {
-                    size = Some(parse_background_size(input)?);
-                }
-                layer_any = true;
-                parsed_any = true;
-                continue;
-            }
-            // Gracefully accept & ignore background-attachment / box keywords in shorthand.
-            if input
-                .try_parse(|p| -> Result<(), CssParseError> {
-                    let kw = p.expect_ident().map_err(|_| CssParseError)?;
-                    if kw.eq_ignore_ascii_case("scroll")
-                        || kw.eq_ignore_ascii_case("fixed")
-                        || kw.eq_ignore_ascii_case("local")
-                        || kw.eq_ignore_ascii_case("border-box")
-                        || kw.eq_ignore_ascii_case("padding-box")
-                        || kw.eq_ignore_ascii_case("content-box")
-                    {
-                        Ok(())
-                    } else {
-                        Err(CssParseError)
-                    }
-                })
-                .is_ok()
-            {
-                layer_any = true;
-                parsed_any = true;
-                continue;
-            }
-            break;
-        }
-        if !layer_any {
+        if !parse_background_layer(input, &mut sh)? {
             return Err(CssParseError);
         }
         if input.try_parse(Parser::expect_comma).is_err() {
@@ -1768,17 +1829,7 @@ pub fn parse_background_shorthand(
         }
     }
 
-    if !parsed_any {
-        return Err(CssParseError);
-    }
-
-    Ok(RawBackgroundShorthand {
-        color,
-        images,
-        position,
-        size,
-        repeat,
-    })
+    Ok(sh)
 }
 
 /// Parses CSS `box-shadow` (`none` or comma-separated shadows).
@@ -1787,6 +1838,10 @@ pub fn parse_background_shorthand(
 /// Returns [`CssParseError`] on malformed shadow syntax.
 pub fn parse_box_shadow(input: &mut Parser<'_, '_>) -> Result<Vec<RawBoxShadow>, CssParseError> {
     if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
         return Ok(Vec::new());
     }
 
@@ -1834,6 +1889,9 @@ pub fn parse_box_shadow(input: &mut Parser<'_, '_>) -> Result<Vec<RawBoxShadow>,
         let offset_x = lengths[0].clone();
         let offset_y = lengths[1].clone();
         let blur_radius = lengths.get(2).cloned().unwrap_or(Length::Zero);
+        if blur_radius.is_definitely_negative() {
+            return Err(CssParseError);
+        }
         let spread_radius = lengths.get(3).cloned().unwrap_or(Length::Zero);
         shadows.push(RawBoxShadow {
             inset,
@@ -1849,7 +1907,8 @@ pub fn parse_box_shadow(input: &mut Parser<'_, '_>) -> Result<Vec<RawBoxShadow>,
         }
     }
 
-    if shadows.is_empty() {
+    input.skip_whitespace();
+    if shadows.is_empty() || !input.is_exhausted() {
         return Err(CssParseError);
     }
     Ok(shadows)
@@ -1862,6 +1921,10 @@ pub fn parse_box_shadow(input: &mut Parser<'_, '_>) -> Result<Vec<RawBoxShadow>,
 #[allow(clippy::too_many_lines)]
 pub fn parse_transform(input: &mut Parser<'_, '_>) -> Result<Vec<RawTransformOp>, CssParseError> {
     if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return Err(CssParseError);
+        }
         return Ok(Vec::new());
     }
 
@@ -2039,4 +2102,110 @@ pub fn parse_transform_origin(
 ) -> Result<RawTransformOrigin, CssParseError> {
     let pos = parse_position_2d(input)?;
     Ok(RawTransformOrigin { x: pos.x, y: pos.y })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cssparser::ParserInput;
+
+    fn parse_with<T>(
+        s: &str,
+        f: impl FnOnce(&mut Parser<'_, '_>) -> Result<T, CssParseError>,
+    ) -> Result<T, CssParseError> {
+        let mut input = ParserInput::new(s);
+        let mut parser = Parser::new(&mut input);
+        let v = f(&mut parser)?;
+        parser.skip_whitespace();
+        if !parser.is_exhausted() {
+            return Err(CssParseError);
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn gradients_rollback_dirty_state_and_reject_trailing_tokens() {
+        // Failed prelude without comma must not leave `circle` committed.
+        let r = parse_with("radial-gradient(red, blue)", parse_single_background_image).unwrap();
+        assert!(matches!(
+            r,
+            RawBackgroundImage::RadialGradient {
+                shape: RadialShape::Ellipse,
+                size: RawRadialSize::FarthestCorner,
+                ..
+            }
+        ));
+        assert!(
+            parse_with(
+                "radial-gradient(circle 50px red, blue)",
+                parse_single_background_image
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with(
+                "conic-gradient(from 45deg red, blue)",
+                parse_single_background_image
+            )
+            .is_err()
+        );
+        // Trailing garbage inside gradient parens is rejected.
+        assert!(
+            parse_with(
+                "linear-gradient(red, blue bogus)",
+                parse_single_background_image
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with(
+                "radial-gradient(red, blue bogus)",
+                parse_single_background_image
+            )
+            .is_err()
+        );
+        assert!(
+            parse_with(
+                "conic-gradient(red, blue bogus)",
+                parse_single_background_image
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn box_shadow_rejects_negative_blur_and_trailing_tokens() {
+        assert!(parse_with("0 2px 4px black", parse_box_shadow).is_ok());
+        assert_eq!(parse_with("none", parse_box_shadow).unwrap(), Vec::new());
+        assert!(parse_with("none extra", parse_box_shadow).is_err());
+        assert!(parse_with("0 2px 4px black bogus", parse_box_shadow).is_err());
+        assert!(parse_with("0 2px -4px black", parse_box_shadow).is_err());
+        assert!(parse_with("0 2px -1em black", parse_box_shadow).is_err());
+        assert!(parse_with("0 2px calc(-3pt) black", parse_box_shadow).is_err());
+        // Negative spread is allowed per CSS Backgrounds L3.
+        assert!(parse_with("0 2px 4px -2px black", parse_box_shadow).is_ok());
+    }
+
+    #[test]
+    fn background_shorthand_parses_boxes_and_multilayer_repeat() {
+        let single = parse_with("red content-box", parse_background_shorthand).unwrap();
+        assert_eq!(single.origin, Some(BackgroundOrigin::ContentBox));
+        assert_eq!(single.clip, Some(BackgroundClip::ContentBox));
+
+        let two_box =
+            parse_with("red padding-box content-box", parse_background_shorthand).unwrap();
+        assert_eq!(two_box.origin, Some(BackgroundOrigin::PaddingBox));
+        assert_eq!(two_box.clip, Some(BackgroundClip::ContentBox));
+
+        let multi = parse_with(
+            "url(a.png) no-repeat, url(b.png) repeat-x blue",
+            parse_background_shorthand,
+        )
+        .unwrap();
+        assert_eq!(multi.images.len(), 2);
+        assert_eq!(multi.repeat, Some(BackgroundRepeat::NoRepeat));
+        assert!(multi.color.is_some());
+        assert_eq!(multi.clip, None);
+        assert_eq!(multi.origin, None);
+    }
 }

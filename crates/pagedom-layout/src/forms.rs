@@ -351,7 +351,7 @@ fn build_password_input(
     }
 
     let font_size = node.style.font_size.raw().max(1.0);
-    let line_h = font_size * node.style.line_height.max(0.0);
+    let line_h = node.style.line_height.resolved_pt(Pt(font_size)).raw();
     let dot_d = (font_size * 0.42).max(2.0);
     let step = (font_size * 0.62).max(dot_d + 0.5);
     let pad = node.style.padding;
@@ -704,10 +704,9 @@ fn build_textarea(
     let default_w = (cols * style.font_size.raw() * 0.6).clamp(80.0, 480.0);
     apply_input_box_defaults(&mut style, default_w);
     if matches!(style.min_height(), SizeValue::Auto) && matches!(style.height, SizeValue::Auto) {
-        let min_h = (rows * style.font_size.raw() * style.line_height
-            + style.padding.vertical().raw()
-            + 2.0)
-            .clamp(0.0, 10_000.0);
+        let min_h =
+            (rows * style.resolved_line_height().raw() + style.padding.vertical().raw() + 2.0)
+                .clamp(0.0, 10_000.0);
         style.sizing_mut().min_height = SizeValue::Length(Pt(min_h));
     }
 
